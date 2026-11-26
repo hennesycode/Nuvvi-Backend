@@ -8,6 +8,7 @@ from apps.accounts.models import User
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from .models import Company, CompanyProviderLink, CompanySyncAttempt
+from .serializers import CompanyCreateSerializer
 from .services import CompanyApplicationService, MatiasCompanyClient, extract_remote_company, provider_status_for_remote
 from .views import CompanyDianConfigurationView, CompanyIdentityCheckView
 
@@ -24,15 +25,61 @@ class MatiasCompanySyncTests(TestCase):
         )
         self.service = CompanyApplicationService(environment=MatiasConnection.ENVIRONMENT_SANDBOX)
 
+    def test_create_serializer_enforces_matias_length_and_password_limits(self):
+        serializer = CompanyCreateSerializer(data={
+            "company_name": "x" * 101,
+            "nit": "1" * 16,
+            "first_name": "x" * 101,
+            "last_name": "x" * 101,
+            "password": "1234567",
+        })
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("company_name", serializer.errors)
+        self.assertIn("nit", serializer.errors)
+        self.assertIn("first_name", serializer.errors)
+        self.assertIn("last_name", serializer.errors)
+        self.assertIn("password", serializer.errors)
+
     def test_documented_customer_record_uuid_and_is_active_are_recognized(self):
         remote = extract_remote_company({
             "client_uuid": "customer-uuid", "company_name": "Empresa", "dni": "900123456",
-            "email": "empresa@example.test", "is_active": True,
+            "email": "empresa@example.test", "active": 1, "company": {"active": 0},
         })
 
         self.assertEqual(remote["client_uuid"], "customer-uuid")
-        self.assertTrue(remote["enabled"])
-        self.assertEqual(provider_status_for_remote(remote), CompanyProviderLink.STATUS_REGISTERED)
+        self.assertFalse(remote["enabled"])
+        self.assertEqual(provider_status_for_remote(remote), CompanyProviderLink.STATUS_REMOTE_DISABLED)
+
+    @patch.object(MatiasCompanyClient, "_request")
+    def test_customer_listing_reads_all_documented_pages(self, request_mock):
+        request_mock.side_effect = [
+            {
+                "ok": True, "status_code": 200,
+                "data": {"success": True, "dataRecords": {"current_page": 1, "last_page": 2, "data": [
+                    {"uuid": "client-1", "company_name": "Empresa 1", "dni": "900123451", "email": "one@example.test"}
+                ]}},
+            },
+            {
+                "ok": True, "status_code": 200,
+                "data": {"success": True, "dataRecords": {"current_page": 2, "last_page": 2, "data": [
+                    {"uuid": "client-2", "company_name": "Empresa 2", "dni": "900123452", "email": "two@example.test"}
+                ]}},
+            },
+            {
+                "ok": True, "status_code": 200,
+                "data": {"success": True, "dataRecords": {"current_page": 1, "last_page": 1, "data": []}},
+            },
+        ]
+
+        remotes, response = self.service.list_all_remote_companies()
+
+        self.assertTrue(response["ok"])
+        self.assertEqual([item["uuid"] for item in remotes], ["client-1", "client-2"])
+        self.assertEqual(request_mock.call_count, 3)
+        self.assertEqual(request_mock.call_args_list[0].args[0], "/company/customers?is_active=1")
+        self.assertEqual(request_mock.call_args_list[1].args[0], "/company/customers?is_active=1&page=2")
+        self.assertEqual(request_mock.call_args_list[2].args[0], "/company/customers?is_active=0")
 
     @patch.object(MatiasCompanyClient, "_request")
     def test_dian_proxy_scopes_requests_to_enabled_customer_and_records_history(self, request_mock):
@@ -117,10 +164,9 @@ class MatiasCompanySyncTests(TestCase):
 
     @patch("apps.companies.services.matias_request")
     def test_reconcile_imports_remote_customer_into_local_company_list(self, request_mock):
-        request_mock.return_value = {
-            "ok": True,
-            "status_code": 200,
-            "data": {"success": True, "dataRecords": {"data": [{
+        active_response = {
+            "ok": True, "status_code": 200,
+            "data": {"success": True, "dataRecords": {"last_page": 1, "data": [{
                 "id": 42,
                 "client_uuid": "client-uuid-42",
                 "company_name": "Empresa de prueba",
@@ -132,6 +178,13 @@ class MatiasCompanySyncTests(TestCase):
             "error": "",
             "endpoint": "/company/customers",
         }
+        inactive_response = {
+            **active_response,
+            "data": {"success": True, "dataRecords": {"last_page": 1, "data": []}},
+        }
+        request_mock.side_effect = lambda _connection, endpoint, **_kwargs: (
+            active_response if "is_active=1" in endpoint else inactive_response
+        )
 
         result = self.service.synchronize_remote_companies()
 
@@ -146,11 +199,18 @@ class MatiasCompanySyncTests(TestCase):
 
     @patch("apps.companies.services.matias_request")
     def test_reconcile_is_idempotent_for_an_already_imported_customer(self, request_mock):
-        payload = {"success": True, "dataRecords": {"data": [{
+        payload = {"success": True, "dataRecords": {"last_page": 1, "data": [{
             "id": 42, "client_uuid": "client-uuid-42", "company_name": "Empresa de prueba",
             "dni": "900123456", "email": "facturacion@example.test", "active": 1,
         }]}}
-        request_mock.return_value = {"ok": True, "status_code": 200, "data": payload, "response_time_ms": 10, "error": "", "endpoint": "/company/customers"}
+        active_response = {"ok": True, "status_code": 200, "data": payload, "response_time_ms": 10, "error": "", "endpoint": "/company/customers"}
+        inactive_response = {
+            **active_response,
+            "data": {"success": True, "dataRecords": {"last_page": 1, "data": []}},
+        }
+        request_mock.side_effect = lambda _connection, endpoint, **_kwargs: (
+            active_response if "is_active=1" in endpoint else inactive_response
+        )
 
         self.service.synchronize_remote_companies()
         result = self.service.synchronize_remote_companies()
@@ -170,17 +230,26 @@ class MatiasCompanySyncTests(TestCase):
             client.disable_company(client_uuid="client-uuid")
             self.assertEqual(request_mock.call_args.args[0], "/company/customers/client-uuid")
             self.assertEqual(request_mock.call_args.kwargs["method"], "DELETE")
+            client.update_setting(client_uuid="client-uuid", setting_id=123, value="1")
+            self.assertEqual(request_mock.call_args.args[0], "/company/settings?client_uuid=client-uuid")
+            self.assertEqual(request_mock.call_args.kwargs["method"], "PUT")
+            self.assertEqual(
+                request_mock.call_args.kwargs["payload"],
+                {"records": '[{"id":123,"value":"1"}]'},
+            )
 
     @patch("apps.companies.services.write_audit_log")
     @patch.object(MatiasCompanyClient, "create_company")
     @patch.object(MatiasCompanyClient, "list_companies")
-    def test_create_persists_company_before_linking_provider_attempt(self, list_mock, create_mock, _audit_mock):
+    def test_create_sends_selected_matias_catalog_values(self, list_mock, create_mock, _audit_mock):
         list_mock.return_value = {"ok": True, "status_code": 200, "data": {"success": True, "dataRecords": {"data": []}}}
         create_mock.return_value = {"ok": False, "status_code": 422, "error": "Rejected", "error_type": "HTTP", "data": {}, "endpoint": "/company/parent-uuid/customer"}
         data = {
             "nit": "900123459", "email": "new-company@example.test", "company_name": "New Company",
             "first_name": "New", "last_name": "Owner", "password": "safe-password-123",
             "password_confirmation": "safe-password-123", "country_id": "1", "city_id": "1",
+            "identity_document_id": "3", "organization_type_id": "1",
+            "accounting_regime_id": "2", "fiscal_regime_id": "5",
             "address": "Calle 1", "mobile": "+573001234567", "phone": "",
         }
 
@@ -190,6 +259,49 @@ class MatiasCompanySyncTests(TestCase):
         company = Company.objects.get(nit="900123459")
         attempt = CompanySyncAttempt.objects.get(request_identifier="create-company-request")
         self.assertEqual(attempt.company_id, company.id)
+        self.assertEqual(create_mock.call_args.kwargs["payload"]["identity_document_id"], 3)
+        self.assertEqual(create_mock.call_args.kwargs["payload"]["type_organization_id"], 1)
+        self.assertEqual(create_mock.call_args.kwargs["payload"]["tax_regime_id"], 2)
+        self.assertEqual(create_mock.call_args.kwargs["payload"]["tax_level_id"], 5)
+
+    @patch.object(MatiasCompanyClient, "create_company")
+    @patch.object(MatiasCompanyClient, "list_companies")
+    def test_retry_after_uncertain_create_reconciles_without_posting_again(self, list_mock, create_mock):
+        company = Company.objects.create(
+            environment="sandbox", legal_name="Empresa pendiente", nit="900123459",
+            email="pending@example.test", owner_first_name="New", owner_last_name="Owner",
+            country_id="1", city_id="1", address="Calle 1", mobile="+573001234567",
+        )
+        link = CompanyProviderLink.objects.create(
+            company=company, environment="sandbox",
+            provider_status=CompanyProviderLink.STATUS_PENDING_CREATION,
+        )
+        CompanySyncAttempt.objects.create(
+            company=company, operation="CREATE", request_identifier="uncertain-create",
+            http_method="POST", http_status=0, error_code="TIMEOUT",
+            error_message="timeout",
+        )
+        list_mock.return_value = {
+            "ok": True, "status_code": 200,
+            "data": {"success": True, "dataRecords": {"data": [], "last_page": 1}},
+            "response_time_ms": 5, "endpoint": "/company/customers",
+        }
+        data = {
+            "nit": "900123459", "email": "pending@example.test", "company_name": "Empresa pendiente",
+            "first_name": "New", "last_name": "Owner", "password": "safe-password-123",
+            "password_confirmation": "safe-password-123", "country_id": "1", "city_id": "1",
+            "identity_document_id": "3", "organization_type_id": "1",
+            "accounting_regime_id": "1", "fiscal_regime_id": "5",
+            "address": "Calle 1", "mobile": "+573001234567", "phone": "",
+        }
+
+        result = self.service.create_company(data=data, request_id="uncertain-create")
+
+        self.assertEqual(result, company)
+        create_mock.assert_not_called()
+        link.refresh_from_db()
+        self.assertEqual(link.provider_status, CompanyProviderLink.STATUS_PENDING_CREATION)
+        self.assertEqual(link.last_error_code, "REMOTE_CREATION_UNCONFIRMED")
 
     @patch("apps.companies.services.write_audit_log")
     @patch.object(MatiasCompanyClient, "disable_company")

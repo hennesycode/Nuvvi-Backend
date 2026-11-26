@@ -30,8 +30,8 @@ class CompanySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Company
-        fields = ["id", "environment", "legal_name", "nit", "email", "owner_first_name", "owner_last_name", "owner_user", "identity_document_id", "identity_document_code", "identity_document_name", "verification_digit", "organization_type_id", "organization_type_code", "organization_type_name", "accounting_regime_id", "accounting_regime_code", "accounting_regime_name", "fiscal_regime_id", "fiscal_regime_code", "fiscal_regime_name", "country_id", "department_id", "city_id", "address", "mobile", "phone", "notes", "assigned_executive", "local_status", "local_status_label", "onboarding_status", "onboarding_status_label", "created_by", "created_at", "updated_at", "archived_at", "provider_link", "recent_attempts"]
-        read_only_fields = ["id", "created_by", "created_at", "updated_at", "archived_at", "provider_link", "recent_attempts", "local_status_label", "onboarding_status_label"]
+        fields = ["id", "tenant", "environment", "legal_name", "nit", "email", "owner_first_name", "owner_last_name", "owner_user", "identity_document_id", "identity_document_code", "identity_document_name", "verification_digit", "organization_type_id", "organization_type_code", "organization_type_name", "accounting_regime_id", "accounting_regime_code", "accounting_regime_name", "fiscal_regime_id", "fiscal_regime_code", "fiscal_regime_name", "country_id", "department_id", "city_id", "address", "mobile", "phone", "notes", "assigned_executive", "local_status", "local_status_label", "onboarding_status", "onboarding_status_label", "created_by", "created_at", "updated_at", "archived_at", "provider_link", "recent_attempts"]
+        read_only_fields = ["id", "tenant", "created_by", "created_at", "updated_at", "archived_at", "provider_link", "recent_attempts", "local_status_label", "onboarding_status_label"]
 
     def get_provider_link(self, obj):
         environment = self.context.get("environment") or MatiasConnection.ENVIRONMENT_SANDBOX
@@ -44,8 +44,8 @@ class CompanySerializer(serializers.ModelSerializer):
 
 class CompanyCreateSerializer(serializers.Serializer):
     request_id = serializers.CharField(max_length=80)
-    company_name = serializers.CharField(max_length=255)
-    nit = serializers.CharField(max_length=50)
+    company_name = serializers.CharField(max_length=100)
+    nit = serializers.CharField(max_length=15)
     identity_document_id = serializers.CharField(max_length=50)
     identity_document_code = serializers.CharField(max_length=20, required=False, allow_blank=True)
     identity_document_name = serializers.CharField(max_length=120, required=False, allow_blank=True)
@@ -60,23 +60,42 @@ class CompanyCreateSerializer(serializers.Serializer):
     fiscal_regime_code = serializers.CharField(max_length=20, required=False, allow_blank=True)
     fiscal_regime_name = serializers.CharField(max_length=160, required=False, allow_blank=True)
     email = serializers.EmailField()
-    first_name = serializers.CharField(max_length=120)
-    last_name = serializers.CharField(max_length=120)
+    first_name = serializers.CharField(max_length=100)
+    last_name = serializers.CharField(max_length=100)
     country_id = serializers.CharField(max_length=50)
     department_id = serializers.CharField(max_length=50, required=False, allow_blank=True)
     city_id = serializers.CharField(max_length=50)
     address = serializers.CharField(max_length=255)
     mobile = serializers.CharField(max_length=50)
     phone = serializers.CharField(max_length=50)
-    password = serializers.CharField(write_only=True, trim_whitespace=False)
+    password = serializers.CharField(min_length=8, write_only=True, trim_whitespace=False)
     password_confirmation = serializers.CharField(write_only=True, trim_whitespace=False)
     environment = serializers.ChoiceField(choices=MatiasConnection.ENVIRONMENT_CHOICES, default=MatiasConnection.ENVIRONMENT_SANDBOX)
+    tenant_id = serializers.IntegerField(required=False, allow_null=True)
+
+    def validate_tenant_id(self, value):
+        if value is None:
+            return value
+        from apps.tenants.models import Tenant
+        if not Tenant.objects.filter(pk=value).exists():
+            raise serializers.ValidationError("La cuenta comercial seleccionada no existe.")
+        return value
 
     def validate(self, attrs):
         attrs["nit"] = normalize_nit(attrs["nit"])
         attrs["email"] = normalize_email(attrs["email"])
         if not attrs["nit"] or not attrs["nit"].isdigit():
             raise serializers.ValidationError({"nit": "La identificación debe contener solo números."})
+        for field in (
+            "identity_document_id",
+            "organization_type_id",
+            "accounting_regime_id",
+            "fiscal_regime_id",
+            "country_id",
+            "city_id",
+        ):
+            if not str(attrs[field]).isdigit():
+                raise serializers.ValidationError({field: "El identificador del catálogo debe ser numérico."})
         prior_attempt = CompanySyncAttempt.objects.filter(
             request_identifier=attrs["request_id"], operation="CREATE", company__isnull=False,
         ).select_related("company", "company__owner_user").first()
@@ -183,7 +202,7 @@ class CompanyUpdateSerializer(serializers.Serializer):
 
 
 class CompanySettingSerializer(serializers.Serializer):
-    setting_key = serializers.CharField(max_length=120)
+    setting_id = serializers.IntegerField(min_value=1)
     setting_value = serializers.CharField(allow_blank=True)
     environment = serializers.ChoiceField(choices=MatiasConnection.ENVIRONMENT_CHOICES, default=MatiasConnection.ENVIRONMENT_SANDBOX)
 

@@ -147,7 +147,7 @@ class CompanySettingsView(APIView):
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         try:
-            data = CompanyApplicationService(user=request.user, request=request, environment=serializer.validated_data["environment"]).update_setting(get_object_or_404(Company, pk=pk), key=serializer.validated_data["setting_key"], value=serializer.validated_data["setting_value"])
+            data = CompanyApplicationService(user=request.user, request=request, environment=serializer.validated_data["environment"]).update_setting(get_object_or_404(Company, pk=pk), setting_id=serializer.validated_data["setting_id"], value=serializer.validated_data["setting_value"])
         except CompanyValidationError as exc:
             return validation_error_response(exc)
         return Response(data)

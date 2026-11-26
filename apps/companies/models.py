@@ -31,6 +31,9 @@ class Company(models.Model):
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    # Commercial account grouping: a Tenant may own/manage multiple NITs.
+    # Provider client_uuid remains scoped to a CompanyProviderLink + environment.
+    tenant = models.ForeignKey("tenants.Tenant", on_delete=models.PROTECT, null=True, blank=True, related_name="companies")
     environment = models.CharField(max_length=20, default="sandbox")
     legal_name = models.CharField(max_length=255)
     nit = models.CharField(max_length=50, db_index=True)

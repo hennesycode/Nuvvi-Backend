@@ -1,3 +1,4 @@
+import json
 import time
 
 from django.db import transaction
@@ -5,6 +6,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from apps.accounts.models import User
+from apps.tenants.models import Tenant, TenantUser
 from apps.audit.models import AuditLog
 from apps.audit.services import write_audit_log
 from apps.dian.matias_service import decrypt_secret, get_connection, get_records, has_data_records, matias_request, response_success, sanitized_payload
@@ -81,7 +83,8 @@ def extract_remote_company(raw):
         return {"id": "", "client_uuid": "", "name": "", "nit": "", "email": "", "enabled": False, "status": "", "subscription": {}, "raw": {}}
     records = remote_records(raw)
     data = records[0] if records else raw.get("data") if isinstance(raw.get("data"), dict) else raw
-    enabled = data.get("enabled", data.get("active", data.get("is_active")))
+    relation = data.get("company") if isinstance(data.get("company"), dict) else {}
+    enabled = relation.get("active", data.get("enabled", data.get("active", data.get("is_active"))))
     return {
         "id": str(data.get("id") or data.get("company_id") or data.get("matias_company_id") or data.get("external_id") or ""),
         "client_uuid": str(data.get("client_uuid") or data.get("uuid") or data.get("company_uuid") or data.get("customer_uuid") or ""),
@@ -104,7 +107,7 @@ def is_parent_company(remote, connection):
 def provider_status_for_remote(remote):
     # MATIAS's documented customer listing guarantees client_uuid, not a numeric id.
     if remote["client_uuid"]:
-        return CompanyProviderLink.STATUS_REGISTERED
+        return CompanyProviderLink.STATUS_REGISTERED if remote["enabled"] else CompanyProviderLink.STATUS_REMOTE_DISABLED
     return CompanyProviderLink.STATUS_REMOTE_CREATED_IDENTIFIERS_PENDING
 
 
@@ -116,8 +119,11 @@ class MatiasCompanyClient:
     def _request(self, endpoint, *, method="GET", payload=None):
         return matias_request(self.connection, endpoint, method=method, token=self.token, payload=payload)
 
-    def list_companies(self):
-        return self._request("/company/customers")
+    def list_companies(self, *, page=None, is_active=1):
+        endpoint = f"/company/customers?is_active={int(is_active)}"
+        if page is not None:
+            endpoint = f"{endpoint}&page={int(page)}"
+        return self._request(endpoint)
 
     def create_company(self, *, parent_uuid, payload):
         return self._request(f"/company/{parent_uuid}/customer", method="POST", payload=payload)
@@ -140,8 +146,13 @@ class MatiasCompanyClient:
     def get_settings(self, *, client_uuid):
         return self._request(f"/company/settings?client_uuid={client_uuid}")
 
-    def update_setting(self, *, client_uuid, key, value):
-        return self._request(f"/company/settings?client_uuid={client_uuid}", method="PUT", payload={"setting_key": key, "setting_value": value})
+    def update_setting(self, *, client_uuid, setting_id, value):
+        records = json.dumps([{"id": int(setting_id), "value": str(value)}], separators=(",", ":"))
+        return self._request(
+            f"/company/settings?client_uuid={client_uuid}",
+            method="PUT",
+            payload={"records": records},
+        )
 
 
 class CompanyApplicationService:
@@ -182,11 +193,11 @@ class CompanyApplicationService:
         return CompanySyncAttempt.objects.create(request_identifier=None, **values)
 
     def find_remote_match(self, *, nit, email):
-        response = self.client.list_companies()
+        items, response = self.list_all_remote_companies()
         if not response["ok"]:
             return None, response
         remotes = []
-        for item in remote_records(response["data"]):
+        for item in items:
             remote = extract_remote_company(item)
             if is_parent_company(remote, self.connection):
                 continue
@@ -197,6 +208,32 @@ class CompanyApplicationService:
                 return remote, response
         return None, response
 
+    def list_all_remote_companies(self):
+        """Read every documented page so duplicate checks and reconciliation are complete."""
+        items = []
+        response = {}
+        for is_active in (1, 0):
+            response = self.client.list_companies(is_active=is_active)
+            if not response["ok"] or not response_success(response.get("data")) or not has_data_records(response.get("data")):
+                return [], response
+
+            data_records = response["data"].get("dataRecords", {})
+            last_page = data_records.get("last_page", 1) if isinstance(data_records, dict) else 1
+            try:
+                last_page = int(last_page or 1)
+            except (TypeError, ValueError):
+                return [], {**response, "ok": False, "error": "El proveedor devolvió una paginación inválida."}
+            if last_page < 1 or last_page > 1000:
+                return [], {**response, "ok": False, "error": "El proveedor devolvió un número de páginas inválido."}
+
+            items.extend(remote_records(response["data"]))
+            for page in range(2, last_page + 1):
+                response = self.client.list_companies(page=page, is_active=is_active)
+                if not response["ok"] or not response_success(response.get("data")) or not has_data_records(response.get("data")):
+                    return [], response
+                items.extend(remote_records(response["data"]))
+        return items, response
+
     def update_linked_companies_count(self, count):
         if self.connection.linked_companies_count != count:
             self.connection.linked_companies_count = count
@@ -204,13 +241,13 @@ class CompanyApplicationService:
 
     def synchronize_remote_companies(self):
         """Import MATIAS customer accounts without inventing NUVVI login credentials."""
-        response = self.client.list_companies()
+        remote_items, response = self.list_all_remote_companies()
         self.record_attempt(operation="LIST_CUSTOMERS", response=response, method="GET", successful=response["ok"])
         if not response["ok"] or not response_success(response["data"]) or not has_data_records(response["data"]):
             raise CompanyValidationError(response.get("error") or "El proveedor no devolvió un listado válido de empresas cliente.")
 
         remote_companies = []
-        for item in remote_records(response["data"]):
+        for item in remote_items:
             remote = extract_remote_company(item)
             if not is_parent_company(remote, self.connection):
                 remote_companies.append((item, remote))
@@ -331,6 +368,10 @@ class CompanyApplicationService:
         owner_user.set_password(data["password"])
         owner_user.save()
         company = Company.objects.create(
+            tenant=Tenant.objects.get(pk=data["tenant_id"]) if data.get("tenant_id") else Tenant.objects.create(
+                name=str(data["company_name"]).strip(), legal_name=str(data["company_name"]).strip(),
+                nit=nit, email=email, status=Tenant.Status.ACTIVE,
+            ),
             legal_name=str(data["company_name"]).strip(),
             environment=self.connection.environment,
             nit=nit,
@@ -361,6 +402,10 @@ class CompanyApplicationService:
             onboarding_status=Company.ONBOARDING_COMPANY_REGISTERED,
             created_by=self.user if getattr(self.user, "is_authenticated", False) else None,
         )
+        TenantUser.objects.update_or_create(
+            tenant=company.tenant, user=owner_user,
+            defaults={"role": TenantUser.Role.OWNER, "is_active": True},
+        )
         link = CompanyProviderLink.objects.create(company=company, provider=CompanyProviderLink.PROVIDER_MATIAS, environment=self.connection.environment, parent_company_uuid=self.connection.parent_company_uuid, provider_status=CompanyProviderLink.STATUS_PENDING_CREATION)
         write_audit_log(
             request=self.request,
@@ -377,9 +422,39 @@ class CompanyApplicationService:
         self.ensure_ready()
         nit = normalize_nit(data["nit"])
         email = normalize_email(data["email"])
+        previous_attempt = CompanySyncAttempt.objects.filter(
+            request_identifier=request_id, operation="CREATE", company__isnull=False
+        ).select_related("company").first()
+        if previous_attempt and (
+            previous_attempt.company.environment != self.connection.environment
+            or previous_attempt.company.nit != nit
+            or normalize_email(previous_attempt.company.email) != email
+        ):
+            raise CompanyValidationError("El identificador de solicitud ya fue usado con otros datos.")
+
         remote, list_response = self.find_remote_match(nit=nit, email=email)
         if not list_response["ok"]:
             raise CompanyValidationError(list_response.get("error") or "No fue posible verificar empresas existentes en el proveedor antes de crear.")
+        if previous_attempt:
+            company = previous_attempt.company
+            link = company.provider_links.filter(
+                provider=CompanyProviderLink.PROVIDER_MATIAS,
+                environment=self.connection.environment,
+            ).first()
+            if previous_attempt.http_status == 422:
+                raise CompanyValidationError(previous_attempt.error_message or "MATIAS rechazó la solicitud por datos inválidos.")
+            if remote and link:
+                self.update_link_from_remote(link, remote)
+                self.record_attempt(company=company, operation="CREATE", request_id=request_id, response=list_response, successful=True)
+            elif link and link.provider_status != CompanyProviderLink.STATUS_REGISTERED:
+                # The first POST may have reached MATIAS even if its response was lost.
+                # Never issue it a second time under the same idempotency key.
+                link.provider_status = CompanyProviderLink.STATUS_PENDING_CREATION
+                link.last_error_code = "REMOTE_CREATION_UNCONFIRMED"
+                link.last_error_message = "No se confirmó el alta remota. Usa sincronizar para reconciliar antes de iniciar otra solicitud."
+                link.save(update_fields=["provider_status", "last_error_code", "last_error_message", "updated_at"])
+            return company
+
         company, link, reused = self.create_local_company(data=data, request_id=request_id)
         if reused and link and link.matias_client_uuid and link.provider_status == CompanyProviderLink.STATUS_REGISTERED:
             return company
@@ -398,6 +473,10 @@ class CompanyApplicationService:
             "dni": company.nit,
             "country_id": int(data["country_id"]),
             "city_id": int(data["city_id"]),
+            "identity_document_id": int(data["identity_document_id"]),
+            "type_organization_id": int(data["organization_type_id"]),
+            "tax_regime_id": int(data["accounting_regime_id"]),
+            "tax_level_id": int(data["fiscal_regime_id"]),
             "address": company.address,
             "mobile": company.mobile,
             "phone": company.phone,
@@ -421,10 +500,14 @@ class CompanyApplicationService:
             raise CompanyValidationError(link.last_error_message)
 
         if not remote:
-            link.provider_status = CompanyProviderLink.STATUS_REMOTE_CREATED_IDENTIFIERS_PENDING if success else CompanyProviderLink.STATUS_SYNC_ERROR
+            link.provider_status = CompanyProviderLink.STATUS_REMOTE_CREATED_IDENTIFIERS_PENDING if success else CompanyProviderLink.STATUS_PENDING_CREATION
             link.last_sync_at = timezone.now()
-            link.last_error_code = "REMOTE_NOT_FOUND_AFTER_CREATE"
-            link.last_error_message = "El proveedor aceptó o dejó incierta la creación, pero aún no devolvió sus identificadores. Usa sincronizar para reconciliar."
+            link.last_error_code = "REMOTE_NOT_FOUND_AFTER_CREATE" if success else "REMOTE_CREATION_UNCONFIRMED"
+            link.last_error_message = (
+                "El proveedor aceptó la creación, pero aún no devolvió sus identificadores. Usa sincronizar para reconciliar."
+                if success else
+                "No se pudo confirmar el resultado del alta. Usa sincronizar para reconciliar antes de iniciar otra solicitud."
+            )
             link.save()
             return company
         return company
@@ -575,11 +658,11 @@ class CompanyApplicationService:
             raise CompanyValidationError(response.get("error") or "No se pudo consultar la configuración del proveedor.")
         return sanitized_payload(response["data"])
 
-    def update_setting(self, company, *, key, value):
+    def update_setting(self, company, *, setting_id, value):
         link = company.provider_links.filter(provider=CompanyProviderLink.PROVIDER_MATIAS, environment=self.connection.environment).first()
         if not link or not link.matias_client_uuid:
             raise CompanyValidationError("La empresa no tiene identificador en el proveedor para actualizar la configuración.")
-        response = self.client.update_setting(client_uuid=link.matias_client_uuid, key=key, value=value)
+        response = self.client.update_setting(client_uuid=link.matias_client_uuid, setting_id=setting_id, value=value)
         self.record_attempt(company=company, operation="SETTING", response=response, method="PUT", successful=response["ok"])
         if not response["ok"]:
             raise CompanyValidationError(response.get("error") or "No se pudo actualizar la configuración del proveedor.")
