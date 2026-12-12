@@ -463,3 +463,23 @@ class MatiasCompanySyncTests(TestCase):
 
         self.assertTrue(Company.objects.filter(pk=company.pk).exists())
         self.assertTrue(CompanySyncAttempt.objects.filter(company=company, request_identifier="create-client-real-audit").exists())
+
+    def test_delete_archives_locally_when_client_not_registered_in_provider(self):
+        owner = User.objects.create_user(email="unsynced@example.test", full_name="Unsynced Owner")
+        company = Company.objects.create(
+            environment="sandbox", legal_name="Cliente no sincronizado", nit="900999111",
+            email="unsynced@example.test", owner_first_name="Unsynced", owner_last_name="Owner",
+            owner_user=owner, country_id="45", city_id="149", address="Calle 1", mobile="+573001234567",
+        )
+        CompanyProviderLink.objects.create(
+            company=company, environment="sandbox",
+            provider_status=CompanyProviderLink.STATUS_REMOTE_NOT_FOUND,
+        )
+
+        self.service.archive_company(company)
+
+        company.refresh_from_db()
+        owner.refresh_from_db()
+        self.assertEqual(company.local_status, Company.LOCAL_ARCHIVED)
+        self.assertIsNotNone(company.archived_at)
+        self.assertFalse(owner.is_active)

@@ -614,10 +614,40 @@ class CompanyApplicationService:
         return company
 
     def archive_company(self, company):
-        self.ensure_ready()
         link = company.provider_links.filter(provider=CompanyProviderLink.PROVIDER_MATIAS, environment=self.connection.environment).first()
+        if link and not link.matias_client_uuid and link.provider_status in (
+            CompanyProviderLink.STATUS_PENDING_CREATION,
+            CompanyProviderLink.STATUS_REMOTE_CREATED_IDENTIFIERS_PENDING,
+        ):
+            self.ensure_ready()
+            remote, list_response = self.find_remote_match(nit=company.nit, email=company.email)
+            if not list_response["ok"]:
+                raise CompanyValidationError(list_response.get("error") or "No se pudo verificar si el cliente existe en el proveedor antes de eliminar.")
+            if remote:
+                self.update_link_from_remote(link, remote)
+
         if not link or not link.matias_client_uuid:
-            raise CompanyValidationError("No se puede eliminar la empresa porque no hay un identificador remoto válido. Sincronízala primero.")
+            if link:
+                link.enabled_in_provider = False
+                link.last_sync_at = timezone.now()
+                link.save(update_fields=["enabled_in_provider", "last_sync_at", "updated_at"])
+            company.local_status = Company.LOCAL_ARCHIVED
+            company.archived_at = timezone.now()
+            company.save(update_fields=["local_status", "archived_at", "updated_at"])
+            if company.owner_user_id:
+                User.objects.filter(pk=company.owner_user_id).update(is_active=False)
+            write_audit_log(
+                request=self.request,
+                action="empresa_eliminada",
+                entity="Company",
+                entity_id=company.id,
+                status=AuditLog.STATUS_SUCCESS,
+                message="Cliente archivado en NUVVI (no estaba registrado en el proveedor).",
+                metadata={"environment": self.connection.environment, "provider_client_uuid": ""},
+            )
+            return company
+
+        self.ensure_ready()
         response = self.client.disable_company(client_uuid=link.matias_client_uuid)
         successful = response["ok"] and response_success(response.get("data"))
         self.record_attempt(company=company, operation="DELETE", response=response, method="DELETE", successful=successful, error_code=str(response.get("status_code") or ""))
