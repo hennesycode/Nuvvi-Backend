@@ -548,7 +548,23 @@ class MatiasCompanySyncTests(TestCase):
         ):
             self.assertTrue(serializer.is_valid(), serializer.errors)
 
-        restored = self.service.create_company(data=serializer.validated_data, request_id="restore-archived-1")
+        from .services import CompanyRestoreConfirmationRequired
+
+        with self.assertRaises(CompanyRestoreConfirmationRequired) as ctx:
+            self.service.create_company(data=serializer.validated_data, request_id="restore-archived-1")
+        self.assertEqual(ctx.exception.payload["code"], "RESTORE_CONFIRMATION_REQUIRED")
+        self.assertEqual(ctx.exception.payload["existing_name"], "OLD SAS")
+
+        list_mock.side_effect = [
+            {"ok": True, "status_code": 200, "data": {"success": True, "dataRecords": {"data": []}}},
+            {"ok": True, "status_code": 200, "data": {"success": True, "dataRecords": {"data": [
+                {"uuid": "matias-archived-uuid", "id": 55, "company_name": "OLD SAS", "dni": "900555666", "email": "archived@gmail.com", "active": 0}
+            ]}}},
+        ]
+        restored = self.service.create_company(
+            data={**serializer.validated_data, "confirm_restore": True},
+            request_id="restore-archived-1",
+        )
 
         self.assertEqual(restored.pk, archived_company.pk)
         self.assertIsNone(restored.archived_at)

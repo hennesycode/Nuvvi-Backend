@@ -21,6 +21,21 @@ class CompanyValidationError(ValueError):
     pass
 
 
+class CompanyRestoreConfirmationRequired(CompanyValidationError):
+    def __init__(self, *, existing_name="", existing_email="", existing_nit="", in_matias=False, matias_disabled=False, in_nuvvi_archived=False):
+        self.payload = {
+            "code": "RESTORE_CONFIRMATION_REQUIRED",
+            "detail": f"Ya existe un cliente registrado ({existing_name or existing_email}) con este correo o identificación. ¿Deseas restaurarlo y actualizar sus datos?",
+            "existing_name": existing_name,
+            "existing_email": existing_email,
+            "existing_nit": existing_nit,
+            "in_matias": in_matias,
+            "matias_disabled": matias_disabled,
+            "in_nuvvi_archived": in_nuvvi_archived,
+        }
+        super().__init__(self.payload["detail"])
+
+
 def normalize_nit(value):
     return "".join(ch for ch in str(value or "").strip().upper() if ch.isalnum())
 
@@ -650,6 +665,23 @@ class CompanyApplicationService:
                 link.last_error_message = "No se confirmó el alta remota. Usa sincronizar para reconciliar antes de iniciar otra solicitud."
                 link.save(update_fields=["provider_status", "last_error_code", "last_error_message", "updated_at"])
             return company
+
+        archived_company = (
+            Company.objects.filter(environment=self.connection.environment, archived_at__isnull=False)
+            .filter(Q(nit=nit) | Q(email__iexact=email))
+            .select_related("owner_user", "tenant")
+            .first()
+        )
+        if not data.get("confirm_restore") and (archived_company or remote):
+            existing_name = (remote or {}).get("name") or (archived_company.legal_name if archived_company else "")
+            raise CompanyRestoreConfirmationRequired(
+                existing_name=existing_name,
+                existing_email=(remote or {}).get("email") or (archived_company.email if archived_company else email),
+                existing_nit=(remote or {}).get("nit") or (archived_company.nit if archived_company else nit),
+                in_matias=bool(remote),
+                matias_disabled=bool(remote and not remote.get("enabled")),
+                in_nuvvi_archived=bool(archived_company),
+            )
 
         company, link, reused = self.create_local_company(data=data, request_id=request_id)
         if reused and link and link.matias_client_uuid and link.provider_status == CompanyProviderLink.STATUS_REGISTERED:

@@ -74,6 +74,7 @@ class CompanyCreateSerializer(serializers.Serializer):
     password_confirmation = serializers.CharField(write_only=True, trim_whitespace=False)
     environment = serializers.ChoiceField(choices=MatiasConnection.ENVIRONMENT_CHOICES, default=MatiasConnection.ENVIRONMENT_SANDBOX)
     tenant_id = serializers.IntegerField(required=False, allow_null=True)
+    confirm_restore = serializers.BooleanField(required=False, default=False)
 
     def validate_tenant_id(self, value):
         if value is None:

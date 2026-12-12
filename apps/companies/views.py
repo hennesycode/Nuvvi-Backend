@@ -14,7 +14,7 @@ from apps.accounts.models import User
 
 from .models import Company, CompanySyncAttempt
 from .serializers import CompanyCreateSerializer, CompanySerializer, CompanySettingSerializer, CompanyUpdateSerializer, fetch_catalogs
-from .services import CompanyApplicationService, CompanyValidationError, MatiasCompanyClient, has_valid_email_domain, normalize_email, normalize_nit, search_companies
+from .services import CompanyApplicationService, CompanyRestoreConfirmationRequired, CompanyValidationError, MatiasCompanyClient, has_valid_email_domain, normalize_email, normalize_nit, search_companies
 
 
 def environment_from_request(request):
@@ -51,6 +51,8 @@ class CompanyListCreateView(APIView):
         try:
             service = CompanyApplicationService(user=request.user, request=request, environment=serializer.validated_data["environment"])
             company = service.create_company(data=serializer.validated_data, request_id=serializer.validated_data["request_id"])
+        except CompanyRestoreConfirmationRequired as exc:
+            return Response(exc.payload, status=status.HTTP_409_CONFLICT)
         except CompanyValidationError as exc:
             return validation_error_response(exc)
         return Response(CompanySerializer(company, context={"environment": serializer.validated_data["environment"]}).data, status=status.HTTP_201_CREATED)
