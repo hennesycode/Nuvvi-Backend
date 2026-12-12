@@ -1,4 +1,5 @@
 import json
+import socket
 import time
 
 from django.db import transaction
@@ -35,6 +36,20 @@ def calculate_nit_verification_digit(value):
 
 def normalize_email(value):
     return str(value or "").strip().lower()
+
+
+def has_valid_email_domain(email):
+    normalized = normalize_email(email)
+    if "@" not in normalized:
+        return False
+    domain = normalized.rsplit("@", 1)[1].strip()
+    if not domain or "." not in domain:
+        return False
+    try:
+        socket.getaddrinfo(domain, None)
+        return True
+    except OSError:
+        return False
 
 
 def unique_company_username(email):

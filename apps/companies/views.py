@@ -13,7 +13,7 @@ from apps.accounts.models import User
 
 from .models import Company, CompanySyncAttempt
 from .serializers import CompanyCreateSerializer, CompanySerializer, CompanySettingSerializer, CompanyUpdateSerializer, fetch_catalogs
-from .services import CompanyApplicationService, CompanyValidationError, MatiasCompanyClient, normalize_email, normalize_nit, search_companies
+from .services import CompanyApplicationService, CompanyValidationError, MatiasCompanyClient, has_valid_email_domain, normalize_email, normalize_nit, search_companies
 
 
 def environment_from_request(request):
@@ -263,7 +263,8 @@ class CompanyIdentityCheckView(APIView):
                 users_by_email = users_by_email.exclude(pk=retry_company.owner_user_id)
         nit_exists = bool(nit and companies_by_nit.exists())
         email_exists = bool(email and (companies_by_email.exists() or users_by_email.exists()))
-        return Response({"nit_exists": nit_exists, "email_exists": email_exists})
+        email_domain_valid = has_valid_email_domain(email) if email else True
+        return Response({"nit_exists": nit_exists, "email_exists": email_exists, "email_domain_valid": email_domain_valid})
 
 
 class CompanyReconcileView(APIView):

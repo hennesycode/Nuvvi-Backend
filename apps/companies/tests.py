@@ -377,7 +377,9 @@ class MatiasCompanySyncTests(TestCase):
         response = CompanyIdentityCheckView.as_view()(request)
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data, {"nit_exists": True, "email_exists": True})
+        self.assertEqual(response.data["nit_exists"], True)
+        self.assertEqual(response.data["email_exists"], True)
+        self.assertEqual(response.data["email_domain_valid"], False)
 
         CompanySyncAttempt.objects.create(company=Company.objects.get(nit="900123458"), operation="CREATE", request_identifier="retry-key")
         retry_request = APIRequestFactory().get("/api/admin/companies/identity-check/", {
@@ -387,7 +389,8 @@ class MatiasCompanySyncTests(TestCase):
 
         retry_response = CompanyIdentityCheckView.as_view()(retry_request)
 
-        self.assertEqual(retry_response.data, {"nit_exists": False, "email_exists": False})
+        self.assertEqual(retry_response.data["nit_exists"], False)
+        self.assertEqual(retry_response.data["email_exists"], False)
 
     @patch("apps.companies.services.write_audit_log")
     @patch.object(MatiasCompanyClient, "get_company")

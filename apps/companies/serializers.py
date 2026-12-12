@@ -5,7 +5,7 @@ from apps.dian.models import MatiasConnection
 from apps.accounts.models import User
 
 from .models import Company, CompanyProviderLink, CompanySyncAttempt
-from .services import normalize_email, normalize_nit, remote_records
+from .services import has_valid_email_domain, normalize_email, normalize_nit, remote_records
 
 
 class CompanyProviderLinkSerializer(serializers.ModelSerializer):
@@ -119,6 +119,8 @@ class CompanyCreateSerializer(serializers.Serializer):
             raise serializers.ValidationError({"nit": "Ya existe una empresa con esta identificación en este ambiente."})
         if email_matches.exists() or user_matches.exists():
             raise serializers.ValidationError({"email": "Ya existe una empresa o usuario con este correo."})
+        if not has_valid_email_domain(attrs["email"]):
+            raise serializers.ValidationError({"email": "El dominio del correo electrónico no existe en DNS."})
         if attrs.get("verification_digit") and not str(attrs["verification_digit"]).isdigit():
             raise serializers.ValidationError({"verification_digit": "El dígito de verificación debe ser numérico."})
         if not str(attrs.get("mobile", "")).startswith("+57") or len(str(attrs.get("mobile", "")).replace("+57", "")) != 10:
