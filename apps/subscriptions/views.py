@@ -430,7 +430,29 @@ class SubscriptionPaymentViewSet(viewsets.ModelViewSet):
     serializer_class = SubscriptionPaymentSerializer
     permission_classes = [IsAuthenticated, FinanceOrSuperAdmin]
     queryset = SubscriptionPayment.objects.select_related("subscription", "subscription__tenant", "subscription__plan")
-    http_method_names = ["get", "post", "head", "options"]
+    http_method_names = ["get", "post", "delete", "head", "options"]
+
+    def destroy(self, request, *args, **kwargs):
+        with transaction.atomic():
+            payment = get_object_or_404(
+                SubscriptionPayment.objects.select_for_update().select_related("subscription"),
+                pk=kwargs["pk"],
+            )
+            if payment.status != SubscriptionPayment.Status.PENDING:
+                raise ValidationError("Solo se pueden eliminar pagos pendientes (no verificados).")
+            SubscriptionHistory.objects.create(
+                subscription=payment.subscription,
+                actor=request.user,
+                action="payment_deleted",
+                details={
+                    "payment_id": payment.pk,
+                    "amount": str(payment.amount),
+                    "payment_method": payment.payment_method,
+                    "payment_kind": payment.payment_kind,
+                },
+            )
+            payment.delete()
+        return Response(status=204)
 
     def get_queryset(self):
         qs = super().get_queryset()
