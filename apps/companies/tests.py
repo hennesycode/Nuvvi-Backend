@@ -483,3 +483,14 @@ class MatiasCompanySyncTests(TestCase):
         self.assertEqual(company.local_status, Company.LOCAL_ARCHIVED)
         self.assertIsNotNone(company.archived_at)
         self.assertFalse(owner.is_active)
+
+    def test_has_valid_email_domain_rejects_reserved_domains_like_example_com(self):
+        from .services import has_valid_email_domain
+
+        self.assertFalse(has_valid_email_domain("qa@example.com"))
+        self.assertFalse(has_valid_email_domain("qa@pruebas.example.com"))
+        self.assertFalse(has_valid_email_domain("qa@localhost"))
+        with patch("apps.companies.services._query_mx_records", return_value=True):
+            self.assertTrue(has_valid_email_domain("qa@gmail.com"))
+        with patch("apps.companies.services._query_mx_records", return_value=False):
+            self.assertFalse(has_valid_email_domain("qa@sin-mx.invalid-domain.co"))

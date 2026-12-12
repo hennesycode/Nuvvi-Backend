@@ -1,5 +1,6 @@
 import json
 import socket
+import struct
 import time
 
 from django.db import transaction
@@ -38,13 +39,69 @@ def normalize_email(value):
     return str(value or "").strip().lower()
 
 
+_RESERVED_EMAIL_DOMAINS = {
+    "example.com",
+    "example.org",
+    "example.net",
+    "localhost",
+}
+_RESERVED_EMAIL_TLDS = ("example", "test", "invalid", "localhost", "local")
+
+
+def _query_mx_records(domain):
+    """Query DNS MX records via UDP (type 15). Returns True/False, or None if DNS is unreachable."""
+    labels = [part.encode("idna") for part in domain.split(".") if part]
+    if not labels:
+        return False
+    qname = b"".join(struct.pack("!B", len(label)) + label for label in labels) + b"\x00"
+    header = struct.pack("!HHHHHH", 0x4E56, 0x0100, 1, 0, 0, 0)
+    packet = header + qname + struct.pack("!HH", 15, 1)  # QTYPE=MX(15), QCLASS=IN(1)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(2.0)
+            sock.sendto(packet, ("8.8.8.8", 53))
+            response, _ = sock.recvfrom(512)
+        if len(response) < 12:
+            return None
+        _, flags, _, ancount, _, _ = struct.unpack("!HHHHHH", response[:12])
+        rcode = flags & 0x0F
+        if rcode == 3 or ancount == 0:  # NXDOMAIN or no MX answers
+            return False
+        # Verify it's not a Null MX (RFC 7505: preference=0, exchange=root '.')
+        offset = 12 + len(qname) + 4
+        if offset + 12 <= len(response):
+            # Skip compressed/uncompressed name
+            if (response[offset] & 0xC0) == 0xC0:
+                offset += 2
+            else:
+                while offset < len(response) and response[offset] != 0:
+                    offset += 1 + response[offset]
+                offset += 1
+            if offset + 10 <= len(response):
+                rtype, _, _, rdlength = struct.unpack("!HHIH", response[offset : offset + 10])
+                rdata_start = offset + 10
+                if ancount == 1 and rtype == 15 and rdlength == 3 and rdata_start + 3 <= len(response):
+                    pref = struct.unpack("!H", response[rdata_start : rdata_start + 2])[0]
+                    if pref == 0 and response[rdata_start + 2] == 0:
+                        return False
+        return True
+    except OSError:
+        return None
+
+
 def has_valid_email_domain(email):
     normalized = normalize_email(email)
     if "@" not in normalized:
         return False
-    domain = normalized.rsplit("@", 1)[1].strip()
+    domain = normalized.rsplit("@", 1)[1].strip().rstrip(".")
     if not domain or "." not in domain:
         return False
+    tld = domain.rsplit(".", 1)[-1]
+    if domain in _RESERVED_EMAIL_DOMAINS or tld in _RESERVED_EMAIL_TLDS:
+        return False
+    mx_result = _query_mx_records(domain)
+    if mx_result is not None:
+        return mx_result
     try:
         socket.getaddrinfo(domain, None)
         return True
