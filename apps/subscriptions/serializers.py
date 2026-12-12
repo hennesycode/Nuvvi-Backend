@@ -42,7 +42,7 @@ class SubscriptionPaymentSerializer(serializers.ModelSerializer):
             "tenant_name": sub.tenant.name if sub.tenant_id else "",
             "tenant_nit": sub.tenant.nit if sub.tenant_id else "",
             "tenant_phone": sub.tenant.phone if sub.tenant_id else "",
-            "plan_name": (sub.plan_snapshot or {}).get("name") or (sub.plan.name if sub.plan_id else ""),
+            "plan_name": obj.plan_name_snapshot or (sub.plan_snapshot or {}).get("name") or (sub.plan.name if sub.plan_id else ""),
             "billing_cycle": sub.billing_cycle,
         }
 
@@ -72,6 +72,7 @@ class SubscriptionSerializer(serializers.ModelSerializer):
     usage = serializers.SerializerMethodField()
     pricing_breakdown = serializers.SerializerMethodField()
     matias_quota = serializers.SerializerMethodField()
+    pending_plan_change = serializers.SerializerMethodField()
     history = SubscriptionHistorySerializer(many=True, read_only=True)
     agreed_price = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, write_only=True)
     planned_start = serializers.DateTimeField(required=False, write_only=True)
@@ -84,7 +85,7 @@ class SubscriptionSerializer(serializers.ModelSerializer):
                   "current_period_start", "current_period_end", "planned_period_start", "planned_period_end",
                   "price_snapshot", "discount_percent", "auto_renew",
                   "whatsapp_reminders_enabled", "whatsapp_reminder_days",
-                  "matias_quota",
+                  "matias_quota", "pending_plan_change",
                   "currency", "addons", "payments", "permissions", "effective_limits",
                   "pricing_breakdown", "usage", "history", "agreed_price", "planned_start", "planned_end",
                   "created_at", "updated_at")
@@ -95,6 +96,7 @@ class SubscriptionSerializer(serializers.ModelSerializer):
                             "matias_sync_status", "matias_quota_id", "matias_assigned_documents",
                             "matias_consumed_documents", "matias_quota_start_date", "matias_quota_end_date",
                             "matias_last_synced_at", "matias_sync_error",
+                            "pending_plan", "pending_bundle", "pending_billing_cycle", "pending_price", "pending_plan_snapshot",
                             "created_at", "updated_at", "status")
 
     def get_tenant_detail(self, obj):
@@ -124,6 +126,17 @@ class SubscriptionSerializer(serializers.ModelSerializer):
                 "price_formula": (obj.plan_snapshot or {}).get("price_formula"),
                 "catalog_discount_percent": (obj.plan_snapshot or {}).get("catalog_discount_percent"),
                 "addons": addons, "amount_due": str(subscription_period_amount(obj)), "currency": obj.currency}
+
+    def get_pending_plan_change(self, obj):
+        if not obj.pending_plan_id and not obj.pending_bundle_id:
+            return None
+        return {
+            "plan": obj.pending_plan_id,
+            "bundle": obj.pending_bundle_id,
+            "billing_cycle": obj.pending_billing_cycle or obj.billing_cycle,
+            "price": str(obj.pending_price) if obj.pending_price is not None else None,
+            "plan_name": (obj.pending_plan_snapshot or {}).get("name") or (obj.pending_bundle.name if obj.pending_bundle_id else obj.pending_plan.name),
+        }
 
     def get_matias_quota(self, obj):
         from .matias_quota_service import compute_base_quota

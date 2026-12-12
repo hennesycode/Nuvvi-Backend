@@ -115,10 +115,23 @@ def _activate_fully_paid_period(subscription, start, end, actor):
     if is_planned:
         subscription.current_period_start, subscription.current_period_end = start, end
         subscription.planned_period_start = subscription.planned_period_end = None
+        if subscription.pending_plan_id or subscription.pending_bundle_id:
+            subscription.plan = subscription.pending_plan or subscription.pending_bundle.billing_plan
+            subscription.bundle = subscription.pending_bundle
+            subscription.billing_cycle = subscription.pending_billing_cycle or subscription.billing_cycle
+            subscription.snapshot_current_plan(agreed_price=subscription.pending_price)
+            subscription.pending_plan = subscription.pending_bundle = None
+            subscription.pending_billing_cycle = ""
+            subscription.pending_price = None
+            subscription.pending_plan_snapshot = {}
     old = subscription.status
     subscription.status = Subscription.Status.ACTIVE
-    subscription.save(update_fields=["current_period_start", "current_period_end", "planned_period_start",
-                                     "planned_period_end", "status", "updated_at"])
+    subscription.save(update_fields=[
+        "current_period_start", "current_period_end", "planned_period_start", "planned_period_end",
+        "plan", "bundle", "billing_cycle", "plan_snapshot", "permissions_snapshot", "limits_snapshot", "price_snapshot",
+        "pending_plan", "pending_bundle", "pending_billing_cycle", "pending_price", "pending_plan_snapshot",
+        "status", "updated_at",
+    ])
     SubscriptionHistory.objects.create(subscription=subscription, actor=actor, action="payment_coverage_activated",
         from_status=old, to_status=subscription.status,
         details={"period_start": start.isoformat(), "period_end": end.isoformat()})
@@ -143,7 +156,8 @@ def schedule_auto_renewal(subscription, actor=None):
 
     start = subscription.current_period_end
     anchor = subscription.billing_anchor_day or start.day
-    end = add_billing_period(start, subscription.billing_cycle, anchor)
+    target_cycle = subscription.pending_billing_cycle or subscription.billing_cycle
+    end = add_billing_period(start, target_cycle, anchor)
     subscription.billing_anchor_day = anchor
     subscription.planned_period_start = start
     subscription.planned_period_end = end
@@ -158,12 +172,18 @@ def schedule_auto_renewal(subscription, actor=None):
             "updated_at",
         ]
     )
-    amount_due = subscription_period_amount(subscription, start)
+    amount_due = subscription.pending_price if subscription.pending_price is not None else subscription_period_amount(subscription, start)
+    plan_name = (
+        (subscription.pending_plan_snapshot or {}).get("name")
+        or (subscription.plan_snapshot or {}).get("name")
+        or (subscription.plan.name if subscription.plan_id else "")
+    )
     payment = SubscriptionPayment.objects.create(
         subscription=subscription,
         period_start=start,
         period_end=end,
         payment_kind="renewal",
+        plan_name_snapshot=plan_name,
         amount=amount_due,
         currency=subscription.currency,
         payment_method="auto_renewal",

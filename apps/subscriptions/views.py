@@ -277,32 +277,82 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             previous = obj.plan_snapshot
             agreed_price = request.data.get("agreed_price")
             next_cycle = request.data.get("billing_cycle", obj.billing_cycle)
+            effective_mode = request.data.get("effective_mode", "immediate")
             if next_cycle not in Subscription.BillingCycle.values:
                 raise ValidationError({"billing_cycle": "Ciclo de facturación no reconocido."})
-            obj.billing_cycle = next_cycle
             if bundle_id:
-                bundle = PlanBundle.objects.select_related("billing_plan", "payroll_plan").get(pk=bundle_id)
-                if not bundle.is_active:
+                target_bundle = PlanBundle.objects.select_related("billing_plan", "payroll_plan").get(pk=bundle_id)
+                if not target_bundle.is_active:
                     raise ValidationError("El combo no está activo.")
-                obj.bundle, obj.plan = bundle, bundle.billing_plan
+                target_plan = target_bundle.billing_plan
             else:
-                plan = Plan.objects.get(pk=plan_id)
-                if not plan.is_active:
+                target_plan = Plan.objects.get(pk=plan_id)
+                if not target_plan.is_active:
                     raise ValidationError("El plan no está activo.")
-                obj.bundle, obj.plan = None, plan
+                target_bundle = None
+            from decimal import Decimal, InvalidOperation
+            if agreed_price is not None:
+                try:
+                    agreed_price = Decimal(str(agreed_price))
+                except (InvalidOperation, TypeError, ValueError):
+                    raise ValidationError({"agreed_price": "Indica un precio acordado válido."})
+                if agreed_price < 0:
+                    raise ValidationError({"agreed_price": "El precio acordado no puede ser negativo."})
+
+            if effective_mode == "next_period" and obj.status in (Subscription.Status.ACTIVE, Subscription.Status.PAST_DUE):
+                # Preserve the current active period and all existing payments untouched;
+                # stage the new plan/rate for the next period.
+                preview = Subscription(
+                    tenant=obj.tenant,
+                    plan=target_plan,
+                    bundle=target_bundle,
+                    billing_cycle=next_cycle,
+                    currency=obj.currency,
+                )
+                try:
+                    preview.snapshot_current_plan(agreed_price=agreed_price)
+                except DjangoValidationError as exc:
+                    raise ValidationError(str(exc)) from exc
+                obj.pending_plan = target_plan
+                obj.pending_bundle = target_bundle
+                obj.pending_billing_cycle = next_cycle
+                obj.pending_price = preview.price_snapshot
+                obj.pending_plan_snapshot = preview.plan_snapshot
+                obj.save(update_fields=[
+                    "pending_plan", "pending_bundle", "pending_billing_cycle",
+                    "pending_price", "pending_plan_snapshot", "updated_at",
+                ])
+                SubscriptionHistory.objects.create(
+                    subscription=obj,
+                    actor=request.user,
+                    action="plan_change_scheduled",
+                    from_status=obj.status,
+                    to_status=obj.status,
+                    details={
+                        "from": previous,
+                        "to": preview.plan_snapshot,
+                        "previous_price": str(previous.get("price", "")),
+                        "price": str(preview.price_snapshot),
+                    },
+                )
+                return Response(self.get_serializer(obj).data)
+
+            obj.billing_cycle = next_cycle
+            obj.bundle, obj.plan = target_bundle, target_plan
+            obj.pending_plan = obj.pending_bundle = None
+            obj.pending_billing_cycle = ""
+            obj.pending_price = None
+            obj.pending_plan_snapshot = {}
             try:
-                from decimal import Decimal, InvalidOperation
-                if agreed_price is not None:
-                    try:
-                        agreed_price = Decimal(str(agreed_price))
-                    except (InvalidOperation, TypeError, ValueError):
-                        raise ValidationError({"agreed_price": "Indica un precio acordado válido."})
-                    if agreed_price < 0:
-                        raise ValidationError({"agreed_price": "El precio acordado no puede ser negativo."})
                 obj.snapshot_current_plan(agreed_price=agreed_price)
             except DjangoValidationError as exc:
                 raise ValidationError(str(exc)) from exc
-            obj.save(update_fields=["plan", "bundle", "billing_cycle", "plan_snapshot", "permissions_snapshot", "limits_snapshot", "price_snapshot", "updated_at"])
+            obj.save(update_fields=[
+                "plan", "bundle", "billing_cycle", "plan_snapshot",
+                "permissions_snapshot", "limits_snapshot", "price_snapshot",
+                "pending_plan", "pending_bundle", "pending_billing_cycle",
+                "pending_price", "pending_plan_snapshot", "updated_at",
+            ])
             SubscriptionHistory.objects.create(subscription=obj, actor=request.user, action="plan_changed",
                 from_status=obj.status, to_status=obj.status, details={"from": previous, "to": obj.plan_snapshot,
                     "previous_price": str(previous.get("price", "")), "price": str(obj.price_snapshot)})
@@ -490,8 +540,10 @@ class SubscriptionPaymentViewSet(viewsets.ModelViewSet):
         else:
             start = start or subscription.current_period_start
             end = end or subscription.current_period_end
+        plan_name = (subscription.plan_snapshot or {}).get("name") or (subscription.plan.name if subscription.plan_id else "")
         payment = serializer.save(status=SubscriptionPayment.Status.PENDING, period_start=start,
-                                  period_end=end, currency=subscription.currency)
+                                  period_end=end, currency=subscription.currency,
+                                  plan_name_snapshot=plan_name)
         SubscriptionHistory.objects.create(subscription=payment.subscription, actor=self.request.user,
             action="payment_created", details={"payment_id": payment.pk, "amount": str(payment.amount)})
 
