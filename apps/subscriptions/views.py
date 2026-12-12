@@ -21,6 +21,9 @@ from .models import Subscription, SubscriptionAddon, SubscriptionHistory, Subscr
 from .serializers import SubscriptionAddonSerializer, SubscriptionPaymentSerializer, SubscriptionSerializer
 from .services import (add_billing_period, confirmed_period_total, set_payment_terminal_status,
                        subscription_period_amount, verify_manual_payment)
+from .matias_quota_service import (apply_renewal_rollover, delete_client_matias_quota,
+                                   fetch_client_matias_summary, fetch_software_house_pool_summary,
+                                   sync_subscription_quota)
 
 
 class FinanceOrSuperAdmin(BasePermission):
@@ -42,7 +45,7 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
     http_method_names = ["get", "post", "put", "patch", "head", "options"]
 
     def get_permissions(self):
-        if self.action in ("list", "retrieve", "billing_summary"):
+        if self.action in ("list", "retrieve", "billing_summary", "matias_pool_summary"):
             return [IsAuthenticated(), FinanceOrSuperAdmin()]
         return [IsAuthenticated(), IsSuperAdmin()]
 
@@ -63,6 +66,7 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             obj = serializer.save()
             SubscriptionHistory.objects.create(subscription=obj, actor=self.request.user, action="created",
                 to_status=obj.status, details={"plan_snapshot": obj.plan_snapshot, "price": str(obj.price_snapshot)})
+            sync_subscription_quota(obj, actor=self.request.user, strict=False)
 
     def perform_update(self, serializer):
         with transaction.atomic():
@@ -185,10 +189,14 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             end = add_billing_period(start, obj.billing_cycle, anchor)
             obj.billing_anchor_day = anchor
             obj.planned_period_start, obj.planned_period_end = start, end
-            obj.save(update_fields=["billing_anchor_day", "planned_period_start", "planned_period_end", "updated_at"])
+            rollover = apply_renewal_rollover(obj, start)
+            obj.save(update_fields=[
+                "billing_anchor_day", "planned_period_start", "planned_period_end",
+                "rollover_documents", "rollover_expires_at", "updated_at",
+            ])
             SubscriptionHistory.objects.create(subscription=obj, actor=request.user, action="renewal_planned",
                 from_status=obj.status, to_status=obj.status, details={"period_start": start.isoformat(), "period_end": end.isoformat(),
-                    "amount_due": str(subscription_period_amount(obj))})
+                    "rollover_documents": rollover, "amount_due": str(subscription_period_amount(obj))})
         return Response(self.get_serializer(obj).data)
 
     @action(detail=True, methods=["post"], url_path="whatsapp-reminder")
@@ -298,7 +306,26 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             SubscriptionHistory.objects.create(subscription=obj, actor=request.user, action="plan_changed",
                 from_status=obj.status, to_status=obj.status, details={"from": previous, "to": obj.plan_snapshot,
                     "previous_price": str(previous.get("price", "")), "price": str(obj.price_snapshot)})
+            if obj.matias_sync_status == "synced":
+                sync_subscription_quota(obj, actor=request.user, strict=False)
         return Response(self.get_serializer(obj).data)
+
+    @action(detail=True, methods=["get", "post", "delete"], url_path="matias-quota")
+    def matias_quota(self, request, pk=None):
+        obj = get_object_or_404(self.get_queryset(), pk=pk)
+        if request.method == "GET":
+            summary = fetch_client_matias_summary(obj)
+            return Response(summary)
+        if request.method == "DELETE":
+            result = delete_client_matias_quota(obj, actor=request.user)
+            return Response({"result": result, "subscription": self.get_serializer(obj).data})
+        result = sync_subscription_quota(obj, actor=request.user, strict=True)
+        return Response({"result": result, "subscription": self.get_serializer(obj).data})
+
+    @action(detail=False, methods=["get"], url_path="matias-pool-summary")
+    def matias_pool_summary(self, request):
+        environment = request.query_params.get("environment", "sandbox")
+        return Response(fetch_software_house_pool_summary(environment=environment))
 
     @action(detail=True, methods=["post"], url_path="whatsapp-reminder")
     def whatsapp_reminder(self, request, pk=None):

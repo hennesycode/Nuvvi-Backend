@@ -71,6 +71,7 @@ class SubscriptionSerializer(serializers.ModelSerializer):
     effective_limits = serializers.SerializerMethodField()
     usage = serializers.SerializerMethodField()
     pricing_breakdown = serializers.SerializerMethodField()
+    matias_quota = serializers.SerializerMethodField()
     history = SubscriptionHistorySerializer(many=True, read_only=True)
     agreed_price = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, write_only=True)
     planned_start = serializers.DateTimeField(required=False, write_only=True)
@@ -83,12 +84,17 @@ class SubscriptionSerializer(serializers.ModelSerializer):
                   "current_period_start", "current_period_end", "planned_period_start", "planned_period_end",
                   "price_snapshot", "discount_percent", "auto_renew",
                   "whatsapp_reminders_enabled", "whatsapp_reminder_days",
+                  "matias_quota",
                   "currency", "addons", "payments", "permissions", "effective_limits",
                   "pricing_breakdown", "usage", "history", "agreed_price", "planned_start", "planned_end",
                   "created_at", "updated_at")
         read_only_fields = ("id", "plan_snapshot", "permissions_snapshot", "limits_snapshot", "price_snapshot",
                             "current_period_start", "current_period_end",
                             "planned_period_start", "planned_period_end", "billing_anchor_day",
+                            "rollover_documents", "rollover_expires_at",
+                            "matias_sync_status", "matias_quota_id", "matias_assigned_documents",
+                            "matias_consumed_documents", "matias_quota_start_date", "matias_quota_end_date",
+                            "matias_last_synced_at", "matias_sync_error",
                             "created_at", "updated_at", "status")
 
     def get_tenant_detail(self, obj):
@@ -118,6 +124,29 @@ class SubscriptionSerializer(serializers.ModelSerializer):
                 "price_formula": (obj.plan_snapshot or {}).get("price_formula"),
                 "catalog_discount_percent": (obj.plan_snapshot or {}).get("catalog_discount_percent"),
                 "addons": addons, "amount_due": str(subscription_period_amount(obj)), "currency": obj.currency}
+
+    def get_matias_quota(self, obj):
+        from .matias_quota_service import compute_base_quota
+
+        assigned = int(obj.matias_assigned_documents or 0)
+        consumed = int(obj.matias_consumed_documents or 0)
+        available = max(0, assigned - consumed)
+        percent = round((consumed / assigned) * 100, 1) if assigned > 0 else 0.0
+        return {
+            "sync_status": obj.matias_sync_status,
+            "quota_id": obj.matias_quota_id,
+            "base_quota": compute_base_quota(obj),
+            "rollover_documents": int(obj.rollover_documents or 0),
+            "rollover_expires_at": obj.rollover_expires_at.isoformat() if obj.rollover_expires_at else None,
+            "assigned_documents": assigned,
+            "consumed_documents": consumed,
+            "available_documents": available,
+            "consumption_percent": percent,
+            "start_date": obj.matias_quota_start_date.isoformat() if obj.matias_quota_start_date else None,
+            "end_date": obj.matias_quota_end_date.isoformat() if obj.matias_quota_end_date else None,
+            "last_synced_at": obj.matias_last_synced_at.isoformat() if obj.matias_last_synced_at else None,
+            "sync_error": obj.matias_sync_error,
+        }
 
     def get_usage(self, obj):
         try:
