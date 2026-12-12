@@ -26,10 +26,25 @@ class SubscriptionAddonSerializer(serializers.ModelSerializer):
         read_only_fields = ("id", "created_at", "name_snapshot", "unit_price_snapshot", "is_active", "status", "created_by")
 
 class SubscriptionPaymentSerializer(serializers.ModelSerializer):
+    subscription_detail = serializers.SerializerMethodField()
+
     class Meta:
         model = SubscriptionPayment
         fields = "__all__"
         read_only_fields = ("id", "created_at", "status", "externally_verified_at", "verified_by", "paid_at", "external_evidence")
+
+    def get_subscription_detail(self, obj):
+        sub = obj.subscription
+        return {
+            "id": sub.pk,
+            "status": sub.status,
+            "tenant_id": sub.tenant_id,
+            "tenant_name": sub.tenant.name if sub.tenant_id else "",
+            "tenant_nit": sub.tenant.nit if sub.tenant_id else "",
+            "tenant_phone": sub.tenant.phone if sub.tenant_id else "",
+            "plan_name": (sub.plan_snapshot or {}).get("name") or (sub.plan.name if sub.plan_id else ""),
+            "billing_cycle": sub.billing_cycle,
+        }
 
     def validate(self, attrs):
         if self.instance and self.instance.status == SubscriptionPayment.Status.CONFIRMED:
@@ -59,14 +74,17 @@ class SubscriptionSerializer(serializers.ModelSerializer):
     history = SubscriptionHistorySerializer(many=True, read_only=True)
     agreed_price = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, write_only=True)
     planned_start = serializers.DateTimeField(required=False, write_only=True)
+    planned_end = serializers.DateTimeField(required=False, write_only=True)
 
     class Meta:
         model = Subscription
         fields = ("id", "tenant", "tenant_detail", "plan", "bundle",
                   "plan_snapshot", "status", "billing_cycle", "billing_anchor_day",
                   "current_period_start", "current_period_end", "planned_period_start", "planned_period_end",
-                  "price_snapshot", "currency", "addons", "payments", "permissions", "effective_limits",
-                  "pricing_breakdown", "usage", "history", "agreed_price", "planned_start",
+                  "price_snapshot", "discount_percent", "auto_renew",
+                  "whatsapp_reminders_enabled", "whatsapp_reminder_days",
+                  "currency", "addons", "payments", "permissions", "effective_limits",
+                  "pricing_breakdown", "usage", "history", "agreed_price", "planned_start", "planned_end",
                   "created_at", "updated_at")
         read_only_fields = ("id", "plan_snapshot", "permissions_snapshot", "limits_snapshot", "price_snapshot",
                             "current_period_start", "current_period_end",
@@ -74,7 +92,13 @@ class SubscriptionSerializer(serializers.ModelSerializer):
                             "created_at", "updated_at", "status")
 
     def get_tenant_detail(self, obj):
-        return {"id": obj.tenant_id, "name": obj.tenant.name}
+        return {
+            "id": obj.tenant_id,
+            "name": obj.tenant.name,
+            "nit": obj.tenant.nit,
+            "email": obj.tenant.email,
+            "phone": obj.tenant.phone,
+        }
 
     def get_permissions(self, obj):
         return obj.effective_permissions
@@ -119,6 +143,12 @@ class SubscriptionSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"plan": "El plan no está activo."})
         if attrs.get("agreed_price", 0) < 0:
             raise serializers.ValidationError({"agreed_price": "El precio acordado no puede ser negativo."})
+        discount = attrs.get("discount_percent")
+        if discount is not None and (discount < 0 or discount > 100):
+            raise serializers.ValidationError({"discount_percent": "El descuento debe estar entre 0 y 100%."})
+        if not self.instance and attrs.get("planned_start") and attrs.get("planned_end"):
+            if attrs["planned_end"] <= attrs["planned_start"]:
+                raise serializers.ValidationError({"planned_end": "La fecha de vencimiento debe ser posterior a la de inicio."})
         if self.instance:
             if "planned_start" in attrs:
                 raise serializers.ValidationError({"planned_start": "La fecha planificada no se cambia en una suscripción existente."})
@@ -134,6 +164,7 @@ class SubscriptionSerializer(serializers.ModelSerializer):
 
         agreed_price = validated_data.pop("agreed_price", None)
         planned_start = validated_data.pop("planned_start", None)
+        planned_end = validated_data.pop("planned_end", None)
         if planned_start is None:
             raise serializers.ValidationError({"planned_start": "Indica la fecha de inicio planificada."})
         bundle = validated_data.get("bundle")
@@ -141,7 +172,8 @@ class SubscriptionSerializer(serializers.ModelSerializer):
             validated_data["plan"] = bundle.billing_plan
         cycle = validated_data.get("billing_cycle", Subscription.BillingCycle.MONTHLY)
         anchor_day = planned_start.day
-        planned_end = add_billing_period(planned_start, cycle, anchor_day)
+        if planned_end is None:
+            planned_end = add_billing_period(planned_start, cycle, anchor_day)
         validated_data.update({
             "status": Subscription.Status.PENDING,
             "current_period_start": planned_start,
@@ -152,7 +184,7 @@ class SubscriptionSerializer(serializers.ModelSerializer):
         })
         obj = Subscription(**validated_data)
         try:
-            obj.snapshot_current_plan(agreed_price=agreed_price)
+            obj.snapshot_current_plan(agreed_price=agreed_price, discount_percent=validated_data.get("discount_percent"))
         except DjangoValidationError as exc:
             raise serializers.ValidationError(str(exc)) from exc
         obj.save()

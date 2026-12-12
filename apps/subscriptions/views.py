@@ -1,6 +1,10 @@
+from datetime import timedelta
+from decimal import Decimal
+from urllib.parse import quote
+
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Q, Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import viewsets
@@ -15,8 +19,8 @@ from apps.plans.models import Plan, PlanBundle
 from apps.accounts.models import User
 from .models import Subscription, SubscriptionAddon, SubscriptionHistory, SubscriptionPayment
 from .serializers import SubscriptionAddonSerializer, SubscriptionPaymentSerializer, SubscriptionSerializer
-from .services import (add_billing_period, set_payment_terminal_status, subscription_period_amount,
-                       verify_manual_payment)
+from .services import (add_billing_period, confirmed_period_total, set_payment_terminal_status,
+                       subscription_period_amount, verify_manual_payment)
 
 
 class FinanceOrSuperAdmin(BasePermission):
@@ -38,7 +42,7 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
     http_method_names = ["get", "post", "put", "patch", "head", "options"]
 
     def get_permissions(self):
-        if self.action in ("list", "retrieve"):
+        if self.action in ("list", "retrieve", "billing_summary"):
             return [IsAuthenticated(), FinanceOrSuperAdmin()]
         return [IsAuthenticated(), IsSuperAdmin()]
 
@@ -75,7 +79,7 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             Subscription.Status.PAST_DUE: {Subscription.Status.SUSPENDED, Subscription.Status.CANCELED, Subscription.Status.EXPIRED, Subscription.Status.INACTIVE, Subscription.Status.ARCHIVED},
             Subscription.Status.INACTIVE: {Subscription.Status.ARCHIVED},
             Subscription.Status.ARCHIVED: set(),
-            Subscription.Status.SUSPENDED: {Subscription.Status.CANCELED, Subscription.Status.EXPIRED},
+            Subscription.Status.SUSPENDED: {Subscription.Status.ACTIVE, Subscription.Status.CANCELED, Subscription.Status.EXPIRED},
             Subscription.Status.CANCELED: set(),
             Subscription.Status.EXPIRED: {Subscription.Status.CANCELED, Subscription.Status.ARCHIVED},
         }
@@ -86,12 +90,86 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             obj = get_object_or_404(self.get_queryset().select_for_update(), pk=pk)
             if target not in allowed[obj.status]:
                 raise ValidationError({"status": f"Transición no permitida: {obj.status} → {target}."})
+            if obj.status == Subscription.Status.SUSPENDED and target == Subscription.Status.ACTIVE:
+                now = timezone.now()
+                paid = confirmed_period_total(obj, obj.current_period_start, obj.current_period_end)
+                due = subscription_period_amount(obj, obj.current_period_start)
+                if obj.current_period_end <= now or paid < due:
+                    raise ValidationError({"status": "Para reactivar una suscripción suspendida se requiere período vigente y pago confirmado."})
             previous = obj.status
             obj.status = target
             obj.save(update_fields=["status", "updated_at"])
             SubscriptionHistory.objects.create(subscription=obj, actor=request.user, action="transition",
                 from_status=previous, to_status=target, details=request.data.get("reason", {}) if isinstance(request.data.get("reason", {}), dict) else {"reason": request.data["reason"]})
         return Response(self.get_serializer(obj).data)
+
+    @action(detail=True, methods=["post"], url_path="whatsapp-reminder")
+    def whatsapp_reminder(self, request, pk=None):
+        obj = get_object_or_404(self.get_queryset(), pk=pk)
+        raw_phone = str(request.data.get("phone") or obj.tenant.phone or "").strip()
+        digits = "".join(ch for ch in raw_phone if ch.isdigit())
+        if len(digits) == 10 and not digits.startswith("57"):
+            digits = f"57{digits}"
+        plan_name = (obj.plan_snapshot or {}).get("name") or obj.plan.name
+        amount_due = subscription_period_amount(obj)
+        due_str = obj.current_period_end.strftime("%d/%m/%Y")
+        default_message = (
+            f"Hola {obj.tenant.name}, te recordamos desde NUVVI que tu suscripción al plan "
+            f"{plan_name} por ${amount_due:,.0f} {obj.currency} tiene vigencia hasta el {due_str}."
+        )
+        message = str(request.data.get("message") or default_message).strip()
+        now = timezone.now()
+        SubscriptionHistory.objects.create(
+            subscription=obj,
+            actor=request.user,
+            action="whatsapp_reminder_sent",
+            from_status=obj.status,
+            to_status=obj.status,
+            details={"phone": raw_phone or digits, "message": message},
+        )
+        whatsapp_url = f"https://wa.me/{digits}?text={quote(message)}" if digits else ""
+        return Response({
+            "subscription": obj.pk,
+            "phone": raw_phone or digits,
+            "message": message,
+            "whatsapp_url": whatsapp_url,
+            "logged_at": now.isoformat(),
+        })
+
+    @action(detail=False, methods=["get"], url_path="billing-summary")
+    def billing_summary(self, request):
+        now = timezone.now()
+        soon_cutoff = now + timedelta(days=15)
+        qs = Subscription.objects.all()
+        active_subs = qs.filter(status=Subscription.Status.ACTIVE)
+        mrr = Decimal("0.00")
+        cycle_divisors = {
+            Subscription.BillingCycle.MONTHLY: Decimal("1"),
+            Subscription.BillingCycle.QUARTERLY: Decimal("3"),
+            Subscription.BillingCycle.SEMIANNUAL: Decimal("6"),
+            Subscription.BillingCycle.YEARLY: Decimal("12"),
+        }
+        for sub in active_subs.only("price_snapshot", "billing_cycle"):
+            divisor = cycle_divisors.get(sub.billing_cycle, Decimal("1"))
+            mrr += (sub.price_snapshot or Decimal("0.00")) / divisor
+        pending_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.PENDING)
+        confirmed_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.CONFIRMED)
+        return Response({
+            "total_subscriptions": qs.count(),
+            "active_count": active_subs.count(),
+            "pending_count": qs.filter(status=Subscription.Status.PENDING).count(),
+            "past_due_count": qs.filter(status=Subscription.Status.PAST_DUE).count(),
+            "suspended_count": qs.filter(status=Subscription.Status.SUSPENDED).count(),
+            "expiring_soon_count": qs.filter(
+                status__in=(Subscription.Status.ACTIVE, Subscription.Status.PAST_DUE),
+                current_period_end__lte=soon_cutoff,
+                current_period_end__gte=now,
+            ).count(),
+            "pending_payments_count": pending_payments.count(),
+            "pending_payments_amount": str(pending_payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")),
+            "confirmed_payments_amount": str(confirmed_payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")),
+            "mrr_estimate": str(mrr.quantize(Decimal("0.01"))),
+        })
 
     @action(detail=True, methods=["post"], url_path="renew")
     def renew(self, request, pk=None):
@@ -112,6 +190,74 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
                 from_status=obj.status, to_status=obj.status, details={"period_start": start.isoformat(), "period_end": end.isoformat(),
                     "amount_due": str(subscription_period_amount(obj))})
         return Response(self.get_serializer(obj).data)
+
+    @action(detail=True, methods=["post"], url_path="whatsapp-reminder")
+    def whatsapp_reminder(self, request, pk=None):
+        obj = get_object_or_404(self.get_queryset(), pk=pk)
+        raw_phone = str(request.data.get("phone") or obj.tenant.phone or "").strip()
+        digits = "".join(ch for ch in raw_phone if ch.isdigit())
+        if len(digits) == 10 and not digits.startswith("57"):
+            digits = f"57{digits}"
+        plan_name = (obj.plan_snapshot or {}).get("name") or obj.plan.name
+        amount_due = subscription_period_amount(obj)
+        due_str = obj.current_period_end.strftime("%d/%m/%Y")
+        default_message = (
+            f"Hola {obj.tenant.name}, te recordamos desde NUVVI que tu suscripción al plan "
+            f"{plan_name} por ${amount_due:,.0f} {obj.currency} tiene vigencia hasta el {due_str}."
+        )
+        message = str(request.data.get("message") or default_message).strip()
+        now = timezone.now()
+        SubscriptionHistory.objects.create(
+            subscription=obj,
+            actor=request.user,
+            action="whatsapp_reminder_sent",
+            from_status=obj.status,
+            to_status=obj.status,
+            details={"phone": raw_phone or digits, "message": message},
+        )
+        whatsapp_url = f"https://wa.me/{digits}?text={quote(message)}" if digits else ""
+        return Response({
+            "subscription": obj.pk,
+            "phone": raw_phone or digits,
+            "message": message,
+            "whatsapp_url": whatsapp_url,
+            "logged_at": now.isoformat(),
+        })
+
+    @action(detail=False, methods=["get"], url_path="billing-summary")
+    def billing_summary(self, request):
+        now = timezone.now()
+        soon_cutoff = now + timedelta(days=15)
+        qs = Subscription.objects.all()
+        active_subs = qs.filter(status=Subscription.Status.ACTIVE)
+        mrr = Decimal("0.00")
+        cycle_divisors = {
+            Subscription.BillingCycle.MONTHLY: Decimal("1"),
+            Subscription.BillingCycle.QUARTERLY: Decimal("3"),
+            Subscription.BillingCycle.SEMIANNUAL: Decimal("6"),
+            Subscription.BillingCycle.YEARLY: Decimal("12"),
+        }
+        for sub in active_subs.only("price_snapshot", "billing_cycle"):
+            divisor = cycle_divisors.get(sub.billing_cycle, Decimal("1"))
+            mrr += (sub.price_snapshot or Decimal("0.00")) / divisor
+        pending_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.PENDING)
+        confirmed_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.CONFIRMED)
+        return Response({
+            "total_subscriptions": qs.count(),
+            "active_count": active_subs.count(),
+            "pending_count": qs.filter(status=Subscription.Status.PENDING).count(),
+            "past_due_count": qs.filter(status=Subscription.Status.PAST_DUE).count(),
+            "suspended_count": qs.filter(status=Subscription.Status.SUSPENDED).count(),
+            "expiring_soon_count": qs.filter(
+                status__in=(Subscription.Status.ACTIVE, Subscription.Status.PAST_DUE),
+                current_period_end__lte=soon_cutoff,
+                current_period_end__gte=now,
+            ).count(),
+            "pending_payments_count": pending_payments.count(),
+            "pending_payments_amount": str(pending_payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")),
+            "confirmed_payments_amount": str(confirmed_payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")),
+            "mrr_estimate": str(mrr.quantize(Decimal("0.01"))),
+        })
 
     @action(detail=True, methods=["post"], url_path="change-plan")
     def change_plan(self, request, pk=None):
@@ -154,6 +300,74 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
                     "previous_price": str(previous.get("price", "")), "price": str(obj.price_snapshot)})
         return Response(self.get_serializer(obj).data)
 
+    @action(detail=True, methods=["post"], url_path="whatsapp-reminder")
+    def whatsapp_reminder(self, request, pk=None):
+        obj = get_object_or_404(self.get_queryset(), pk=pk)
+        raw_phone = str(request.data.get("phone") or obj.tenant.phone or "").strip()
+        digits = "".join(ch for ch in raw_phone if ch.isdigit())
+        if len(digits) == 10 and not digits.startswith("57"):
+            digits = f"57{digits}"
+        plan_name = (obj.plan_snapshot or {}).get("name") or obj.plan.name
+        amount_due = subscription_period_amount(obj)
+        due_str = obj.current_period_end.strftime("%d/%m/%Y")
+        default_message = (
+            f"Hola {obj.tenant.name}, te recordamos desde NUVVI que tu suscripción al plan "
+            f"{plan_name} por ${amount_due:,.0f} {obj.currency} tiene vigencia hasta el {due_str}."
+        )
+        message = str(request.data.get("message") or default_message).strip()
+        now = timezone.now()
+        SubscriptionHistory.objects.create(
+            subscription=obj,
+            actor=request.user,
+            action="whatsapp_reminder_sent",
+            from_status=obj.status,
+            to_status=obj.status,
+            details={"phone": raw_phone or digits, "message": message},
+        )
+        whatsapp_url = f"https://wa.me/{digits}?text={quote(message)}" if digits else ""
+        return Response({
+            "subscription": obj.pk,
+            "phone": raw_phone or digits,
+            "message": message,
+            "whatsapp_url": whatsapp_url,
+            "logged_at": now.isoformat(),
+        })
+
+    @action(detail=False, methods=["get"], url_path="billing-summary")
+    def billing_summary(self, request):
+        now = timezone.now()
+        soon_cutoff = now + timedelta(days=15)
+        qs = Subscription.objects.all()
+        active_subs = qs.filter(status=Subscription.Status.ACTIVE)
+        mrr = Decimal("0.00")
+        cycle_divisors = {
+            Subscription.BillingCycle.MONTHLY: Decimal("1"),
+            Subscription.BillingCycle.QUARTERLY: Decimal("3"),
+            Subscription.BillingCycle.SEMIANNUAL: Decimal("6"),
+            Subscription.BillingCycle.YEARLY: Decimal("12"),
+        }
+        for sub in active_subs.only("price_snapshot", "billing_cycle"):
+            divisor = cycle_divisors.get(sub.billing_cycle, Decimal("1"))
+            mrr += (sub.price_snapshot or Decimal("0.00")) / divisor
+        pending_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.PENDING)
+        confirmed_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.CONFIRMED)
+        return Response({
+            "total_subscriptions": qs.count(),
+            "active_count": active_subs.count(),
+            "pending_count": qs.filter(status=Subscription.Status.PENDING).count(),
+            "past_due_count": qs.filter(status=Subscription.Status.PAST_DUE).count(),
+            "suspended_count": qs.filter(status=Subscription.Status.SUSPENDED).count(),
+            "expiring_soon_count": qs.filter(
+                status__in=(Subscription.Status.ACTIVE, Subscription.Status.PAST_DUE),
+                current_period_end__lte=soon_cutoff,
+                current_period_end__gte=now,
+            ).count(),
+            "pending_payments_count": pending_payments.count(),
+            "pending_payments_amount": str(pending_payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")),
+            "confirmed_payments_amount": str(confirmed_payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")),
+            "mrr_estimate": str(mrr.quantize(Decimal("0.01"))),
+        })
+
 
 class SubscriptionAddonViewSet(viewsets.ModelViewSet):
     serializer_class = SubscriptionAddonSerializer
@@ -188,17 +402,31 @@ class SubscriptionAddonViewSet(viewsets.ModelViewSet):
 class SubscriptionPaymentViewSet(viewsets.ModelViewSet):
     serializer_class = SubscriptionPaymentSerializer
     permission_classes = [IsAuthenticated, FinanceOrSuperAdmin]
-    queryset = SubscriptionPayment.objects.select_related("subscription", "subscription__tenant")
+    queryset = SubscriptionPayment.objects.select_related("subscription", "subscription__tenant", "subscription__plan")
     http_method_names = ["get", "post", "head", "options"]
 
     def get_queryset(self):
         qs = super().get_queryset()
         subscription = self.request.query_params.get("subscription")
         tenant = self.request.query_params.get("tenant")
+        status_filter = self.request.query_params.get("status")
+        payment_kind = self.request.query_params.get("payment_kind")
+        search = self.request.query_params.get("search")
         if subscription:
             qs = qs.filter(subscription_id=subscription)
         if tenant:
             qs = qs.filter(subscription__tenant_id=tenant)
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        if payment_kind:
+            qs = qs.filter(payment_kind=payment_kind)
+        if search:
+            qs = qs.filter(
+                Q(subscription__tenant__name__icontains=search)
+                | Q(subscription__tenant__nit__icontains=search)
+                | Q(provider_reference__icontains=search)
+                | Q(payment_method__icontains=search)
+            )
         return qs
 
     def perform_create(self, serializer):

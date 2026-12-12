@@ -41,6 +41,10 @@ class Subscription(models.Model):
     permissions_snapshot = models.JSONField(default=dict, blank=True)
     limits_snapshot = models.JSONField(default=dict, blank=True)
     price_snapshot = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    discount_percent = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("0.00"))
+    auto_renew = models.BooleanField(default=False)
+    whatsapp_reminders_enabled = models.BooleanField(default=True)
+    whatsapp_reminder_days = models.PositiveSmallIntegerField(default=5)
     currency = models.CharField(max_length=3, default="COP")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -95,7 +99,7 @@ class Subscription(models.Model):
                     result[key] = value
         return result
 
-    def snapshot_current_plan(self, agreed_price=None):
+    def snapshot_current_plan(self, agreed_price=None, discount_percent=None):
         """Capture catalog terms once; later catalog edits do not rewrite the contract."""
         plan = self.plan
         bundle = self.bundle
@@ -148,18 +152,32 @@ class Subscription(models.Model):
             price_source = "agreed_price"
             formula = "manual agreed price; no catalog discount applied"
         elif self.billing_cycle == self.BillingCycle.YEARLY and yearly is not None:
-            self.price_snapshot = yearly
+            base_price = yearly
             price_source = "catalog_yearly_price"
             formula = "yearly_price"
         elif monthly is not None:
-            self.price_snapshot = monthly * multiplier
+            base_price = monthly * multiplier
             price_source = "catalog_monthly_price"
             formula = f"monthly_price * {multiplier}"
         else:
-            self.price_snapshot = None
+            base_price = None
+
+        if agreed_price is None:
+            if base_price is None:
+                self.price_snapshot = None
+            else:
+                from decimal import ROUND_HALF_UP
+                disc = Decimal(str(discount_percent if discount_percent is not None else self.discount_percent or "0"))
+                if disc > 0:
+                    self.price_snapshot = (base_price * (Decimal("100") - disc) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    price_source = "catalog_discounted"
+                    formula = f"{formula} * (100 - {disc}%)"
+                else:
+                    self.price_snapshot = base_price
         if self.price_snapshot is None:
             raise ValidationError("No hay precio catálogo; se requiere agreed_price.")
         self.plan_snapshot["price"] = str(self.price_snapshot)
+        self.plan_snapshot["discount_percent"] = str(discount_percent if discount_percent is not None else self.discount_percent or "0.00")
         self.plan_snapshot["frequency"] = self.billing_cycle
         self.plan_snapshot["price_source"] = price_source
         self.plan_snapshot["price_formula"] = formula
