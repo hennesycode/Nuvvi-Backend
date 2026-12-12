@@ -132,6 +132,61 @@ def _activate_fully_paid_period(subscription, start, end, actor):
 
 
 @transaction.atomic
+def schedule_auto_renewal(subscription, actor=None):
+    """Schedule next period and create a PENDING renewal payment without activating access until verified."""
+    if subscription.planned_period_start or subscription.status not in (
+        Subscription.Status.ACTIVE,
+        Subscription.Status.PAST_DUE,
+    ):
+        return None
+    from .matias_quota_service import apply_renewal_rollover
+
+    start = subscription.current_period_end
+    anchor = subscription.billing_anchor_day or start.day
+    end = add_billing_period(start, subscription.billing_cycle, anchor)
+    subscription.billing_anchor_day = anchor
+    subscription.planned_period_start = start
+    subscription.planned_period_end = end
+    rollover = apply_renewal_rollover(subscription, start, refresh_from_matias=False)
+    subscription.save(
+        update_fields=[
+            "billing_anchor_day",
+            "planned_period_start",
+            "planned_period_end",
+            "rollover_documents",
+            "rollover_expires_at",
+            "updated_at",
+        ]
+    )
+    amount_due = subscription_period_amount(subscription, start)
+    payment = SubscriptionPayment.objects.create(
+        subscription=subscription,
+        period_start=start,
+        period_end=end,
+        payment_kind="renewal",
+        amount=amount_due,
+        currency=subscription.currency,
+        payment_method="auto_renewal",
+        status=SubscriptionPayment.Status.PENDING,
+    )
+    SubscriptionHistory.objects.create(
+        subscription=subscription,
+        actor=actor,
+        action="auto_renewal_scheduled",
+        from_status=subscription.status,
+        to_status=subscription.status,
+        details={
+            "period_start": start.isoformat(),
+            "period_end": end.isoformat(),
+            "rollover_documents": rollover,
+            "payment_id": payment.pk,
+            "amount_due": str(amount_due),
+        },
+    )
+    return payment
+
+
+@transaction.atomic
 def expire_due_subscriptions(now=None):
     """Reliable scheduler entrypoint; call periodically from an external scheduler."""
     at = now or timezone.now()
@@ -141,6 +196,11 @@ def expire_due_subscriptions(now=None):
                     Subscription.Status.TRIALING), current_period_end__lte=at,
     )
     for subscription in subscriptions:
+        if subscription.auto_renew and not subscription.planned_period_start and subscription.status in (
+            Subscription.Status.ACTIVE,
+            Subscription.Status.PAST_DUE,
+        ):
+            schedule_auto_renewal(subscription)
         if (subscription.planned_period_start and at >= subscription.planned_period_start and
                 confirmed_period_total(subscription, subscription.planned_period_start,
                                        subscription.planned_period_end) >= subscription_period_amount(
