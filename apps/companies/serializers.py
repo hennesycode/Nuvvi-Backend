@@ -1,3 +1,4 @@
+from django.db import models
 from rest_framework import serializers
 
 from apps.dian.matias_service import get_connection, get_records, matias_request
@@ -107,18 +108,25 @@ class CompanyCreateSerializer(serializers.Serializer):
             and retry_company.nit == attrs["nit"]
             and retry_company.email.lower() == attrs["email"]
         )
-        nit_matches = Company.objects.filter(environment=attrs["environment"], nit=attrs["nit"])
-        email_matches = Company.objects.filter(environment=attrs["environment"], email__iexact=attrs["email"])
+        nit_matches = Company.objects.filter(environment=attrs["environment"], nit=attrs["nit"], archived_at__isnull=True)
+        email_matches = Company.objects.filter(environment=attrs["environment"], email__iexact=attrs["email"], archived_at__isnull=True)
+        archived_owner_ids = list(
+            Company.objects.filter(environment=attrs["environment"], archived_at__isnull=False)
+            .filter(models.Q(nit=attrs["nit"]) | models.Q(email__iexact=attrs["email"]))
+            .values_list("owner_user_id", flat=True)
+        )
         user_matches = User.objects.filter(email__iexact=attrs["email"])
+        if archived_owner_ids:
+            user_matches = user_matches.exclude(pk__in=[uid for uid in archived_owner_ids if uid])
         if retrying_same_company:
             nit_matches = nit_matches.exclude(pk=retry_company.pk)
             email_matches = email_matches.exclude(pk=retry_company.pk)
             if retry_company.owner_user_id:
                 user_matches = user_matches.exclude(pk=retry_company.owner_user_id)
         if nit_matches.exists():
-            raise serializers.ValidationError({"nit": "Ya existe una empresa con esta identificación en este ambiente."})
+            raise serializers.ValidationError({"nit": "Ya existe una empresa activa con esta identificación en este ambiente."})
         if email_matches.exists() or user_matches.exists():
-            raise serializers.ValidationError({"email": "Ya existe una empresa o usuario con este correo."})
+            raise serializers.ValidationError({"email": "Ya existe una empresa o usuario activo con este correo."})
         if not has_valid_email_domain(attrs["email"]):
             raise serializers.ValidationError({"email": "El dominio del correo electrónico no existe en DNS."})
         if attrs.get("verification_digit") and not str(attrs["verification_digit"]).isdigit():

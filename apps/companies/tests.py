@@ -494,3 +494,69 @@ class MatiasCompanySyncTests(TestCase):
             self.assertTrue(has_valid_email_domain("qa@gmail.com"))
         with patch("apps.companies.services._query_mx_records", return_value=False):
             self.assertFalse(has_valid_email_domain("qa@sin-mx.invalid-domain.co"))
+
+    @patch("apps.companies.services.write_audit_log")
+    @patch.object(MatiasCompanyClient, "get_company")
+    @patch.object(MatiasCompanyClient, "update_company")
+    @patch.object(MatiasCompanyClient, "enable_company")
+    @patch.object(MatiasCompanyClient, "create_company")
+    @patch.object(MatiasCompanyClient, "list_companies")
+    def test_create_restores_and_updates_archived_company_and_disabled_matias_customer(
+        self, list_mock, create_mock, enable_mock, update_mock, get_mock, _audit_mock
+    ):
+        from django.utils import timezone
+        from .serializers import CompanyCreateSerializer
+
+        old_owner = User.objects.create_user(email="archived@gmail.com", full_name="Old Name", is_active=False)
+        archived_company = Company.objects.create(
+            environment="sandbox", legal_name="OLD SAS", nit="900555666",
+            email="archived@gmail.com", owner_first_name="Old", owner_last_name="Owner",
+            owner_user=old_owner, country_id="45", city_id="149", address="Old dir",
+            mobile="+573001112233", local_status=Company.LOCAL_ARCHIVED, archived_at=timezone.now(),
+        )
+        list_mock.side_effect = [
+            {"ok": True, "status_code": 200, "data": {"success": True, "dataRecords": {"data": []}}},
+            {"ok": True, "status_code": 200, "data": {"success": True, "dataRecords": {"data": [
+                {"uuid": "matias-archived-uuid", "id": 55, "company_name": "OLD SAS", "dni": "900555666", "email": "archived@gmail.com", "active": 0}
+            ]}}},
+        ]
+        enable_mock.return_value = {"ok": True, "status_code": 200, "data": {"success": True}}
+        update_mock.return_value = {"ok": True, "status_code": 200, "data": {"success": True}}
+        get_mock.return_value = {"ok": True, "status_code": 200, "data": {"uuid": "matias-archived-uuid", "id": 55, "company_name": "NEW RESTORED SAS", "dni": "900555666", "email": "archived@gmail.com", "active": 1}}
+
+        data = {
+            "request_id": "restore-archived-1",
+            "nit": "900555666", "email": "archived@gmail.com", "company_name": "New Restored SAS",
+            "trade_name": "Restored Express", "first_name": "Nuevo", "last_name": "Titular",
+            "password": "SafePassword123!", "password_confirmation": "SafePassword123!",
+            "country_id": "45", "city_id": "149", "identity_document_id": "3",
+            "organization_type_id": "2", "accounting_regime_id": "49", "fiscal_regime_id": "5",
+            "address": "Nueva Dir 123", "mobile": "+573009998877", "phone": "",
+        }
+        serializer = CompanyCreateSerializer(data=data)
+        mock_catalogs = {
+            "countries": [{"id": 45, "country_name": "Colombia"}],
+            "departments": [],
+            "cities": [{"id": 149, "name_city": "Bogota"}],
+            "identity_documents": [{"id": 3, "code": "31"}],
+            "organization_types": [{"id": 2, "code": "2"}],
+            "accounting_regimes": [{"id": 49, "code": "49"}],
+            "fiscal_regimes": [{"id": 5, "code": "R-99-PN"}],
+        }
+        with patch("apps.companies.serializers.has_valid_email_domain", return_value=True), patch(
+            "apps.companies.serializers.fetch_catalogs", return_value=mock_catalogs
+        ):
+            self.assertTrue(serializer.is_valid(), serializer.errors)
+
+        restored = self.service.create_company(data=serializer.validated_data, request_id="restore-archived-1")
+
+        self.assertEqual(restored.pk, archived_company.pk)
+        self.assertIsNone(restored.archived_at)
+        self.assertEqual(restored.local_status, Company.LOCAL_ACTIVE)
+        self.assertEqual(restored.legal_name, "New Restored SAS")
+        old_owner.refresh_from_db()
+        self.assertTrue(old_owner.is_active)
+        create_mock.assert_not_called()
+        enable_mock.assert_called_once_with(client_uuid="matias-archived-uuid")
+        update_mock.assert_called_once()
+        self.assertIn("records", update_mock.call_args.kwargs["payload"])

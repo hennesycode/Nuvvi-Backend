@@ -1,6 +1,7 @@
 import re
 from urllib.parse import urlencode
 
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.response import Response
@@ -253,9 +254,16 @@ class CompanyIdentityCheckView(APIView):
         retry_id = str(request.query_params.get("request_id") or "")
         retry_attempt = CompanySyncAttempt.objects.filter(request_identifier=retry_id, operation="CREATE", company__isnull=False).select_related("company").first() if retry_id else None
         retry_company = retry_attempt.company if retry_attempt and retry_attempt.company.environment == environment and retry_attempt.company.nit == nit and retry_attempt.company.email.lower() == email else None
-        companies_by_nit = Company.objects.filter(environment=environment, nit=nit) if nit else Company.objects.none()
-        companies_by_email = Company.objects.filter(environment=environment, email__iexact=email) if email else Company.objects.none()
+        companies_by_nit = Company.objects.filter(environment=environment, nit=nit, archived_at__isnull=True) if nit else Company.objects.none()
+        companies_by_email = Company.objects.filter(environment=environment, email__iexact=email, archived_at__isnull=True) if email else Company.objects.none()
+        archived_owner_ids = list(
+            Company.objects.filter(environment=environment, archived_at__isnull=False)
+            .filter((Q(nit=nit) if nit else Q(pk__isnull=True)) | (Q(email__iexact=email) if email else Q(pk__isnull=True)))
+            .values_list("owner_user_id", flat=True)
+        ) if (nit or email) else []
         users_by_email = User.objects.filter(email__iexact=email) if email else User.objects.none()
+        if archived_owner_ids:
+            users_by_email = users_by_email.exclude(pk__in=[uid for uid in archived_owner_ids if uid])
         if retry_company:
             companies_by_nit = companies_by_nit.exclude(pk=retry_company.pk)
             companies_by_email = companies_by_email.exclude(pk=retry_company.pk)

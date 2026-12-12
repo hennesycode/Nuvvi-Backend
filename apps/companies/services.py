@@ -172,6 +172,35 @@ def extract_remote_company(raw, *, default_enabled=False):
     }
 
 
+def _build_customer_update_records(company, data):
+    country_id = int(data.get("country_id") or company.country_id or 45)
+    records = {
+        "country_id": country_id,
+        "dni": company.nit,
+        "company_name": str(data.get("company_name", company.legal_name)).strip(),
+        "email": normalize_email(data.get("email", company.email)),
+        "address": str(data.get("address", company.address)).strip(),
+        "mobile": str(data.get("mobile", company.mobile)).strip(),
+    }
+    trade_name = str(data.get("trade_name", company.trade_name) or "").strip()
+    if trade_name:
+        records["trade_name"] = trade_name
+    phone = str(data.get("phone", company.phone) or "").strip()
+    if phone:
+        records["phone"] = phone
+    for payload_key, data_key, attr_key in (
+        ("city_id", "city_id", "city_id"),
+        ("identity_document_id", "identity_document_id", "identity_document_id"),
+        ("type_organization_id", "organization_type_id", "organization_type_id"),
+        ("tax_regime_id", "accounting_regime_id", "accounting_regime_id"),
+        ("tax_level_id", "fiscal_regime_id", "fiscal_regime_id"),
+    ):
+        raw_val = data.get(data_key) or getattr(company, attr_key, "")
+        if str(raw_val).isdigit():
+            records[payload_key] = int(raw_val)
+    return records
+
+
 def is_parent_company(remote, connection):
     parent_uuid = str(connection.parent_company_uuid or "").strip()
     parent_nit = normalize_nit(connection.external_company_nit)
@@ -414,12 +443,104 @@ class CompanyApplicationService:
 
         nit = normalize_nit(data["nit"])
         email = normalize_email(data["email"])
-        if Company.objects.filter(environment=self.connection.environment, nit=nit).exists():
-            raise CompanyValidationError("Ya existe una empresa con este NIT.")
-        if Company.objects.filter(environment=self.connection.environment, email=email).exists():
-            raise CompanyValidationError("Ya existe una empresa con este correo.")
-        if User.objects.filter(email__iexact=email).exists():
-            raise CompanyValidationError("Ya existe un usuario con este correo.")
+        if Company.objects.filter(environment=self.connection.environment, nit=nit, archived_at__isnull=True).exists():
+            raise CompanyValidationError("Ya existe una empresa activa con este NIT.")
+        if Company.objects.filter(environment=self.connection.environment, email=email, archived_at__isnull=True).exists():
+            raise CompanyValidationError("Ya existe una empresa activa con este correo.")
+
+        archived_company = (
+            Company.objects.filter(environment=self.connection.environment, archived_at__isnull=False)
+            .filter(Q(nit=nit) | Q(email__iexact=email))
+            .select_related("owner_user", "tenant")
+            .first()
+        )
+        archived_owner_id = archived_company.owner_user_id if archived_company else None
+        user_conflict = User.objects.filter(email__iexact=email)
+        if archived_owner_id:
+            user_conflict = user_conflict.exclude(pk=archived_owner_id)
+        if user_conflict.exists():
+            raise CompanyValidationError("Ya existe un usuario activo con este correo.")
+
+        if archived_company:
+            owner_user = archived_company.owner_user
+            if owner_user is None:
+                owner_user = User(email=email, username=unique_company_username(email))
+            owner_user.email = email
+            owner_user.full_name = f"{str(data['first_name']).strip()} {str(data['last_name']).strip()}".strip()
+            owner_user.first_name = str(data["first_name"]).strip()
+            owner_user.last_name = str(data["last_name"]).strip()
+            owner_user.admin_role = User.ROLE_COMPANY
+            owner_user.identification_type = user_identification_type_from_matias(data)
+            owner_user.identification_number = nit
+            owner_user.country = "Colombia"
+            owner_user.department = str(data.get("department_id") or "")
+            owner_user.city = str(data.get("city_id") or "")
+            owner_user.address = str(data["address"]).strip()
+            owner_user.phone_country_code = "+57"
+            owner_user.phone_number = str(data["mobile"]).replace("+57", "")[-10:]
+            owner_user.is_active = True
+            owner_user.set_password(data["password"])
+            owner_user.save()
+
+            company = archived_company
+            if data.get("tenant_id"):
+                company.tenant = Tenant.objects.get(pk=data["tenant_id"])
+            elif company.tenant is None:
+                company.tenant = Tenant.objects.create(
+                    name=str(data["company_name"]).strip(), legal_name=str(data["company_name"]).strip(),
+                    nit=nit, email=email, status=Tenant.Status.ACTIVE,
+                )
+            company.legal_name = str(data["company_name"]).strip()
+            company.trade_name = str(data.get("trade_name") or "").strip()
+            company.nit = nit
+            company.email = email
+            company.owner_first_name = str(data["first_name"]).strip()
+            company.owner_last_name = str(data["last_name"]).strip()
+            company.owner_user = owner_user
+            company.identity_document_id = str(data.get("identity_document_id") or "")
+            company.identity_document_code = str(data.get("identity_document_code") or "")
+            company.identity_document_name = str(data.get("identity_document_name") or "")
+            company.verification_digit = calculate_nit_verification_digit(nit) if requires_verification_digit(data) else ""
+            company.organization_type_id = str(data.get("organization_type_id") or "")
+            company.organization_type_code = str(data.get("organization_type_code") or "")
+            company.organization_type_name = str(data.get("organization_type_name") or "")
+            company.accounting_regime_id = str(data.get("accounting_regime_id") or "")
+            company.accounting_regime_code = str(data.get("accounting_regime_code") or "")
+            company.accounting_regime_name = str(data.get("accounting_regime_name") or "")
+            company.fiscal_regime_id = str(data.get("fiscal_regime_id") or "")
+            company.fiscal_regime_code = str(data.get("fiscal_regime_code") or "")
+            company.fiscal_regime_name = str(data.get("fiscal_regime_name") or "")
+            company.country_id = str(data["country_id"])
+            company.department_id = str(data.get("department_id") or "")
+            company.city_id = str(data["city_id"])
+            company.address = str(data["address"]).strip()
+            company.mobile = str(data["mobile"]).strip()
+            company.phone = str(data.get("phone") or "").strip()
+            company.local_status = Company.LOCAL_ACTIVE
+            company.archived_at = None
+            company.onboarding_status = Company.ONBOARDING_COMPANY_REGISTERED
+            company.save()
+
+            TenantUser.objects.update_or_create(
+                tenant=company.tenant, user=owner_user,
+                defaults={"role": TenantUser.Role.OWNER, "is_active": True},
+            )
+            link, _ = CompanyProviderLink.objects.get_or_create(
+                company=company,
+                provider=CompanyProviderLink.PROVIDER_MATIAS,
+                environment=self.connection.environment,
+                defaults={"parent_company_uuid": self.connection.parent_company_uuid, "provider_status": CompanyProviderLink.STATUS_PENDING_CREATION},
+            )
+            write_audit_log(
+                request=self.request,
+                action="empresa_restaurada",
+                entity="Company",
+                entity_id=company.id,
+                status=AuditLog.STATUS_SUCCESS,
+                message="Cliente restaurado localmente con los nuevos datos.",
+                metadata={"environment": self.connection.environment, "nit": company.nit, "email": company.email, "owner_user_id": owner_user.id},
+            )
+            return company, link, False
         owner_user = User(
             email=email,
             username=unique_company_username(email),
@@ -534,8 +655,30 @@ class CompanyApplicationService:
         if reused and link and link.matias_client_uuid and link.provider_status == CompanyProviderLink.STATUS_REGISTERED:
             return company
         if remote:
+            if remote.get("client_uuid") and not remote.get("enabled"):
+                enable_res = self.client.enable_company(client_uuid=remote["client_uuid"])
+                enable_ok = enable_res["ok"] and response_success(enable_res.get("data"))
+                self.record_attempt(company=company, operation="ENABLE", response=enable_res, method="POST", successful=enable_ok)
+                if not enable_ok:
+                    raise CompanyValidationError(enable_res.get("error") or "No se pudo restaurar el cliente archivado en MATIAS.")
+                remote["enabled"] = True
+            if remote.get("client_uuid"):
+                records = _build_customer_update_records(company, data)
+                update_res = self.client.update_company(
+                    client_uuid=remote["client_uuid"],
+                    payload={"records": json.dumps(records, separators=(",", ":"))},
+                )
+                update_ok = update_res["ok"] and response_success(update_res.get("data"))
+                self.record_attempt(company=company, operation="UPDATE", response=update_res, method="PUT", successful=update_ok)
+                if update_ok:
+                    detail = self.client.get_company(client_uuid=remote["client_uuid"])
+                    if detail["ok"]:
+                        refreshed = extract_remote_company(detail["data"], default_enabled=True)
+                        if refreshed.get("client_uuid"):
+                            remote = refreshed
             self.update_link_from_remote(link, remote)
             self.record_attempt(company=company, operation="CREATE", request_id=request_id, response=list_response, successful=True)
+            write_audit_log(request=self.request, action="empresa_sincronizada_proveedor", entity="Company", entity_id=company.id, status=AuditLog.STATUS_SUCCESS, message="Cliente restaurado y actualizado en MATIAS.", metadata={"environment": self.connection.environment, "provider_status": link.provider_status})
             return company
 
         payload = {
@@ -642,7 +785,11 @@ class CompanyApplicationService:
         if provider_fields_changed:
             link.provider_status = CompanyProviderLink.STATUS_PENDING_UPDATE
             link.save(update_fields=["provider_status", "updated_at"])
-            response = self.client.update_company(client_uuid=link.matias_client_uuid, payload=payload)
+            records = _build_customer_update_records(company, data)
+            response = self.client.update_company(
+                client_uuid=link.matias_client_uuid,
+                payload={"records": json.dumps(records, separators=(",", ":"))},
+            )
             self.record_attempt(company=company, operation="UPDATE", response=response, method="PUT", successful=response["ok"])
             if not response["ok"] or not response_success(response.get("data")):
                 link.provider_status = CompanyProviderLink.STATUS_SYNC_ERROR
