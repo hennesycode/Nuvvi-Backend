@@ -434,3 +434,29 @@ class MatiasCompanySyncTests(TestCase):
         self.assertTrue(link.enabled_in_provider)
         # Pre-check list_companies called twice (is_active=1 and 0), no post-create recovery listing needed.
         self.assertEqual(list_mock.call_count, 2)
+
+    @patch.object(MatiasCompanyClient, "get_company")
+    @patch.object(MatiasCompanyClient, "create_company")
+    @patch.object(MatiasCompanyClient, "list_companies")
+    def test_create_persists_company_and_sync_attempt_with_real_audit_log(self, list_mock, create_mock, get_mock):
+        list_mock.return_value = {"ok": True, "status_code": 200, "data": {"success": True, "dataRecords": {"data": []}}}
+        create_mock.return_value = {
+            "ok": True,
+            "status_code": 200,
+            "data": {"success": True, "dataRecords": {"id": 988, "uuid": "created-client-uuid-988"}},
+            "endpoint": "/company/parent-uuid/customer",
+        }
+        get_mock.return_value = {"ok": True, "status_code": 200, "data": {"uuid": "created-client-uuid-988"}}
+        data = {
+            "nit": "900888778", "email": "client988@example.test", "company_name": "Client Real Audit SAS",
+            "first_name": "Ana", "last_name": "Gomez",
+            "password": "SafePassword123!", "password_confirmation": "SafePassword123!",
+            "country_id": "45", "city_id": "149", "identity_document_id": "3",
+            "organization_type_id": "1", "accounting_regime_id": "1", "fiscal_regime_id": "5",
+            "address": "Calle 10 # 20-30", "mobile": "+573001234567", "phone": "",
+        }
+
+        company = self.service.create_company(data=data, request_id="create-client-real-audit")
+
+        self.assertTrue(Company.objects.filter(pk=company.pk).exists())
+        self.assertTrue(CompanySyncAttempt.objects.filter(company=company, request_identifier="create-client-real-audit").exists())
