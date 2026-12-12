@@ -811,6 +811,7 @@ class CompanyApplicationService:
         }
         provider_fields_changed = (
             payload["company_name"] != company.legal_name
+            or str(data.get("trade_name", company.trade_name) or "").strip() != company.trade_name
             or new_email != normalize_email(company.email)
             or payload["mobile"] != company.mobile
         )
