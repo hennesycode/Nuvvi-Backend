@@ -42,6 +42,24 @@ class SubscriptionModuleBalanceSerializer(serializers.ModelSerializer):
         fields = "__all__"
         read_only_fields = ["id", "consumed_documents", "created_at", "updated_at"]
 
+    def validate(self, attrs):
+        from rest_framework.exceptions import ValidationError
+
+        subscription = attrs.get("subscription", getattr(self.instance, "subscription", None))
+        tenant = attrs.get("tenant", getattr(self.instance, "tenant", None))
+        company = attrs.get("company", getattr(self.instance, "company", None))
+        nit = attrs.get("company_nit_snapshot", getattr(self.instance, "company_nit_snapshot", ""))
+        if subscription and tenant and subscription.tenant_id != tenant.id:
+            raise ValidationError({"tenant": "La cuenta debe coincidir con la cuenta de la suscripción."})
+        if company and (company.tenant_id != tenant.id or company.nit != nit):
+            raise ValidationError({"company": "La empresa y el NIT deben pertenecer a la cuenta seleccionada."})
+        if self.instance:
+            immutable = {"subscription", "tenant", "company", "company_nit_snapshot", "module", "quota", "committed_documents", "period_starts_at", "period_ends_at"}
+            changed = immutable.intersection(attrs)
+            if changed:
+                raise ValidationError({key: "Este dato es inmutable; crea un nuevo saldo auditado." for key in changed})
+        return attrs
+
 
 class DocumentConsumptionRuleSerializer(serializers.ModelSerializer):
     class Meta:
@@ -80,7 +98,10 @@ class DigitalCertificateRecordSerializer(serializers.ModelSerializer):
     class Meta:
         model = DigitalCertificateRecord
         fields = "__all__"
-        read_only_fields = ["id", "created_at", "updated_at"]
+        read_only_fields = [
+            "id", "tenant", "company", "nit_snapshot", "issuer", "status",
+            "issued_at", "expires_at", "is_current", "verification_notes", "created_at", "updated_at",
+        ]
 
 
 class DocumentRechargePackageSerializer(serializers.ModelSerializer):

@@ -1,9 +1,166 @@
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
-from .models import Subscription
+
+from apps.plans.models import Plan, PlanBundle
+from apps.tenants.models import Tenant
+from .models import Subscription, SubscriptionAddon, SubscriptionHistory, SubscriptionPayment
+
+
+class SubscriptionAddonSerializer(serializers.ModelSerializer):
+    total_price = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
+    name = serializers.CharField(write_only=True, required=False)
+    unit_price = serializers.DecimalField(max_digits=12, decimal_places=2, write_only=True, required=False)
+
+    def validate(self, attrs):
+        starts = attrs.get("valid_from")
+        ends = attrs.get("valid_until")
+        if starts and ends and ends <= starts:
+            raise serializers.ValidationError({"valid_until": "La vigencia final debe ser posterior a la inicial."})
+        if attrs.get("unit_price", 0) < 0:
+            raise serializers.ValidationError({"unit_price": "El precio no puede ser negativo."})
+        return attrs
+
+    class Meta:
+        model = SubscriptionAddon
+        fields = "__all__"
+        read_only_fields = ("id", "created_at", "name_snapshot", "unit_price_snapshot", "is_active", "status", "created_by")
+
+class SubscriptionPaymentSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SubscriptionPayment
+        fields = "__all__"
+        read_only_fields = ("id", "created_at", "status", "externally_verified_at", "verified_by", "paid_at", "external_evidence")
+
+    def validate(self, attrs):
+        if self.instance and self.instance.status == SubscriptionPayment.Status.CONFIRMED:
+            raise serializers.ValidationError("Los pagos confirmados son inmutables.")
+        if attrs.get("amount", 0) <= 0:
+            raise serializers.ValidationError({"amount": "El pago debe ser mayor que cero."})
+        return attrs
+
+
+class SubscriptionHistorySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SubscriptionHistory
+        fields = "__all__"
 
 
 class SubscriptionSerializer(serializers.ModelSerializer):
+    plan = serializers.PrimaryKeyRelatedField(queryset=Plan.objects.all(), required=False)
+    bundle = serializers.PrimaryKeyRelatedField(queryset=PlanBundle.objects.all(), required=False, allow_null=True)
+    tenant = serializers.PrimaryKeyRelatedField(queryset=Tenant.objects.all())
+    tenant_detail = serializers.SerializerMethodField()
+    addons = SubscriptionAddonSerializer(many=True, read_only=True)
+    payments = SubscriptionPaymentSerializer(many=True, read_only=True)
+    permissions = serializers.SerializerMethodField()
+    effective_limits = serializers.SerializerMethodField()
+    usage = serializers.SerializerMethodField()
+    pricing_breakdown = serializers.SerializerMethodField()
+    history = SubscriptionHistorySerializer(many=True, read_only=True)
+    agreed_price = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, write_only=True)
+    planned_start = serializers.DateTimeField(required=False, write_only=True)
+
     class Meta:
         model = Subscription
-        fields = "__all__"
-        read_only_fields = ["id", "created_at", "updated_at"]
+        fields = ("id", "tenant", "tenant_detail", "plan", "bundle",
+                  "plan_snapshot", "status", "billing_cycle", "billing_anchor_day",
+                  "current_period_start", "current_period_end", "planned_period_start", "planned_period_end",
+                  "price_snapshot", "currency", "addons", "payments", "permissions", "effective_limits",
+                  "pricing_breakdown", "usage", "history", "agreed_price", "planned_start",
+                  "created_at", "updated_at")
+        read_only_fields = ("id", "plan_snapshot", "permissions_snapshot", "limits_snapshot", "price_snapshot",
+                            "current_period_start", "current_period_end",
+                            "planned_period_start", "planned_period_end", "billing_anchor_day",
+                            "created_at", "updated_at", "status")
+
+    def get_tenant_detail(self, obj):
+        return {"id": obj.tenant_id, "name": obj.tenant.name}
+
+    def get_permissions(self, obj):
+        return obj.effective_permissions
+
+    def get_effective_limits(self, obj):
+        return obj.effective_limits
+
+    def get_pricing_breakdown(self, obj):
+        from .services import subscription_period_amount
+        addons = []
+        for addon in obj.addons.all():
+            addons.append({"code": addon.code, "name": addon.name_snapshot, "quantity": addon.quantity,
+                           "unit_price": str(addon.unit_price_snapshot), "billing_cycle": addon.billing_cycle,
+                           "total": str(addon.total_price), "currency": obj.currency})
+        return {"base_price": str(obj.price_snapshot), "frequency": obj.billing_cycle,
+                "price_source": (obj.plan_snapshot or {}).get("price_source"),
+                "price_formula": (obj.plan_snapshot or {}).get("price_formula"),
+                "catalog_discount_percent": (obj.plan_snapshot or {}).get("catalog_discount_percent"),
+                "addons": addons, "amount_due": str(subscription_period_amount(obj)), "currency": obj.currency}
+
+    def get_usage(self, obj):
+        try:
+            from apps.billing.models import SubscriptionModuleBalance
+            return list(SubscriptionModuleBalance.objects.filter(subscription=obj).values(
+                "module", "quota", "committed_documents", "consumed_documents", "period_starts_at", "period_ends_at",
+                "company_id", "company_nit_snapshot", "company__legal_name", "company__nit"))
+        except (ImportError, RuntimeError):
+            return []
+
+    def validate(self, attrs):
+        if self.instance and "tenant" in attrs and attrs["tenant"].pk != self.instance.tenant_id:
+            raise serializers.ValidationError({"tenant": "Tenant es la cuenta comercial y no puede reasignarse."})
+        bundle = attrs.get("bundle", getattr(self.instance, "bundle", None))
+        plan = attrs.get("plan", getattr(self.instance, "plan", None))
+        if not bundle and not plan:
+            raise serializers.ValidationError({"plan": "Indica plan o combo comercial."})
+        if bundle and plan and bundle.billing_plan_id != plan.pk:
+            raise serializers.ValidationError({"plan": "Para un combo, plan debe ser el componente de facturación del combo."})
+        if bundle and not bundle.is_active:
+            raise serializers.ValidationError({"bundle": "El combo no está activo."})
+        if plan and not plan.is_active:
+            raise serializers.ValidationError({"plan": "El plan no está activo."})
+        if attrs.get("agreed_price", 0) < 0:
+            raise serializers.ValidationError({"agreed_price": "El precio acordado no puede ser negativo."})
+        if self.instance:
+            if "planned_start" in attrs:
+                raise serializers.ValidationError({"planned_start": "La fecha planificada no se cambia en una suscripción existente."})
+            if "agreed_price" in attrs:
+                raise serializers.ValidationError({"agreed_price": "Usa change-plan para registrar condiciones de precio nuevas."})
+            immutable = {"current_period_start", "current_period_end", "billing_cycle"}.intersection(attrs)
+            if immutable:
+                raise serializers.ValidationError({field: "Usa una acción de dominio; no se puede editar el período directamente." for field in immutable})
+        return attrs
+
+    def create(self, validated_data):
+        from .services import add_billing_period
+
+        agreed_price = validated_data.pop("agreed_price", None)
+        planned_start = validated_data.pop("planned_start", None)
+        if planned_start is None:
+            raise serializers.ValidationError({"planned_start": "Indica la fecha de inicio planificada."})
+        bundle = validated_data.get("bundle")
+        if bundle and not validated_data.get("plan"):
+            validated_data["plan"] = bundle.billing_plan
+        cycle = validated_data.get("billing_cycle", Subscription.BillingCycle.MONTHLY)
+        anchor_day = planned_start.day
+        planned_end = add_billing_period(planned_start, cycle, anchor_day)
+        validated_data.update({
+            "status": Subscription.Status.PENDING,
+            "current_period_start": planned_start,
+            "current_period_end": planned_end,
+            "planned_period_start": planned_start,
+            "planned_period_end": planned_end,
+            "billing_anchor_day": anchor_day,
+        })
+        obj = Subscription(**validated_data)
+        try:
+            obj.snapshot_current_plan(agreed_price=agreed_price)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(str(exc)) from exc
+        obj.save()
+        return obj
+
+    def update(self, instance, validated_data):
+        if any(field in validated_data for field in ("plan", "bundle")):
+            raise serializers.ValidationError("Usa la acción change-plan para preservar historial y snapshots.")
+        if "status" in self.initial_data:
+            raise serializers.ValidationError({"status": "Usa la acción transition."})
+        return super().update(instance, validated_data)

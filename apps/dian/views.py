@@ -1,4 +1,5 @@
 from rest_framework import status
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -6,9 +7,9 @@ from rest_framework.views import APIView
 from apps.audit.models import AuditLog
 from apps.audit.services import write_audit_log
 
-from .matias_service import CATALOG_ENDPOINTS, generate_pat, get_connection, is_token_expired, revoke_current_pat, run_connection_test, store_validated_pat, sync_catalogs
-from .models import MatiasConnection
-from .serializers import MatiasConnectionSerializer, MatiasGeneratePatSerializer, MatiasTokenSerializer
+from .matias_service import CATALOG_ENDPOINTS, generate_pat, get_connection, is_token_expired, prepare_document_operation, query_document_operation, revoke_current_pat, run_connection_test, store_validated_pat, sync_catalogs
+from .models import MatiasConnection, MatiasDocumentOperation
+from .serializers import MatiasConnectionSerializer, MatiasDocumentOperationSerializer, MatiasDocumentPreparationSerializer, MatiasGeneratePatSerializer, MatiasTokenSerializer
 
 
 def safe_errors(serializer):
@@ -204,3 +205,43 @@ class MatiasRevokeTokenView(APIView):
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(MatiasConnectionSerializer(connection).data)
+
+
+class MatiasDocumentPreparationView(APIView):
+    """Validate and persist a request intent only; no MATIAS emission call is made."""
+    permission_classes = [IsSuperAdmin]
+
+    def post(self, request):
+        serializer = MatiasDocumentPreparationSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            operation, created = prepare_document_operation(**serializer.validated_data, created_by=request.user)
+        except (ValueError, MatiasDocumentOperation.DoesNotExist) as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except ValidationError as exc:
+            return Response({"detail": exc.detail}, status=status.HTTP_409_CONFLICT)
+        return Response(
+            {"created": created, "transmitted": False, "operation": MatiasDocumentOperationSerializer(operation).data},
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+
+class MatiasDocumentQueryView(APIView):
+    """Explicitly Sandbox-only status lookup for a previously prepared operation."""
+    permission_classes = [IsSuperAdmin]
+
+    def get(self, request, operation_id):
+        operation = MatiasDocumentOperation.objects.select_related("provider_link", "balance").filter(pk=operation_id).first()
+        if not operation:
+            return Response({"detail": "Operación no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            client_uuid = request.query_params.get("client_uuid", "").strip()
+            if not client_uuid:
+                return Response({"detail": "El parámetro client_uuid es obligatorio."}, status=status.HTTP_400_BAD_REQUEST)
+            response = query_document_operation(operation, client_uuid=client_uuid)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        if not response.get("ok"):
+            return Response({"detail": "MATIAS Sandbox no pudo consultar el estado.", "status_code": response.get("status_code")}, status=status.HTTP_502_BAD_GATEWAY)
+        return Response({"operation": MatiasDocumentOperationSerializer(operation).data, "provider": response.get("data", {})})

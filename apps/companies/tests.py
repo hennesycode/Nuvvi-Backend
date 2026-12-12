@@ -388,3 +388,49 @@ class MatiasCompanySyncTests(TestCase):
         retry_response = CompanyIdentityCheckView.as_view()(retry_request)
 
         self.assertEqual(retry_response.data, {"nit_exists": False, "email_exists": False})
+
+    @patch("apps.companies.services.write_audit_log")
+    @patch.object(MatiasCompanyClient, "get_company")
+    @patch.object(MatiasCompanyClient, "create_company")
+    @patch.object(MatiasCompanyClient, "list_companies")
+    def test_create_extracts_datarecords_uuid_and_sends_optional_trade_name(self, list_mock, create_mock, get_mock, _audit_mock):
+        list_mock.return_value = {"ok": True, "status_code": 200, "data": {"success": True, "dataRecords": {"data": []}}}
+        create_mock.return_value = {
+            "ok": True,
+            "status_code": 200,
+            "data": {
+                "success": True,
+                "dataRecords": {
+                    "id": 987,
+                    "uuid": "created-client-uuid-987",
+                    "company_name": "CLIENT DEMO SAS",
+                    "trade_name": "Client Express",
+                    "dni": "900888777",
+                    "email": "client987@example.test",
+                },
+            },
+            "endpoint": "/company/parent-uuid/customer",
+        }
+        get_mock.return_value = {"ok": True, "status_code": 200, "data": {"uuid": "created-client-uuid-987"}}
+        data = {
+            "nit": "900888777", "email": "client987@example.test", "company_name": "Client Demo SAS",
+            "trade_name": "Client Express", "first_name": "Ana", "last_name": "Gomez",
+            "password": "SafePassword123!", "password_confirmation": "SafePassword123!",
+            "country_id": "45", "city_id": "149", "identity_document_id": "3",
+            "organization_type_id": "1", "accounting_regime_id": "1", "fiscal_regime_id": "5",
+            "address": "Calle 10 # 20-30", "mobile": "+573001234567", "phone": "",
+        }
+
+        company = self.service.create_company(data=data, request_id="create-client-with-trade-name")
+
+        self.assertEqual(company.trade_name, "Client Express")
+        payload = create_mock.call_args.kwargs["payload"]
+        self.assertEqual(payload["trade_name"], "Client Express")
+        self.assertNotIn("phone", payload)
+        link = company.provider_links.get(environment="sandbox")
+        self.assertEqual(link.matias_client_uuid, "created-client-uuid-987")
+        self.assertEqual(link.matias_company_id, "987")
+        self.assertEqual(link.provider_status, CompanyProviderLink.STATUS_REGISTERED)
+        self.assertTrue(link.enabled_in_provider)
+        # Pre-check list_companies called twice (is_active=1 and 0), no post-create recovery listing needed.
+        self.assertEqual(list_mock.call_count, 2)

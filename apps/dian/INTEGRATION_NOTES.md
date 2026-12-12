@@ -1,0 +1,16 @@
+# MATIAS Sandbox document operations: central migration/configuration notes
+
+This backend change intentionally adds no migration. Centralize the following schema changes before deploying:
+
+- `dian.MatiasDocumentOperation` (currently described in `models.py`): durable local intent and query-result record, unique by `(company, idempotency_key)`; references `Company`, `CompanyProviderLink`, optional `SubscriptionModuleBalance`, and optional creator. It stores document identity/type, local state, DIAN key/status, redacted response/error fields, and request payload. Review retention/access controls for potentially sensitive invoice data.
+- The working tree already contains uncommitted `apps/dian/migrations/0008_matiasdocumentoperation.py` and `0009_matiasdocumentoperation_created_by.py`. They were not edited or regenerated here; central migration ownership should reconcile/replace them with the authoritative migration graph.
+- The request contract requires `client_uuid` on preparation and `?client_uuid=...` on query. It is compared exactly to the MATIAS `CompanyProviderLink` for the same company and Sandbox environment; do not move it to a global connection setting.
+
+Known integration gaps (preparation remains local-only and fails closed where checks are not established):
+
+- MATIAS has not provided a verified per-document UBL schema or definitive lookup response contract in this codebase. The invoice payload checks are a safety floor, not proof of DIAN compliance. Payroll preparation is explicitly blocked until its UBL requirements are confirmed. Confirm required fields for each document family with MATIAS/DIAN and replace the validator before enabling broader preparation.
+- New preparation is fail-closed unless `MATIAS_SANDBOX_DOCUMENT_SCHEMA_VERIFIED=True` is explicitly set in server settings. Do not set it until per-document validators and endpoint paths have been confirmed against MATIAS/DIAN; the variable is an operator gate, not a substitute for those validators.
+- `DOCUMENT_ENDPOINTS` currently records local candidate paths; it does not prove the provider's routes. Confirm each route with MATIAS before enabling preparation.
+- Preparation calls `subscription.has_paid_access_at(at=now, company=company, module=module)` and fails closed when commercial payment coverage is absent; it also checks subscription/balance periods, permissions, quota, certificate, provider consumption rule, and global capacity. Billing owns the final usage transaction through `record_verified_dian_usage(operation_id=operation.pk, dian_response=response_data)`.
+- The document lookup endpoint `/documents/{uuid}?client_uuid=...` and the official DIAN acceptance tuple (`response.IsValid == "true"` and `response.StatusCode == "00"`) must be confirmed against MATIAS's Sandbox documentation. HTTP success and `is_valid` alone are never fiscal acceptance.
+- No document emission route/call exists by design. Query passes the raw nested DIAN envelope (the `shipping_history` object, or `dataRecord` if no history object) to billing only when it contains the exact confirmed acceptance tuple. Rejection, timeout, HTTP-only success, and ambiguous query responses never call the usage helper. No extra billing import contract or field is required; the existing `MatiasDocumentOperation` PK is the helper's idempotency reference.

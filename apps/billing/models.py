@@ -87,6 +87,7 @@ class DocumentUsageRecord(models.Model):
 
     balance = models.ForeignKey(SubscriptionModuleBalance, on_delete=models.PROTECT, related_name="usage_records")
     tenant = models.ForeignKey("tenants.Tenant", on_delete=models.PROTECT, related_name="document_usage_records")
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, null=True, blank=True, related_name="document_usage_records")
     company_nit_snapshot = models.CharField(max_length=50)
     document_type = models.SlugField(max_length=80)
     operation_identifier = models.CharField(max_length=160, unique=True)

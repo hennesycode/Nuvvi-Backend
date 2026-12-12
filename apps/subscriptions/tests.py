@@ -1,0 +1,328 @@
+from datetime import datetime, timedelta, timezone as dt_timezone
+from decimal import Decimal
+
+from django.core.exceptions import ValidationError
+from django.test import TestCase
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+from rest_framework.test import APIClient
+
+from apps.accounts.models import User
+from apps.plans.models import Plan
+from apps.tenants.models import Tenant
+from .models import Subscription, SubscriptionHistory, SubscriptionPayment
+from .services import (add_billing_period, expire_due_subscriptions,
+                       record_external_payment_confirmation)
+
+
+class SubscriptionApiTests(TestCase):
+    def setUp(self):
+        self.admin = User.objects.create_superuser("commercial@example.com", "pw", full_name="Commercial Admin")
+        self.finance = User.objects.create_user("finance@example.com", "pw", full_name="Finance", admin_role=User.ROLE_FINANCE)
+        self.support = User.objects.create_user("support@example.com", "pw", full_name="Support", admin_role=User.ROLE_SUPPORT)
+        self.customer = User.objects.create_user("customer@example.com", "pw", full_name="Customer")
+        self.tenant = Tenant.objects.create(name="Account One")
+        self.other_tenant = Tenant.objects.create(name="Account Two")
+        self.plan = Plan.objects.create(code="basic", name="Basic", monthly_price=Decimal("100.00"),
+                                        yearly_price=Decimal("1000.00"), is_active=True)
+        self.client = APIClient()
+        self.client.force_authenticate(self.admin)
+
+    def make_subscription(self, tenant=None, **overrides):
+        start = timezone.now() - timedelta(days=1)
+        values = {"tenant": tenant or self.tenant, "plan": self.plan, "status": Subscription.Status.PENDING,
+                  "billing_cycle": Subscription.BillingCycle.MONTHLY,
+                  "current_period_start": start, "current_period_end": start + timedelta(days=30)}
+        values.update(overrides)
+        sub = Subscription(**values)
+        sub.snapshot_current_plan()
+        sub.limits_snapshot = {"invoicing": {"max_users": 1}}
+        sub.save()
+        return sub
+
+    def new_payment(self, subscription, amount, **payload):
+        response = self.client.post("/api/subscription-payments/", {
+            "subscription": subscription.pk, "amount": str(amount), **payload,
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        return SubscriptionPayment.objects.get(pk=response.data["id"])
+
+    def verify(self, payment, decision="confirm", paid_at=None, **extra):
+        return self.client.post(f"/api/subscription-payments/{payment.pk}/verify/", {
+            "decision": decision, "paid_at": paid_at or timezone.now().isoformat(),
+            "evidence_reference": f"receipt-{payment.pk}", "notes": "Conciliado contra extracto", **extra,
+        }, format="json")
+
+    def test_trial_or_manual_active_status_never_grants_paid_entitlement(self):
+        subscription = self.make_subscription(status=Subscription.Status.TRIALING)
+        self.assertFalse(subscription.has_paid_access_at(module="invoicing"))
+        response = self.client.post(f"/api/subscriptions/{subscription.pk}/transition/",
+                                    {"status": "active"}, format="json")
+        self.assertEqual(response.status_code, 400)
+        subscription.status = Subscription.Status.ACTIVE
+        subscription.save(update_fields=["status"])
+        self.assertFalse(subscription.has_paid_access_at(module="invoicing"))
+
+    def test_finance_can_review_payment_but_support_and_customer_cannot(self):
+        payment = self.new_payment(self.make_subscription(), "100")
+        for user in (self.support, self.customer):
+            self.client.force_authenticate(user)
+            response = self.verify(payment)
+            self.assertEqual(response.status_code, 403)
+        self.client.force_authenticate(self.finance)
+        self.assertEqual(self.verify(payment).status_code, 200)
+        payment.refresh_from_db()
+        payment.subscription.refresh_from_db()
+        self.assertEqual(payment.subscription.status, Subscription.Status.ACTIVE)
+        self.client.force_authenticate(self.finance)
+        list_response = self.client.get("/api/subscriptions/")
+        self.assertEqual(list_response.status_code, 200)
+        self.assertEqual(self.client.get(f"/api/subscriptions/{payment.subscription_id}/").status_code, 200)
+        self.assertEqual(self.client.patch(f"/api/subscriptions/{payment.subscription_id}/",
+                                           {"status": "inactive"}, format="json").status_code, 403)
+
+    def test_generic_post_cannot_confirm_and_manual_verification_is_audited_idempotently(self):
+        sub = self.make_subscription()
+        payment = self.new_payment(sub, "100", status="confirmed", external_evidence={"paid": True},
+                                   externally_verified_at=timezone.now().isoformat())
+        self.assertEqual(payment.status, SubscriptionPayment.Status.PENDING)
+        response = self.verify(payment)
+        self.assertEqual(response.status_code, 200, response.data)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, SubscriptionPayment.Status.CONFIRMED)
+        self.assertEqual(payment.verified_by, self.admin)
+        self.assertTrue(payment.externally_verified_at)
+        self.assertEqual(payment.external_evidence["manual_decision"], "confirm")
+        self.assertTrue(SubscriptionHistory.objects.filter(subscription=sub, actor=self.admin,
+            action="payment_manually_confirm").exists())
+        paid_at = payment.external_evidence["manual_request"]["paid_at"]
+        self.assertEqual(self.verify(payment, paid_at=paid_at).status_code, 200)
+        self.assertEqual(SubscriptionHistory.objects.filter(subscription=sub, action="payment_manually_confirm").count(), 1)
+        self.assertEqual(self.verify(payment, paid_at=paid_at, notes="again").status_code, 400)
+
+    def test_manual_payment_cannot_be_confirmed_with_future_paid_at(self):
+        payment = self.new_payment(self.make_subscription(), "100")
+        future_paid_at = (timezone.now() + timedelta(days=1)).isoformat()
+        response = self.verify(payment, paid_at=future_paid_at)
+        self.assertEqual(response.status_code, 400)
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, SubscriptionPayment.Status.PENDING)
+
+    def test_active_subscription_can_be_archived_with_audited_transition(self):
+        subscription = self.make_subscription()
+        payment = self.new_payment(subscription, "100")
+        self.assertEqual(self.verify(payment).status_code, 200)
+        subscription.refresh_from_db()
+
+        response = self.client.post(f"/api/subscriptions/{subscription.pk}/transition/",
+                                    {"status": "archived", "reason": "Fin de relación comercial"},
+                                    format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        subscription.refresh_from_db()
+        self.assertEqual(subscription.status, Subscription.Status.ARCHIVED)
+        self.assertTrue(SubscriptionHistory.objects.filter(
+            subscription=subscription, action="transition", to_status=Subscription.Status.ARCHIVED,
+        ).exists())
+
+    def test_create_api_builds_calendar_period_and_pending_pricing_snapshot(self):
+        planned_start = datetime(2028, 1, 31, 10, tzinfo=dt_timezone.utc)
+        response = self.client.post("/api/subscriptions/", {
+            "tenant": self.tenant.pk, "plan": self.plan.pk, "billing_cycle": "monthly",
+            "planned_start": planned_start.isoformat(), "agreed_price": "87.50",
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["status"], Subscription.Status.PENDING)
+        self.assertEqual(parse_datetime(response.data["current_period_start"]), planned_start)
+        self.assertEqual(parse_datetime(response.data["current_period_end"]),
+                         datetime(2028, 2, 29, 10, tzinfo=dt_timezone.utc))
+        self.assertEqual(response.data["planned_period_start"], response.data["current_period_start"])
+        self.assertEqual(response.data["planned_period_end"], response.data["current_period_end"])
+        self.assertEqual(response.data["billing_anchor_day"], 31)
+        self.assertEqual(response.data["pricing_breakdown"]["base_price"], "87.50")
+        self.assertEqual(response.data["plan_snapshot"]["price_source"], "agreed_price")
+
+    def test_create_api_accepts_bundle_and_quote_only_requires_agreed_price(self):
+        from apps.plans.models import PlanBundle
+
+        payroll = Plan.objects.create(code="payroll", name="Payroll", plan_type=Plan.PlanType.PAYROLL_ADDON,
+                                      monthly_price=Decimal("50.00"), yearly_price=Decimal("500.00"))
+        bundle = PlanBundle.objects.create(slug="combo", name="Combo", billing_plan=self.plan,
+                                           payroll_plan=payroll, is_active=True)
+        response = self.client.post("/api/subscriptions/", {
+            "tenant": self.tenant.pk, "bundle": bundle.pk, "billing_cycle": "quarterly",
+            "planned_start": timezone.now().isoformat(),
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["plan_snapshot"]["price_source"], "catalog_monthly_price")
+        self.assertEqual(response.data["pricing_breakdown"]["catalog_discount_percent"], 5)
+
+    def test_paid_access_starts_at_planned_start_or_later_verification_without_backdating(self):
+        future_start = timezone.now() + timedelta(days=3)
+        before_start = self.client.post("/api/subscriptions/", {
+            "tenant": self.tenant.pk, "plan": self.plan.pk, "billing_cycle": "monthly",
+            "planned_start": future_start.isoformat(),
+        }, format="json")
+        self.assertEqual(before_start.status_code, 201, before_start.data)
+        future_sub = Subscription.objects.get(pk=before_start.data["id"])
+        early_payment = self.new_payment(future_sub, "100")
+        self.assertEqual(self.verify(early_payment).status_code, 200)
+        future_sub.refresh_from_db()
+        self.assertFalse(future_sub.has_paid_access_at(at=future_start - timedelta(seconds=1), module="invoicing"))
+        self.assertTrue(future_sub.has_paid_access_at(at=future_start, module="invoicing"))
+
+        already_started = timezone.now() - timedelta(days=2)
+        late = self.client.post("/api/subscriptions/", {
+            "tenant": self.tenant.pk, "plan": self.plan.pk, "billing_cycle": "monthly",
+            "planned_start": already_started.isoformat(),
+        }, format="json")
+        self.assertEqual(late.status_code, 201, late.data)
+        late_sub = Subscription.objects.get(pk=late.data["id"])
+        late_payment = self.new_payment(late_sub, "100")
+        before_verification = timezone.now()
+        response = self.verify(late_payment)
+        self.assertEqual(response.status_code, 200, response.data)
+        late_payment.refresh_from_db()
+        late_sub.refresh_from_db()
+        self.assertFalse(late_sub.has_paid_access_at(at=before_verification, module="invoicing"))
+        self.assertTrue(late_sub.has_paid_access_at(at=late_payment.externally_verified_at, module="invoicing"))
+
+    def test_manual_reject_fail_and_refund_actions_are_explicit_and_audited(self):
+        sub = self.make_subscription()
+        rejected = self.new_payment(sub, "20")
+        self.assertEqual(self.verify(rejected, decision="reject").status_code, 200)
+        rejected.refresh_from_db()
+        self.assertEqual(rejected.status, SubscriptionPayment.Status.FAILED)
+        confirmed = self.new_payment(sub, "100")
+        self.assertEqual(self.verify(confirmed).status_code, 200)
+        response = self.client.post(f"/api/subscription-payments/{confirmed.pk}/refund/",
+                                    {"reason": "Reversado en banco"}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        confirmed.refresh_from_db()
+        self.assertEqual(confirmed.status, SubscriptionPayment.Status.REFUNDED)
+        self.assertTrue(SubscriptionHistory.objects.filter(subscription=sub, action="payment_refunded").exists())
+
+    def test_partial_payments_need_exact_total_and_are_allocated_to_period(self):
+        sub = self.make_subscription()
+        first = self.new_payment(sub, "40", payment_kind="partial")
+        second = self.new_payment(sub, "60", payment_kind="partial")
+        self.assertEqual(self.verify(first).status_code, 200)
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, Subscription.Status.PENDING)
+        self.assertEqual(self.verify(second).status_code, 200)
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, Subscription.Status.ACTIVE)
+        self.assertTrue(sub.has_paid_access_at(company=None, module="invoicing"))
+        self.assertEqual(first.period_start, sub.current_period_start)
+
+    def test_overpayment_does_not_count_as_exact_coverage(self):
+        sub = self.make_subscription()
+        payment = self.new_payment(sub, "100.01")
+        self.assertEqual(self.verify(payment).status_code, 400)
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, Subscription.Status.PENDING)
+        self.assertFalse(sub.has_paid_access_at(module="invoicing"))
+
+    def test_catalog_price_formulas_and_agreed_price_snapshot(self):
+        cases = (("monthly", "100.00"), ("quarterly", "300.00"),
+                 ("semiannual", "600.00"), ("yearly", "1000.00"))
+        for cycle, price in cases:
+            sub = self.make_subscription(billing_cycle=cycle)
+            self.assertEqual(sub.price_snapshot, Decimal(price))
+            self.assertEqual(sub.plan_snapshot["frequency"], cycle)
+            self.assertIn("price_source", sub.plan_snapshot)
+        self.plan.yearly_price = None
+        self.plan.save()
+        annual = self.make_subscription(billing_cycle="yearly")
+        self.assertEqual(annual.price_snapshot, Decimal("1200.00"))
+        missing = Plan.objects.create(code="quote", name="Quote only", monthly_price=None, yearly_price=None)
+        sub = Subscription(tenant=self.tenant, plan=missing, current_period_start=timezone.now(),
+                           current_period_end=timezone.now() + timedelta(days=30))
+        with self.assertRaises(ValidationError):
+            sub.snapshot_current_plan()
+        sub.snapshot_current_plan(agreed_price=Decimal("42.00"))
+        self.assertEqual(sub.plan_snapshot["price_source"], "agreed_price")
+        self.assertIsNone(sub.plan_snapshot["catalog_discount_percent"])
+
+    def test_planned_renewal_uses_calendar_anchor_and_activates_only_when_paid(self):
+        sub = self.make_subscription()
+        sub.current_period_start = datetime(2027, 1, 31, tzinfo=dt_timezone.utc)
+        sub.current_period_end = datetime(2027, 2, 28, tzinfo=dt_timezone.utc)
+        sub.billing_anchor_day = 31
+        sub.status = Subscription.Status.ACTIVE
+        sub.save()
+        response = self.client.post(f"/api/subscriptions/{sub.pk}/renew/", {}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        sub.refresh_from_db()
+        self.assertEqual(sub.planned_period_start, sub.current_period_end)
+        self.assertEqual(sub.planned_period_end.date(), datetime(2027, 3, 31).date())
+        payment = self.new_payment(sub, "100", payment_kind="renewal")
+        self.assertEqual(self.verify(payment).status_code, 200)
+        sub.refresh_from_db()
+        self.assertNotEqual(sub.current_period_start, payment.period_start)
+        self.assertEqual(sub.planned_period_start, payment.period_start)
+        self.assertTrue(sub.has_paid_access_at(at=payment.period_start, module="invoicing"))
+        expire_due_subscriptions(now=payment.period_start)
+        sub.refresh_from_db()
+        self.assertEqual(sub.current_period_start, payment.period_start)
+        self.assertIsNone(sub.planned_period_start)
+
+    def test_calendar_period_clamps_leap_year_and_preserves_anchor(self):
+        anchor = 31
+        jan = datetime(2024, 1, 31, 9, tzinfo=dt_timezone.utc)
+        feb = add_billing_period(jan, "monthly", anchor)
+        self.assertEqual(feb, datetime(2024, 2, 29, 9, tzinfo=dt_timezone.utc))
+        self.assertEqual(add_billing_period(feb, "monthly", anchor), datetime(2024, 3, 31, 9, tzinfo=dt_timezone.utc))
+        self.assertEqual(add_billing_period(jan, "quarterly", anchor).date(), datetime(2024, 4, 30).date())
+        self.assertEqual(add_billing_period(jan, "semiannual", anchor).date(), datetime(2024, 7, 31).date())
+        self.assertEqual(add_billing_period(jan, "yearly", anchor).date(), datetime(2025, 1, 31).date())
+
+    def test_access_grace_and_idempotent_expiration_boundary(self):
+        now = timezone.now()
+        sub = self.make_subscription(status=Subscription.Status.PAST_DUE,
+            current_period_start=now - timedelta(days=35), current_period_end=now - timedelta(days=5))
+        # No confirmed coverage: status alone never grants paid access.
+        self.assertFalse(sub.has_paid_access_at(at=sub.current_period_end + timedelta(days=4), module="invoicing"))
+        self.assertEqual(expire_due_subscriptions(now=sub.current_period_end + timedelta(days=5)), [sub.pk])
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, Subscription.Status.INACTIVE)
+        self.assertEqual(expire_due_subscriptions(now=sub.current_period_end + timedelta(days=6)), [])
+
+    def test_paid_past_due_grace_has_access_until_five_day_boundary(self):
+        sub = self.make_subscription()
+        payment = self.new_payment(sub, "100")
+        self.assertEqual(self.verify(payment).status_code, 200)
+        sub.refresh_from_db()
+        sub.status = Subscription.Status.PAST_DUE
+        sub.save(update_fields=["status"])
+        self.assertTrue(sub.has_paid_access_at(at=sub.current_period_end + timedelta(days=4), module="invoicing"))
+        self.assertFalse(sub.has_paid_access_at(at=sub.current_period_end + timedelta(days=5), module="invoicing"))
+
+    def test_company_tenant_and_module_entitlement_are_required(self):
+        sub = self.make_subscription()
+        payment = self.new_payment(sub, "100")
+        self.verify(payment)
+        sub.refresh_from_db()
+        self.assertTrue(sub.has_paid_access_at(module="invoicing"))
+        self.assertFalse(sub.has_paid_access_at(module="payroll"))
+        self.assertFalse(sub.has_paid_access_at(company=type("Company", (), {"tenant_id": self.other_tenant.pk})(), module="invoicing"))
+
+    def test_plan_change_preserves_history_and_refreshes_price_snapshot(self):
+        sub = self.make_subscription()
+        previous_snapshot = sub.plan_snapshot
+        replacement = Plan.objects.create(code="pro", name="Pro", monthly_price=Decimal("250.00"),
+                                          yearly_price=Decimal("2500.00"), is_active=True)
+        response = self.client.post(f"/api/subscriptions/{sub.pk}/change-plan/", {"plan": replacement.pk}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        history = SubscriptionHistory.objects.get(subscription=sub, action="plan_changed")
+        self.assertEqual(history.details["from"], previous_snapshot)
+        self.assertEqual(response.data["plan_snapshot"]["name"], "Pro")
+
+    def test_external_service_confirmation_keeps_verified_actor(self):
+        sub = self.make_subscription()
+        payment = self.new_payment(sub, "100")
+        with self.assertRaises(ValidationError):
+            record_external_payment_confirmation(payment_id=payment.pk, provider="", provider_reference="", evidence={})
+        confirmed = record_external_payment_confirmation(payment_id=payment.pk, provider="gateway",
+            provider_reference="receipt-external", evidence={"signature_valid": True}, actor=self.admin)
+        self.assertEqual(confirmed.status, SubscriptionPayment.Status.CONFIRMED)
+        self.assertEqual(confirmed.verified_by, self.admin)

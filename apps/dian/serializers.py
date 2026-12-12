@@ -4,8 +4,8 @@ from urllib.parse import urlparse
 
 from rest_framework import serializers
 
-from .matias_service import get_default_token_endpoint, get_default_url, mask_token, normalize_base_url
-from .models import MatiasConnection
+from .matias_service import get_default_token_endpoint, get_default_url, normalize_base_url
+from .models import MatiasConnection, MatiasDocumentOperation
 
 
 TOKEN_NAME_PATTERN = re.compile(r"^[A-Za-z0-9 ._-]+$")
@@ -48,12 +48,8 @@ class MatiasConnectionSerializer(serializers.ModelSerializer):
         ]
 
     def get_token_preview(self, obj):
-        from .matias_service import decrypt_secret
-
-        try:
-            return mask_token(decrypt_secret(obj.encrypted_access_token))
-        except Exception:
-            return "Token cifrado no legible"
+        # Never return PAT material, including a partially masked token.
+        return "Configurado" if obj.encrypted_access_token else "Sin configurar"
 
     def get_default_base_url(self, obj):
         return get_default_url(obj.environment)
@@ -112,3 +108,55 @@ class MatiasGeneratePatSerializer(serializers.Serializer):
 
     def validate_token_name(self, value):
         return validate_matias_token_name(value)
+
+
+DOCUMENT_ENDPOINTS = {
+    "invoice": "/invoice",
+    "credit_note": "/notes/credit",
+    "debit_note": "/notes/debit",
+    "pos": "/invoice",
+    "support_document": "/ds/document",
+    "support_adjustment_note": "/ds/adjustment-note",
+    "payroll": "/ep/payroll",
+    "payroll_replace": "/ep/payroll/replace",
+    "payroll_delete": "/ep/payroll/delete",
+}
+
+
+class MatiasDocumentPreparationSerializer(serializers.Serializer):
+    company_id = serializers.UUIDField()
+    client_uuid = serializers.CharField(max_length=120, trim_whitespace=True)
+    idempotency_key = serializers.CharField(max_length=160)
+    document_type = serializers.ChoiceField(choices=tuple(DOCUMENT_ENDPOINTS))
+    document_number = serializers.CharField(max_length=120, required=False, allow_blank=True)
+    document_uuid = serializers.UUIDField(required=False)
+    payload = serializers.JSONField()
+
+    def validate_idempotency_key(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("La clave de idempotencia es obligatoria.")
+        return value
+
+    def validate_client_uuid(self, value):
+        if not value:
+            raise serializers.ValidationError("El client_uuid MATIAS de la empresa es obligatorio.")
+        return value
+
+    def validate_payload(self, value):
+        if not isinstance(value, dict) or not value:
+            raise serializers.ValidationError("El payload debe ser un objeto JSON no vacío.")
+        return value
+
+
+class MatiasDocumentOperationSerializer(serializers.ModelSerializer):
+    company_id = serializers.UUIDField(read_only=True)
+
+    class Meta:
+        model = MatiasDocumentOperation
+        fields = [
+            "id", "company_id", "idempotency_key", "document_type", "endpoint",
+            "document_number", "document_uuid", "matias_uuid",
+            "dian_document_key", "status", "dian_status", "request_payload", "response_payload",
+            "last_error_code", "last_error_message", "created_at", "updated_at",
+        ]

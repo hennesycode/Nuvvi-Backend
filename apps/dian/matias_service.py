@@ -7,20 +7,20 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from cryptography.fernet import Fernet
 from django.conf import settings
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from apps.audit.models import AuditLog
 from apps.audit.services import write_audit_log
 
-from .models import MatiasCatalogSync, MatiasConnection
+from .models import MatiasCatalogSync, MatiasConnection, MatiasDocumentOperation
 
 
 SANDBOX_URL = "https://sandbox-api.matias-api.com/api/ubl2.1"
-PRODUCTION_URL = "https://api.matias-api.com/api/ubl2.1"
 CATALOG_ENDPOINTS = [
     ("destination-environment", "Ambientes destino"),
     ("document-type", "Tipos de documento"),
@@ -47,7 +47,8 @@ CATALOG_ENDPOINTS = [
 
 def get_default_url(environment):
     if environment == MatiasConnection.ENVIRONMENT_PRODUCTION:
-        return str(getattr(settings, "MATIAS_API_PRODUCTION_BASE_URL", "") or PRODUCTION_URL).strip().rstrip("/")
+        # MATIAS assigns the production root per contract; never guess or silently fall back.
+        return str(getattr(settings, "MATIAS_API_PRODUCTION_BASE_URL", "") or "").strip().rstrip("/")
     return SANDBOX_URL
 
 
@@ -192,6 +193,19 @@ def has_data_records(data):
     return False
 
 
+def get_records_total(data):
+    """Read the provider's paginated total without confusing it with page size."""
+    if not isinstance(data, dict):
+        return None
+    records = data.get("dataRecords")
+    if isinstance(records, dict):
+        total = records.get("total")
+        if isinstance(total, int) and not isinstance(total, bool):
+            return total
+    nested = data.get("data")
+    return get_records_total(nested) if isinstance(nested, dict) else None
+
+
 def response_success(data):
     return not isinstance(data, dict) or data.get("success", True) is True
 
@@ -229,14 +243,6 @@ def json_keys(value):
     return list(value.keys()) if isinstance(value, dict) else []
 
 
-def is_optional_analytics_auth_error(response):
-    message = ""
-    if isinstance(response.get("data"), dict):
-        message = f"{response['data'].get('error', '')} {response['data'].get('message', '')}"
-    message = f"{message} {response.get('error', '')}".lower()
-    return response.get("endpoint") == "/memberships/analytics/consumption" and response.get("status_code") == 401 and "analytics token" in message
-
-
 def extract_company(data):
     if isinstance(data, dict):
         records = data.get("dataRecords", {}).get("data") if isinstance(data.get("dataRecords"), dict) else None
@@ -261,25 +267,43 @@ def extract_user(data):
 
 def extract_membership(data):
     source = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data if isinstance(data, dict) else {}
-    return {
-        "plan": source.get("plan") or source.get("plan_name") or source.get("name") or "",
-        "status": source.get("status") or source.get("membership_status") or "",
-        "expires_at": parse_matias_datetime(source.get("expires_at") or source.get("valid_until") or source.get("ends_at")),
-        "documents_available": source.get("documents_available") or source.get("available_documents") or source.get("remaining_documents"),
-        "documents_consumed": source.get("documents_consumed") or source.get("consumed_documents") or source.get("used_documents"),
-        "company_limit": source.get("company_limit") or source.get("companies_limit") or source.get("customer_quota"),
-        "raw": source,
+    limit = source.get("limit")
+    consumed = source.get("consumed")
+    unlimited = source.get("is_unlimited") is True
+    try:
+        available = max(int(limit) - int(consumed), 0) if limit is not None and consumed is not None and not unlimited else None
+    except (TypeError, ValueError):
+        available = None
+    assigned_quotas = source.get("assigned_quotas")
+    daily_limit = source.get("daily_limit")
+    summary = {
+        key: source[key]
+        for key in ("type", "plan_name", "is_unlimited", "valid_until", "limit", "consumed")
+        if key in source
     }
-
-
-def merge_membership_summary(summary, analytics):
-    merged = dict(summary)
-    source = analytics.get("data") if isinstance(analytics, dict) and isinstance(analytics.get("data"), dict) else analytics if isinstance(analytics, dict) else {}
-    merged["documents_available"] = merged.get("documents_available") or source.get("documents_available") or source.get("available_documents") or source.get("remaining_documents")
-    merged["documents_consumed"] = merged.get("documents_consumed") or source.get("documents_consumed") or source.get("consumed_documents") or source.get("used_documents")
-    merged["company_limit"] = merged.get("company_limit") or source.get("company_limit") or source.get("companies_limit") or source.get("customer_quota")
-    merged["raw"] = {"summary": summary.get("raw", {}), "analytics": source}
-    return merged
+    if isinstance(assigned_quotas, dict) and "total" in assigned_quotas:
+        summary["assigned_quotas"] = {"total": assigned_quotas["total"]}
+    if isinstance(daily_limit, dict):
+        summary["daily_limit"] = {
+            key: daily_limit[key]
+            for key in ("limit", "consumed", "remaining", "next_reset")
+            if key in daily_limit
+        }
+    return {
+        "plan": source.get("plan_name") or "",
+        # The documented summary has no status field: HTTP 200 means a summary
+        # was returned, while no active/legacy membership is documented as 404.
+        "status": "Resumen disponible",
+        "expires_at": parse_matias_datetime(source.get("valid_until")),
+        "documents_available": available,
+        "documents_consumed": consumed,
+        "company_limit": None,
+        "is_unlimited": unlimited,
+        # Keep only fields consumed by the UI; assigned_quotas.data contains
+        # customer names and internal identifiers that the connection page
+        # neither needs nor should expose.
+        "raw": summary,
+    }
 
 
 def parse_matias_datetime(value):
@@ -441,6 +465,7 @@ def run_connection_test(connection, request=None):
         customers = matias_request(connection, "/company/customers", token=token)
         if pat_ok and customers["ok"] and response_success(customers["data"]) and has_data_records(customers["data"]):
             data = get_records(customers["data"])
+            total = get_records_total(customers["data"])
             parent_nit = str(connection.external_company_nit or "").strip()
             parent_uuid = str(connection.parent_company_uuid or "").strip()
             linked = [
@@ -453,7 +478,8 @@ def run_connection_test(connection, request=None):
                     )
                 )
             ]
-            connection.linked_companies_count = len(linked)
+            excluded_from_page = len(data) - len(linked)
+            connection.linked_companies_count = max(total - excluded_from_page, 0) if total is not None else len(linked)
             connection.multicompany_verified = True
             multicompany_ok = True
             operational = MatiasConnection.OP_MULTICOMPANY_VERIFIED
@@ -466,37 +492,38 @@ def run_connection_test(connection, request=None):
             results.append(diagnostic("Multiempresa", customers, ok=False, detail=last_error or "Pendiente de PAT válido."))
 
         membership = matias_request(connection, "/memberships/summary", token=token)
-        consumption = matias_request(connection, "/memberships/analytics/consumption", token=token) if pat_ok else {"ok": False, "data": {}, "error": "Pendiente de PAT válido.", "endpoint": "/memberships/analytics/consumption", "status_code": None, "response_time_ms": None}
-        if pat_ok and membership["ok"]:
-            summary = merge_membership_summary(extract_membership(membership["data"]), consumption["data"] if consumption.get("ok") else {})
+        if pat_ok and membership["ok"] and response_success(membership["data"]):
+            summary = extract_membership(membership["data"])
             connection.membership_plan = summary["plan"]
-            connection.membership_status = summary["status"] or "Parcialmente detectada"
+            connection.membership_status = summary["status"]
             connection.membership_expires_at = summary["expires_at"]
             connection.membership_documents_available = summary["documents_available"]
             connection.membership_documents_consumed = summary["documents_consumed"]
-            connection.membership_company_limit = summary["company_limit"]
+            connection.membership_company_limit = None
             connection.membership_summary = summary["raw"]
-            membership_ok = not summary["status"] or str(summary["status"]).lower() in ("active", "activo", "valid", "vigente")
-            if not membership_ok:
-                operational = MatiasConnection.OP_MEMBERSHIP_INACTIVE
+            membership_ok = True
             membership_result = diagnostic("Membresía", membership, ok=membership_ok, detail=summary["plan"] or "Resumen de membresía consultado.")
             membership_result["json_keys"] = json_keys(membership["data"])
             membership_result["payload_sanitized"] = sanitized_payload(membership["data"])
             results.append(membership_result)
-            analytics_auth_error = is_optional_analytics_auth_error(consumption)
-            consumption_result = diagnostic(
-                "Consumo membresía",
-                consumption,
-                ok=consumption.get("ok") or analytics_auth_error,
-                detail="Consumo consultado." if consumption.get("ok") else "Endpoint opcional no habilitado para este PAT de Sandbox; no afecta la conexión ni el registro de empresas." if analytics_auth_error else consumption.get("error") or "Consumo no disponible.",
-            )
-            if analytics_auth_error:
-                consumption_result["status"] = "warning"
-            consumption_result["json_keys"] = json_keys(consumption.get("data"))
-            results.append(consumption_result)
         else:
             if pat_ok:
                 last_error = membership["error"] or f"HTTP {membership['status_code']}"
+                if membership.get("status_code") == 404:
+                    # MATIAS documents 404 as no active/legacy membership.
+                    connection.membership_plan = ""
+                    connection.membership_status = "Sin membresía activa"
+                    connection.membership_expires_at = None
+                    connection.membership_documents_available = None
+                    connection.membership_documents_consumed = None
+                    connection.membership_company_limit = None
+                    connection.membership_summary = {}
+                else:
+                    connection.membership_status = (
+                        "Consulta no disponible; se conservan datos anteriores"
+                        if connection.membership_summary
+                        else "Consulta no disponible"
+                    )
             results.append(diagnostic("Membresía", membership, ok=False, detail=last_error or "Pendiente de PAT válido."))
 
         detected = (auth.get("headers", {}).get("X-MATIAS-Environment") or "").lower()
@@ -753,3 +780,231 @@ def revoke_current_pat(connection, request=None):
     connection.save()
     write_audit_log(request=request, action="matias_pat_revocado", entity="MatiasConnection", entity_id=connection.id, status=AuditLog.STATUS_SUCCESS, message="PAT actual revocado en MATIAS.", metadata={"environment": connection.environment})
     return connection
+
+
+DOCUMENT_ENDPOINTS = {
+    "invoice": "/invoice", "credit_note": "/notes/credit", "debit_note": "/notes/debit",
+    "pos": "/invoice", "support_document": "/ds/document",
+    "support_adjustment_note": "/ds/adjustment-note", "payroll": "/ep/payroll",
+    "payroll_replace": "/ep/payroll/replace", "payroll_delete": "/ep/payroll/delete",
+}
+
+
+def dian_acceptance(response_data):
+    """MATIAS HTTP success is not fiscal acceptance; only DIAN's exact flags count."""
+    response = response_data.get("response") if isinstance(response_data, dict) else None
+    return bool(
+        isinstance(response, dict)
+        and response.get("IsValid") == "true"
+        and str(response.get("StatusCode", "")) == "00"
+    )
+
+
+def validate_preparation_payload(document_type, payload):
+    if not getattr(settings, "MATIAS_SANDBOX_DOCUMENT_SCHEMA_VERIFIED", False):
+        raise ValueError("Preparación bloqueada: falta verificar el esquema UBL y los endpoints de este documento con MATIAS/DIAN.")
+    if document_type.startswith("payroll"):
+        raise ValueError("La preparación de nómina está bloqueada hasta validar el esquema UBL de nómina con MATIAS/DIAN.")
+    required_fields = {"type_document_id", "customer", "payment_form", "payment_method", "legal_monetary_totals", "invoice_lines"}
+    missing_fields = sorted(required_fields - payload.keys())
+    if missing_fields:
+        raise ValueError("Payload DIAN incompleto. Faltan campos obligatorios: " + ", ".join(missing_fields))
+    if not isinstance(payload.get("customer"), dict) or not isinstance(payload.get("invoice_lines"), list) or not payload["invoice_lines"]:
+        raise ValueError("El payload DIAN requiere un cliente y al menos una línea de detalle válidos.")
+
+
+def require_paid_subscription_access(subscription, *, at, company, module):
+    if not subscription.has_paid_access_at(at=at, company=company, module=module):
+        raise ValueError("La suscripción no tiene cobertura de pago vigente para esta empresa y módulo.")
+
+
+def prepare_document_operation(*, company_id, idempotency_key, document_type, payload,
+                               client_uuid, document_number="", document_uuid=None, created_by=None):
+    """Persist an emission intent after checks; never calls an emission endpoint."""
+    from apps.billing.models import DocumentConsumptionRule, SubscriptionModuleBalance
+    from apps.billing.services import check_provider_transmission_capacity
+    from apps.billing.services import require_valid_certificate
+    from apps.companies.models import Company, CompanyProviderLink
+    from apps.subscriptions.models import Subscription
+
+    if document_type not in DOCUMENT_ENDPOINTS:
+        raise ValueError("Tipo de documento no habilitado para preparación.")
+    connection = get_connection(MatiasConnection.ENVIRONMENT_SANDBOX)
+    if (connection.environment != MatiasConnection.ENVIRONMENT_SANDBOX
+            or normalize_base_url(connection.base_url) != SANDBOX_URL):
+        raise ValueError("La preparación está limitada al host oficial Sandbox de MATIAS.")
+    if not connection.enabled or not connection.encrypted_access_token or is_token_expired(connection):
+        raise ValueError("Se requiere una conexión Sandbox activa con PAT vigente.")
+    company = Company.objects.filter(pk=company_id, environment="sandbox").first()
+    if not company:
+        raise ValueError("La empresa indicada no existe en Sandbox.")
+    if company.local_status != Company.LOCAL_ACTIVE or company.archived_at:
+        raise ValueError("La empresa está inactiva o archivada; actívala antes de preparar documentos.")
+    if company.onboarding_status != Company.ONBOARDING_READY_TO_INVOICE:
+        raise ValueError("La empresa no ha completado el alistamiento DIAN para facturar.")
+    link = CompanyProviderLink.objects.filter(
+        company=company, provider=CompanyProviderLink.PROVIDER_MATIAS,
+        environment=CompanyProviderLink.ENVIRONMENT_SANDBOX,
+        provider_status=CompanyProviderLink.STATUS_REGISTERED,
+        enabled_in_provider=True,
+    ).exclude(matias_client_uuid="").first()
+    if not link:
+        raise ValueError("La empresa no tiene vínculo MATIAS Sandbox activo con client_uuid.")
+    if not client_uuid or client_uuid != link.matias_client_uuid:
+        raise ValueError("El client_uuid enviado no corresponde al vínculo MATIAS Sandbox de esta empresa.")
+
+    existing = MatiasDocumentOperation.objects.filter(company=company, idempotency_key=idempotency_key).first()
+    if existing:
+        if (existing.document_type != document_type or existing.request_payload != payload
+                or existing.document_number != document_number or existing.document_uuid != document_uuid):
+            raise ValueError("La clave de idempotencia ya se usó con un documento distinto.")
+        return existing, False
+
+    module = "payroll" if document_type.startswith("payroll") else "invoicing"
+    now = timezone.now()
+    balance = SubscriptionModuleBalance.objects.filter(
+        company=company, tenant_id=company.tenant_id, module=module,
+        status=SubscriptionModuleBalance.Status.ACTIVE,
+        period_starts_at__lte=now, period_ends_at__gt=now,
+        subscription__status__in=(Subscription.Status.ACTIVE, Subscription.Status.TRIALING),
+        subscription__current_period_start__lte=now,
+        subscription__current_period_end__gt=now,
+    ).select_related("subscription").order_by("period_ends_at").first()
+    if not company.tenant_id or not balance or balance.remaining_documents < 1:
+        raise ValueError("No existe suscripción y cupo vigente para la empresa y tipo de documento.")
+    subscription = balance.subscription
+    require_paid_subscription_access(subscription, at=now, company=company, module=module)
+    permissions = subscription.effective_permissions
+    permission_keys = ("payroll", "electronic_payroll") if module == "payroll" else ("invoicing", "electronic_invoicing")
+    if not any(permissions.get(key) is True for key in permission_keys):
+        raise ValueError("La suscripción vigente no incluye permiso para este módulo.")
+    if balance.company_nit_snapshot != company.nit or balance.tenant_id != company.tenant_id:
+        raise ValueError("El saldo vigente no corresponde al NIT y tenant de la empresa.")
+    # Until MATIAS publishes a verifiable UBL contract for every supported type,
+    # only a narrow, explicit minimum shape can be accepted; no emission occurs here.
+    validate_preparation_payload(document_type, payload)
+    if module == "invoicing":
+        require_valid_certificate(tenant_id=company.tenant_id, nit=company.nit)
+    rule = DocumentConsumptionRule.objects.filter(document_type=document_type, confirmed_with_provider=True).first()
+    if not rule:
+        raise ValueError("El consumo de este tipo aún no está confirmado por MATIAS; preparación bloqueada.")
+    check_provider_transmission_capacity(1)
+
+    try:
+        with transaction.atomic():
+            operation, created = MatiasDocumentOperation.objects.get_or_create(
+                company=company, idempotency_key=idempotency_key,
+                defaults={
+                    "provider_link": link, "balance": balance,
+                    "created_by": created_by,
+                    "document_type": document_type, "endpoint": DOCUMENT_ENDPOINTS[document_type],
+                    "document_number": document_number, "document_uuid": document_uuid,
+                    "request_payload": payload, "status": MatiasDocumentOperation.STATUS_PREPARED,
+                },
+            )
+    except IntegrityError:
+        operation = MatiasDocumentOperation.objects.get(company=company, idempotency_key=idempotency_key)
+        created = False
+    if not created and (
+        operation.document_type != document_type or operation.request_payload != payload
+        or operation.document_number != document_number or operation.document_uuid != document_uuid
+    ):
+        raise ValueError("La clave de idempotencia ya se usó con un documento distinto.")
+    return operation, created
+
+
+def query_document_operation(operation, *, client_uuid):
+    """Sandbox-only document lookup; does not re-send or retry emission."""
+    connection = get_connection(MatiasConnection.ENVIRONMENT_SANDBOX)
+    if (connection.environment != MatiasConnection.ENVIRONMENT_SANDBOX
+            or normalize_base_url(connection.base_url) != SANDBOX_URL):
+        raise ValueError("Las consultas de documentos están limitadas al host oficial Sandbox.")
+    if not connection.enabled or not connection.encrypted_access_token or is_token_expired(connection):
+        raise ValueError("Se requiere una conexión Sandbox activa con PAT vigente para consultar.")
+    from apps.companies.models import CompanyProviderLink
+    link = operation.provider_link
+    if (link.provider != CompanyProviderLink.PROVIDER_MATIAS
+            or link.environment != CompanyProviderLink.ENVIRONMENT_SANDBOX
+            or link.provider_status != CompanyProviderLink.STATUS_REGISTERED
+            or not link.enabled_in_provider or not link.matias_client_uuid):
+        raise ValueError("El vínculo MATIAS Sandbox está inactivo o no tiene client_uuid.")
+    if link.company.environment != CompanyProviderLink.ENVIRONMENT_SANDBOX:
+        raise ValueError("La operación no pertenece a una empresa configurada en Sandbox.")
+    if not client_uuid or client_uuid != link.matias_client_uuid:
+        raise ValueError("El client_uuid enviado no corresponde al vínculo MATIAS Sandbox de esta operación.")
+    lookup_uuid = operation.matias_uuid or (str(operation.document_uuid) if operation.document_uuid else "")
+    if not lookup_uuid:
+        raise ValueError("La operación aún no tiene UUID consultable; no se transmite ni reintenta automáticamente.")
+    if operation.status in (MatiasDocumentOperation.STATUS_ACCEPTED, MatiasDocumentOperation.STATUS_REJECTED):
+        return {"ok": True, "status_code": 200, "data": operation.response_payload, "already_final": True}
+    token = decrypt_secret(connection.encrypted_access_token)
+    endpoint = f"/documents/{lookup_uuid}?{urlencode({'client_uuid': client_uuid})}"
+    response = matias_request(connection, endpoint, token=token)
+    if response.get("ok") and response_success(response.get("data")):
+        data = response["data"]
+        record = data.get("dataRecord") if isinstance(data, dict) else None
+        if isinstance(record, dict):
+            nested = record.get("shipping_history") if isinstance(record.get("shipping_history"), dict) else record
+            operation.matias_uuid = str(nested.get("uuid") or operation.matias_uuid)
+            operation.dian_document_key = str(nested.get("XmlDocumentKey") or nested.get("document_key") or operation.dian_document_key)
+            # Query payloads may include MATIAS HTTP success but no DIAN decision.
+            # Treat only the exact documented DIAN response tuple as definitive.
+            fiscal_response = nested.get("response") if isinstance(nested.get("response"), dict) else None
+            if fiscal_response and dian_acceptance({"response": fiscal_response}):
+                persist_dian_response(operation, nested)
+            elif fiscal_response and fiscal_response.get("IsValid") == "false" and str(fiscal_response.get("StatusCode", "")) not in ("", "00"):
+                persist_dian_response(operation, nested)
+            else:
+                operation.status = MatiasDocumentOperation.STATUS_PENDING_QUERY
+                operation.dian_status = str((fiscal_response or {}).get("StatusCode") or nested.get("validation_state") or "PENDING")
+                operation.response_payload = sanitized_payload(data)
+                operation.save(update_fields=["matias_uuid", "dian_document_key", "status", "dian_status", "response_payload", "updated_at"])
+        else:
+            operation.status = MatiasDocumentOperation.STATUS_PENDING_QUERY
+            operation.response_payload = sanitized_payload(response.get("data", {}))
+            operation.save(update_fields=["status", "response_payload", "updated_at"])
+    else:
+        error_data = response.get("data") if isinstance(response.get("data"), dict) else {}
+        operation.status = MatiasDocumentOperation.STATUS_PENDING_QUERY
+        operation.last_error_code = str(response.get("error_type") or error_data.get("code") or response.get("status_code") or "QUERY_UNAVAILABLE")
+        operation.last_error_message = "La consulta no confirmó el estado. No se reenvía ni se genera otro consecutivo."
+        operation.response_payload = sanitized_payload(error_data)
+        operation.save(update_fields=["status", "last_error_code", "last_error_message", "response_payload", "updated_at"])
+    return response
+
+
+@transaction.atomic
+def persist_dian_response(operation, response_data):
+    """Persist DIAN status; hand consumption to billing only for exact acceptance."""
+    from apps.billing.services import record_verified_dian_usage
+
+    safe_response = sanitized_payload(response_data)
+    if dian_acceptance(response_data):
+        record_verified_dian_usage(operation_id=operation.pk, dian_response=response_data)
+        fiscal_response = response_data.get("response") or {}
+        operation.status = MatiasDocumentOperation.STATUS_ACCEPTED
+        operation.dian_status = "ACCEPTED"
+        operation.dian_document_key = str(
+            fiscal_response.get("XmlDocumentKey") or response_data.get("XmlDocumentKey") or ""
+        )
+        operation.matias_uuid = str(response_data.get("uuid") or operation.matias_uuid)
+        operation.last_error_code = ""
+        operation.last_error_message = ""
+    elif isinstance(response_data, dict) and isinstance(response_data.get("response"), dict) and response_data["response"].get("IsValid") == "false" and str(response_data["response"].get("StatusCode", "")) not in ("", "00"):
+        operation.status = MatiasDocumentOperation.STATUS_REJECTED
+        operation.dian_status = str((response_data.get("response") or {}).get("StatusCode") or "REJECTED")
+        operation.last_error_code = str((response_data or {}).get("code") or "DIAN_REJECTED")
+        fiscal_response = response_data.get("response") if isinstance(response_data, dict) else {}
+        operation.last_error_message = str(
+            (fiscal_response or {}).get("StatusMessage")
+            or (fiscal_response or {}).get("StatusDescription")
+            or response_data.get("message", "La DIAN no confirmó aceptación.")
+        )
+    else:
+        operation.status = MatiasDocumentOperation.STATUS_PENDING_QUERY
+        operation.dian_status = "PENDING"
+        operation.last_error_code = "DIAN_ACCEPTANCE_UNCONFIRMED"
+        operation.last_error_message = "MATIAS no devolvió una aceptación DIAN inequívoca. El documento queda pendiente de consulta y no consume cupo."
+    operation.response_payload = safe_response
+    operation.save()
+    return operation

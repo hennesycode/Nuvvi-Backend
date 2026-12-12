@@ -36,6 +36,7 @@ class Company(models.Model):
     tenant = models.ForeignKey("tenants.Tenant", on_delete=models.PROTECT, null=True, blank=True, related_name="companies")
     environment = models.CharField(max_length=20, default="sandbox")
     legal_name = models.CharField(max_length=255)
+    trade_name = models.CharField(max_length=250, blank=True, default="")
     nit = models.CharField(max_length=50, db_index=True)
     email = models.EmailField(db_index=True)
     owner_first_name = models.CharField(max_length=120)

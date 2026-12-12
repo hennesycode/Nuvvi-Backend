@@ -78,20 +78,22 @@ def remote_records(data):
     return []
 
 
-def extract_remote_company(raw):
+def extract_remote_company(raw, *, default_enabled=False):
     if not isinstance(raw, dict):
         return {"id": "", "client_uuid": "", "name": "", "nit": "", "email": "", "enabled": False, "status": "", "subscription": {}, "raw": {}}
     records = remote_records(raw)
-    data = records[0] if records else raw.get("data") if isinstance(raw.get("data"), dict) else raw
+    single_data_record = raw.get("dataRecords") if isinstance(raw.get("dataRecords"), dict) and not isinstance(raw["dataRecords"].get("data"), list) else None
+    data = records[0] if records else single_data_record or (raw.get("data") if isinstance(raw.get("data"), dict) else raw)
     relation = data.get("company") if isinstance(data.get("company"), dict) else {}
-    enabled = relation.get("active", data.get("enabled", data.get("active", data.get("is_active"))))
+    raw_enabled = relation.get("active", data.get("enabled", data.get("active", data.get("is_active"))))
+    enabled = default_enabled if raw_enabled is None else raw_enabled in (True, 1, "1", "true", "TRUE", "active", "ACTIVE", "enabled", "ENABLED")
     return {
         "id": str(data.get("id") or data.get("company_id") or data.get("matias_company_id") or data.get("external_id") or ""),
         "client_uuid": str(data.get("client_uuid") or data.get("uuid") or data.get("company_uuid") or data.get("customer_uuid") or ""),
         "name": data.get("company_name") or data.get("name") or data.get("business_name") or data.get("legal_name") or "",
         "nit": normalize_nit(data.get("dni") or data.get("nit") or data.get("identification_number") or ""),
         "email": normalize_email(data.get("email") or ""),
-        "enabled": enabled in (True, 1, "1", "true", "TRUE", "active", "ACTIVE", "enabled", "ENABLED"),
+        "enabled": enabled,
         "status": str(data.get("status") or data.get("state") or ""),
         "subscription": data.get("subscription") if isinstance(data.get("subscription"), dict) else {},
         "raw": sanitized_payload(data),
@@ -373,6 +375,7 @@ class CompanyApplicationService:
                 nit=nit, email=email, status=Tenant.Status.ACTIVE,
             ),
             legal_name=str(data["company_name"]).strip(),
+            trade_name=str(data.get("trade_name") or "").strip(),
             environment=self.connection.environment,
             nit=nit,
             email=email,
@@ -479,12 +482,17 @@ class CompanyApplicationService:
             "tax_level_id": int(data["fiscal_regime_id"]),
             "address": company.address,
             "mobile": company.mobile,
-            "phone": company.phone,
         }
+        if company.trade_name:
+            payload["trade_name"] = company.trade_name
+        if company.phone:
+            payload["phone"] = company.phone
         response = self.client.create_company(parent_uuid=self.connection.parent_company_uuid, payload=payload)
         success = response["ok"] and response_success(response.get("data"))
         self.record_attempt(company=company, operation="CREATE", request_id=request_id, response=response, method="POST", successful=success, error_code=str(response.get("status_code") or ""))
-        remote = self.recover_remote_company(nit=nit, email=email)
+        remote = extract_remote_company(response.get("data"), default_enabled=True) if success else None
+        if not remote or not remote.get("client_uuid"):
+            remote = self.recover_remote_company(nit=nit, email=email)
         if remote:
             self.update_link_from_remote(link, remote)
             if link.matias_client_uuid:
@@ -574,7 +582,7 @@ class CompanyApplicationService:
         company.nit = new_nit
         company.email = new_email
         for field in (
-            "owner_first_name", "owner_last_name", "identity_document_id", "identity_document_code",
+            "trade_name", "owner_first_name", "owner_last_name", "identity_document_id", "identity_document_code",
             "identity_document_name", "verification_digit", "organization_type_id", "organization_type_code",
             "organization_type_name", "accounting_regime_id", "accounting_regime_code", "accounting_regime_name",
             "fiscal_regime_id", "fiscal_regime_code", "fiscal_regime_name", "department_id", "city_id",

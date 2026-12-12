@@ -3,7 +3,7 @@ from rest_framework import status
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
-from rest_framework.viewsets import ModelViewSet
+from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 
 from apps.plans.views import IsSuperAdmin
 from .models import (
@@ -17,7 +17,7 @@ from .serializers import (
     DocumentUsageRecordSerializer, ProviderCapacityPoolSerializer,
     SubscriptionModuleBalanceSerializer,
 )
-from .services import create_module_balance, record_document_usage, require_valid_certificate
+from .services import create_module_balance, require_valid_certificate
 
 
 class AdminReadOnlyViewSet(ModelViewSet):
@@ -51,6 +51,15 @@ class SubscriptionModuleBalanceViewSet(AdminReadOnlyViewSet):
         balance = create_module_balance(data=serializer.validated_data)
         serializer.instance = balance
 
+    def update(self, request, *args, **kwargs):
+        raise ValidationError("Los saldos son inmutables. Registra un ajuste auditado en la suscripción.")
+
+    def partial_update(self, request, *args, **kwargs):
+        return self.update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        raise ValidationError("Los saldos se conservan para auditoría y no se eliminan.")
+
 
 class DocumentConsumptionRuleViewSet(AdminReadOnlyViewSet):
     queryset = DocumentConsumptionRule.objects.all()
@@ -63,32 +72,36 @@ class DocumentConsumptionRuleViewSet(AdminReadOnlyViewSet):
         serializer.save(**values)
 
 
-class DocumentUsageRecordViewSet(AdminReadOnlyViewSet):
+class DocumentUsageRecordViewSet(ReadOnlyModelViewSet):
     queryset = DocumentUsageRecord.objects.select_related("balance", "tenant")
     serializer_class = DocumentUsageRecordSerializer
 
-    def create(self, request, *args, **kwargs):
-        input_serializer = self.get_serializer(data=request.data)
-        input_serializer.is_valid(raise_exception=True)
-        data = input_serializer.validated_data
-        record, created = record_document_usage(
-            balance_id=data["balance"].id, tenant_id=data["tenant"].id,
-            company_nit=data["company_nit_snapshot"], document_type=data["document_type"],
-            operation_identifier=data["operation_identifier"], quantity=data.get("quantity", 1),
-            status=data.get("status", DocumentUsageRecord.Status.SUCCEEDED),
-            response_reference=data.get("response_reference", ""),
-        )
-        return Response(self.get_serializer(record).data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
-
+    def get_permissions(self):
+        return [IsSuperAdmin()]
 
 class BillingAlertViewSet(AdminReadOnlyViewSet):
     queryset = BillingAlert.objects.select_related("tenant", "balance")
     serializer_class = BillingAlertSerializer
 
+    def create(self, request, *args, **kwargs):
+        raise ValidationError("Las alertas se generan desde los servicios de consumo y vigencia.")
 
-class DigitalCertificateViewSet(AdminReadOnlyViewSet):
+    def update(self, request, *args, **kwargs):
+        raise ValidationError("Las alertas no se editan directamente.")
+
+    def partial_update(self, request, *args, **kwargs):
+        return self.update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        raise ValidationError("Las alertas no se eliminan; resuélvelas por su flujo de dominio.")
+
+
+class DigitalCertificateViewSet(ReadOnlyModelViewSet):
     queryset = DigitalCertificateRecord.objects.select_related("tenant", "company")
     serializer_class = DigitalCertificateRecordSerializer
+
+    def get_permissions(self):
+        return [IsSuperAdmin()]
 
     @action(detail=False, methods=["get"], url_path="upcoming-renewals")
     def upcoming_renewals(self, request):

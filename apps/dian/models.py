@@ -51,6 +51,49 @@ class DianDocumentLog(models.Model):
         return f"{self.document_type} — {self.external_id} ({self.status})"
 
 
+class MatiasDocumentOperation(models.Model):
+    """Durable local intent/response record; deliberately does not transmit."""
+
+    STATUS_PREPARED = "PREPARED"
+    STATUS_TRANSMITTING = "TRANSMITTING"
+    STATUS_PENDING_QUERY = "PENDING_QUERY"
+    STATUS_ACCEPTED = "ACCEPTED"
+    STATUS_REJECTED = "REJECTED"
+    STATUS_FAILED = "FAILED"
+    STATUS_CHOICES = [(value, value.replace("_", " ").title()) for value in (
+        STATUS_PREPARED, STATUS_TRANSMITTING, STATUS_PENDING_QUERY,
+        STATUS_ACCEPTED, STATUS_REJECTED, STATUS_FAILED,
+    )]
+
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="matias_document_operations")
+    provider_link = models.ForeignKey("companies.CompanyProviderLink", on_delete=models.PROTECT, related_name="matias_document_operations")
+    balance = models.ForeignKey("billing.SubscriptionModuleBalance", on_delete=models.PROTECT, null=True, blank=True, related_name="matias_document_operations")
+    created_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="matias_document_operations")
+    idempotency_key = models.CharField(max_length=160)
+    document_type = models.CharField(max_length=50)
+    endpoint = models.CharField(max_length=80)
+    document_number = models.CharField(max_length=120, blank=True, default="")
+    document_uuid = models.UUIDField(null=True, blank=True)
+    matias_uuid = models.CharField(max_length=120, blank=True, default="")
+    dian_document_key = models.CharField(max_length=160, blank=True, default="")
+    status = models.CharField(max_length=24, choices=STATUS_CHOICES, default=STATUS_PREPARED)
+    dian_status = models.CharField(max_length=40, blank=True, default="")
+    request_payload = models.JSONField(default=dict)
+    response_payload = models.JSONField(default=dict, blank=True)
+    last_error_code = models.CharField(max_length=80, blank=True, default="")
+    last_error_message = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "matias_document_operations"
+        constraints = [models.UniqueConstraint(fields=["company", "idempotency_key"], name="dian_matias_doc_idem_company")]
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.document_type} {self.document_number} ({self.status})"
+
+
 class MatiasConnection(models.Model):
     ENVIRONMENT_SANDBOX = "sandbox"
     ENVIRONMENT_PRODUCTION = "production"

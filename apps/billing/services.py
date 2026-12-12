@@ -8,6 +8,8 @@ from .models import (
     DigitalCertificateRecord, ProviderCapacityPool, SubscriptionModuleBalance,
 )
 
+_VERIFIED_DIAN_USAGE_TOKEN = object()
+
 
 def get_capacity_pool(*, lock=False):
     manager = ProviderCapacityPool.objects
@@ -87,14 +89,90 @@ def _record_balance_alert(balance, code, percent):
     )
 
 
-@transaction.atomic
 def record_document_usage(*, balance_id, tenant_id, company_nit, document_type, operation_identifier, quantity=1, status=DocumentUsageRecord.Status.SUCCEEDED, response_reference=""):
+    """Reject legacy/manual usage writes; MATIAS must use the verified contract below."""
+    raise ValidationError(
+        "El consumo solo puede registrarse con record_verified_dian_usage() "
+        "tras aceptación fiscal verificada."
+    )
+
+
+def record_verified_dian_usage(*, operation_id, dian_response):
+    """Record usage for a persisted MATIAS operation after exact DIAN acceptance.
+
+    MATIAS integration contract (apps/dian): after receiving the fiscal response,
+    call ``record_verified_dian_usage(operation_id=operation.pk, dian_response=response_data)``.
+    ``operation_id`` must identify an already-persisted MatiasDocumentOperation;
+    the raw fiscal response must contain ``response.IsValid == "true"`` and
+    ``response.StatusCode == "00"``. HTTP success alone is not sufficient. This
+    function owns the billing transaction, tenant/company checks, commercial
+    coverage check, idempotency and quota accounting. Do not call it for pending,
+    failed, rejected, or client-provided responses. MATIAS preparation must use
+    the same domain authorization contract:
+    ``subscription.has_paid_access_at(at=now, company=company, module=module)``.
+    The MATIAS preparation gate uses that same subscription helper. Do not infer
+    payment authorization from subscription status or dates.
+    """
+    fiscal = dian_response.get("response") if isinstance(dian_response, dict) else None
+    if not (
+        isinstance(fiscal, dict)
+        and fiscal.get("IsValid") == "true"
+        and str(fiscal.get("StatusCode", "")) == "00"
+    ):
+        raise ValidationError("No hay aceptación DIAN verificable para registrar consumo.")
+    from apps.dian.models import MatiasDocumentOperation
+    try:
+        operation = MatiasDocumentOperation.objects.select_related("balance", "company").get(pk=operation_id)
+    except (MatiasDocumentOperation.DoesNotExist, TypeError, ValueError):
+        raise ValidationError("La operación MATIAS debe estar persistida antes de registrar consumo.")
+    if not getattr(operation, "balance_id", None):
+        raise ValidationError("La operación MATIAS no tiene saldo asociado.")
+
+    reference = str(
+        dian_response.get("uuid") or dian_response.get("XmlDocumentKey")
+        or fiscal.get("XmlDocumentKey") or ""
+    )
+    return _record_verified_document_usage(
+        _authorization=_VERIFIED_DIAN_USAGE_TOKEN,
+        balance_id=operation.balance_id,
+        tenant_id=operation.balance.tenant_id,
+        company_id=operation.company_id,
+        company_nit=operation.balance.company_nit_snapshot,
+        document_type=operation.document_type,
+        operation_identifier=f"matias:{operation.pk}",
+        response_reference=reference,
+    )
+
+
+@transaction.atomic
+def _record_verified_document_usage(*, _authorization, balance_id, tenant_id, company_id, company_nit, document_type, operation_identifier, quantity=1, response_reference=""):
+    if _authorization is not _VERIFIED_DIAN_USAGE_TOKEN:
+        raise ValidationError("La escritura de consumo requiere la verificación interna de aceptación DIAN.")
     # Serialize idempotency keys globally, including retries that arrive through
     # different workers or balance rows.
     pool = get_capacity_pool(lock=True)
     balance = SubscriptionModuleBalance.objects.select_for_update().get(pk=balance_id)
     if balance.tenant_id != tenant_id or balance.company_nit_snapshot != company_nit:
         raise ValidationError("El saldo no corresponde a la empresa/NIT de la operación.")
+    now = timezone.now()
+    subscription = balance.subscription
+    if balance.status != SubscriptionModuleBalance.Status.ACTIVE or not (balance.period_starts_at <= now < balance.period_ends_at):
+        raise ValidationError("El saldo del módulo no está vigente para registrar consumo.")
+    if (
+        subscription.status not in (subscription.Status.ACTIVE, subscription.Status.TRIALING)
+        or not (subscription.current_period_start <= now < subscription.current_period_end)
+        or subscription.tenant_id != tenant_id
+        or not subscription.has_paid_access_at(
+            at=now, company=balance.company, module=balance.module,
+        )
+    ):
+        raise ValidationError("La suscripción no tiene cobertura comercial efectiva para registrar consumo.")
+    if balance.company_id != company_id:
+        raise ValidationError("La operación y el saldo no corresponden a la misma empresa.")
+    if balance.company_id:
+        company = balance.company
+        if company.nit != company_nit or company.tenant_id != tenant_id:
+            raise ValidationError("La empresa/NIT no pertenece a la cuenta de la suscripción.")
     rule = DocumentConsumptionRule.objects.filter(document_type=document_type).first()
     if not rule or not rule.confirmed_with_provider:
         raise ValidationError({"document_type": "Consumo bloqueado: Matías aún no confirma si este tipo de operación consume capacidad."})
@@ -105,26 +183,20 @@ def record_document_usage(*, balance_id, tenant_id, company_nit, document_type, 
     created = record is None
     if record:
         if (record.balance_id != balance.id or record.tenant_id != tenant_id
+                or record.company_id != company_id
                 or record.company_nit_snapshot != company_nit or record.document_type != document_type
                 or record.quantity != quantity):
             raise ValidationError({"operation_identifier": "Este identificador ya se usó con otros datos; usa una clave distinta."})
-        if record.status in (DocumentUsageRecord.Status.SUCCEEDED, DocumentUsageRecord.Status.REVERSED):
-            return record, False
-        record.status = status
-        record.response_reference = response_reference
-        if status == DocumentUsageRecord.Status.SUCCEEDED and rule.provider_counts_as_consumption:
-            record.counted_at = timezone.now()
-        record.save(update_fields=["status", "response_reference", "counted_at"])
-    else:
-        record = DocumentUsageRecord.objects.create(
-            balance=balance, tenant_id=tenant_id, company_nit_snapshot=company_nit,
-            document_type=document_type, operation_identifier=operation_identifier,
-            status=status, quantity=quantity, response_reference=response_reference,
-            counted_at=timezone.now() if status == DocumentUsageRecord.Status.SUCCEEDED and rule.provider_counts_as_consumption else None,
-        )
+        return record, False
+    record = DocumentUsageRecord.objects.create(
+        balance=balance, tenant_id=tenant_id, company=balance.company, company_nit_snapshot=company_nit,
+        document_type=document_type, operation_identifier=operation_identifier,
+        status=DocumentUsageRecord.Status.SUCCEEDED, quantity=quantity,
+        response_reference=response_reference,
+        counted_at=timezone.now() if rule.provider_counts_as_consumption else None,
+    )
     if record.counted_at:
-        # The check above is intentionally applied only once, when the operation
-        # transitions to a confirmed success or is first recorded as successful.
+        # The idempotency lock means this is applied only for the first accepted write.
         if balance.consumed_documents + quantity > balance.quota:
             raise ValidationError("El consumo excedería el saldo del módulo.")
         balance.consumed_documents += quantity

@@ -30,7 +30,7 @@ class CompanySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Company
-        fields = ["id", "tenant", "environment", "legal_name", "nit", "email", "owner_first_name", "owner_last_name", "owner_user", "identity_document_id", "identity_document_code", "identity_document_name", "verification_digit", "organization_type_id", "organization_type_code", "organization_type_name", "accounting_regime_id", "accounting_regime_code", "accounting_regime_name", "fiscal_regime_id", "fiscal_regime_code", "fiscal_regime_name", "country_id", "department_id", "city_id", "address", "mobile", "phone", "notes", "assigned_executive", "local_status", "local_status_label", "onboarding_status", "onboarding_status_label", "created_by", "created_at", "updated_at", "archived_at", "provider_link", "recent_attempts"]
+        fields = ["id", "tenant", "environment", "legal_name", "trade_name", "nit", "email", "owner_first_name", "owner_last_name", "owner_user", "identity_document_id", "identity_document_code", "identity_document_name", "verification_digit", "organization_type_id", "organization_type_code", "organization_type_name", "accounting_regime_id", "accounting_regime_code", "accounting_regime_name", "fiscal_regime_id", "fiscal_regime_code", "fiscal_regime_name", "country_id", "department_id", "city_id", "address", "mobile", "phone", "notes", "assigned_executive", "local_status", "local_status_label", "onboarding_status", "onboarding_status_label", "created_by", "created_at", "updated_at", "archived_at", "provider_link", "recent_attempts"]
         read_only_fields = ["id", "tenant", "created_by", "created_at", "updated_at", "archived_at", "provider_link", "recent_attempts", "local_status_label", "onboarding_status_label"]
 
     def get_provider_link(self, obj):
@@ -45,6 +45,7 @@ class CompanySerializer(serializers.ModelSerializer):
 class CompanyCreateSerializer(serializers.Serializer):
     request_id = serializers.CharField(max_length=80)
     company_name = serializers.CharField(max_length=100)
+    trade_name = serializers.CharField(max_length=250, required=False, allow_blank=True, default="")
     nit = serializers.CharField(max_length=15)
     identity_document_id = serializers.CharField(max_length=50)
     identity_document_code = serializers.CharField(max_length=20, required=False, allow_blank=True)
@@ -59,7 +60,7 @@ class CompanyCreateSerializer(serializers.Serializer):
     fiscal_regime_id = serializers.CharField(max_length=50)
     fiscal_regime_code = serializers.CharField(max_length=20, required=False, allow_blank=True)
     fiscal_regime_name = serializers.CharField(max_length=160, required=False, allow_blank=True)
-    email = serializers.EmailField()
+    email = serializers.EmailField(max_length=255)
     first_name = serializers.CharField(max_length=100)
     last_name = serializers.CharField(max_length=100)
     country_id = serializers.CharField(max_length=50)
@@ -67,7 +68,7 @@ class CompanyCreateSerializer(serializers.Serializer):
     city_id = serializers.CharField(max_length=50)
     address = serializers.CharField(max_length=255)
     mobile = serializers.CharField(max_length=50)
-    phone = serializers.CharField(max_length=50)
+    phone = serializers.CharField(max_length=50, required=False, allow_blank=True, default="")
     password = serializers.CharField(min_length=8, write_only=True, trim_whitespace=False)
     password_confirmation = serializers.CharField(write_only=True, trim_whitespace=False)
     environment = serializers.ChoiceField(choices=MatiasConnection.ENVIRONMENT_CHOICES, default=MatiasConnection.ENVIRONMENT_SANDBOX)
@@ -122,7 +123,8 @@ class CompanyCreateSerializer(serializers.Serializer):
             raise serializers.ValidationError({"verification_digit": "El dígito de verificación debe ser numérico."})
         if not str(attrs.get("mobile", "")).startswith("+57") or len(str(attrs.get("mobile", "")).replace("+57", "")) != 10:
             raise serializers.ValidationError({"mobile": "El celular debe usar +57 y 10 dígitos."})
-        if not str(attrs.get("phone", "")).startswith("+57") or len(str(attrs.get("phone", "")).replace("+57", "")) != 10:
+        phone_value = str(attrs.get("phone") or "").strip()
+        if phone_value and (not phone_value.startswith("+57") or len(phone_value.replace("+57", "")) != 10):
             raise serializers.ValidationError({"phone": "El teléfono debe usar +57 y 10 dígitos."})
         if attrs["password"] != attrs["password_confirmation"]:
             raise serializers.ValidationError({"password_confirmation": "Las contraseñas no coinciden."})
@@ -162,6 +164,7 @@ class CompanyCreateSerializer(serializers.Serializer):
 
 class CompanyUpdateSerializer(serializers.Serializer):
     company_name = serializers.CharField(max_length=255, required=False)
+    trade_name = serializers.CharField(max_length=250, required=False, allow_blank=True)
     nit = serializers.CharField(max_length=50, required=False)
     email = serializers.EmailField(required=False)
     identity_document_id = serializers.CharField(max_length=50, required=False, allow_blank=True)
