@@ -6,6 +6,8 @@ from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.db.models import Q
 from django.db.models.functions import Lower
+from django.db.models.signals import post_delete
+from django.dispatch import receiver
 
 from . import domain, product_domain
 
@@ -565,6 +567,15 @@ class ProductImage(TenantOwnedModel):
     height = models.PositiveIntegerField(null=True, blank=True)
     size = models.PositiveIntegerField(null=True, blank=True)
     checksum = models.CharField(max_length=64, blank=True, default="")
+    # Imagen gestionada por NUVVI Media Storage (R2). Las filas heredadas sin
+    # asset siguen usando los FileField locales hasta completar la migración.
+    asset = models.ForeignKey(
+        "media.MediaAsset",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="product_images",
+    )
 
     class Meta:
         db_table = "inventory_product_image"
@@ -692,3 +703,13 @@ class ProductStockPolicy(models.Model):
     def save(self, *args, **kwargs):
         self.clean()
         return super().save(*args, **kwargs)
+
+
+@receiver(post_delete, sender=ProductImage)
+def _cleanup_product_image_asset(sender, instance, **kwargs):
+    """Elimina el activo de media cuando la imagen deja de existir."""
+    if not instance.asset_id:
+        return
+    from apps.media.services import delete_asset_on_commit
+
+    delete_asset_on_commit(instance.asset)

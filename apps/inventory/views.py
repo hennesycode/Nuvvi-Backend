@@ -1,3 +1,5 @@
+import logging
+
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Min, OuterRef, Prefetch, Q, Subquery
@@ -11,6 +13,7 @@ from rest_framework.views import APIView
 
 from apps.audit.models import AuditLog
 from apps.audit.services import write_audit_log
+from apps.media import services as media_services
 from apps.tenants.models import Tenant
 from apps.tenants.portal_access import INVENTORY_MANAGE_ROLES, resolve_portal_company
 from . import catalogs, product_domain, product_services, services
@@ -25,6 +28,8 @@ from .product_serializers import (
     ProductWriteSerializer,
 )
 from .serializers import AttributeSerializer, BrandSerializer, CategorySerializer, LocationSerializer, SettingsSerializer, UnitSerializer, WarehouseSerializer
+
+logger = logging.getLogger("django")
 
 
 class PortalMixin:
@@ -350,7 +355,10 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
         action = getattr(self, "action", None)
         if action not in (None, "list"):
             queryset = queryset.prefetch_related(
-                "taxes", "images", "attribute_usages__attribute", "stock_policy"
+                "taxes",
+                Prefetch("images", queryset=ProductImage.objects.select_related("asset")),
+                "attribute_usages__attribute",
+                "stock_policy",
             )
         if action != "list":
             return queryset
@@ -570,6 +578,8 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
     # ------------------------------------------------------------------ images
     @action(detail=True, methods=["post"], url_path="images")
     def upload_image(self, request, pk=None):
+        created_assets = []
+
         def change():
             product = self.get_object()
             serializer = ProductImageUploadSerializer(
@@ -583,6 +593,7 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
                 is_primary=serializer.validated_data.get("is_primary", False),
                 actor=request.user,
             )
+            created_assets.append(image.asset)
             self.audit(
                 product,
                 "producto_imagen_creada",
@@ -592,7 +603,17 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
                 ProductImageSerializer(image).data, status=status.HTTP_201_CREATED
             )
 
-        return self._write(change)
+        try:
+            return self._write(change)
+        except Exception:
+            # Si la transacción revierte (p. ej. auditoría no disponible), los objetos
+            # ya subidos deben eliminarse para no dejar huérfanos en R2.
+            for asset in created_assets:
+                try:
+                    media_services.delete_asset(asset)
+                except Exception:
+                    logger.warning("No se pudo compensar el activo de media %s", asset.pk, exc_info=True)
+            raise
 
     @action(detail=True, methods=["delete"], url_path=r"images/(?P<image_id>\d+)")
     def delete_image(self, request, pk=None, image_id=None):
@@ -615,4 +636,5 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
         if image is None:
             raise NotFound("La imagen no existe en este producto.")
         thumb = (request.query_params.get("thumb") or "").lower() in ("1", "true", "yes")
-        return product_services.image_file_response(image, thumb=thumb)
+        variant = (request.query_params.get("variant") or "").strip().lower() or None
+        return product_services.image_file_response(image, thumb=thumb, variant=variant)

@@ -43,6 +43,7 @@ INSTALLED_APPS = [
     "apps.companies",
     "apps.billing",
     "apps.contacts",
+    "apps.media",
     "apps.inventory",
     "apps.audit",
     "apps.core",
@@ -136,6 +137,50 @@ STATICFILES_DIRS = [BASE_DIR / "static"]
 # Media files
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
+
+# NUVVI Media Storage (Fase 03.3.2.1) — Cloudflare R2 y procesamiento WebP.
+MEDIA_STORAGE_BACKEND = env(
+    "MEDIA_STORAGE_BACKEND", default="r2" if ENVIRONMENT == "production" else "memory"
+)
+MEDIA_STORAGE_REQUIRED = env.bool(
+    "MEDIA_STORAGE_REQUIRED", default=ENVIRONMENT == "production"
+)
+MEDIA_LOCAL_FALLBACK = env.bool("MEDIA_LOCAL_FALLBACK", default=False)
+MEDIA_KEEP_ORIGINAL = env.bool("MEDIA_KEEP_ORIGINAL", default=False)
+
+R2_ACCOUNT_ID = env("R2_ACCOUNT_ID", default="")
+R2_ACCESS_KEY_ID = env("R2_ACCESS_KEY_ID", default="")
+R2_SECRET_ACCESS_KEY = env("R2_SECRET_ACCESS_KEY", default="")
+R2_ENDPOINT_URL = env("R2_ENDPOINT_URL", default="")
+R2_REGION = env("R2_REGION", default="auto")
+# Una sola cubeta mientras iniciamos. La separación privado/público y
+# sandbox/producción es lógica, por prefijo de objeto y validada por el Worker.
+R2_BUCKET = env("R2_BUCKET", default="nuvvi-production")
+
+MEDIA_PRIVATE_BASE_URL = env("MEDIA_PRIVATE_BASE_URL", default="")
+MEDIA_PUBLIC_BASE_URL = env("MEDIA_PUBLIC_BASE_URL", default="")
+MEDIA_URL_TTL_SECONDS = env.int("MEDIA_URL_TTL_SECONDS", default=300)
+MEDIA_SIGNING_SECRET = env("MEDIA_SIGNING_SECRET", default="")
+
+IMAGE_OUTPUT_FORMAT = env("IMAGE_OUTPUT_FORMAT", default="WEBP")
+IMAGE_MAX_UPLOAD_MB = env.int("IMAGE_MAX_UPLOAD_MB", default=15)
+IMAGE_MAX_PIXELS = env.int("IMAGE_MAX_PIXELS", default=40_000_000)
+IMAGE_WEBP_QUALITY = env.int("IMAGE_WEBP_QUALITY", default=90)
+IMAGE_WEBP_METHOD = env.int("IMAGE_WEBP_METHOD", default=6)
+IMAGE_THUMBNAIL_SIZE = env.int("IMAGE_THUMBNAIL_SIZE", default=160)
+IMAGE_THUMBNAIL_QUALITY = env.int("IMAGE_THUMBNAIL_QUALITY", default=80)
+IMAGE_MEDIUM_SIZE = env.int("IMAGE_MEDIUM_SIZE", default=640)
+IMAGE_MEDIUM_QUALITY = env.int("IMAGE_MEDIUM_QUALITY", default=85)
+IMAGE_FULL_SIZE = env.int("IMAGE_FULL_SIZE", default=1600)
+IMAGE_FULL_QUALITY = env.int("IMAGE_FULL_QUALITY", default=90)
+IMAGE_LOGO_SIZE = env.int("IMAGE_LOGO_SIZE", default=1024)
+IMAGE_AVATAR_SIZE = env.int("IMAGE_AVATAR_SIZE", default=256)
+IMAGE_AVATAR_QUALITY = env.int("IMAGE_AVATAR_QUALITY", default=85)
+
+# Los uploads aceptados (y los que exceden el límite por poco) se procesan en
+# memoria; no se persisten imágenes en disco. El validador rechaza >IMAGE_MAX_UPLOAD_MB.
+FILE_UPLOAD_MAX_MEMORY_SIZE = (IMAGE_MAX_UPLOAD_MB + 2) * 1024 * 1024
+DATA_UPLOAD_MAX_MEMORY_SIZE = max(FILE_UPLOAD_MAX_MEMORY_SIZE, 16 * 1024 * 1024)
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 

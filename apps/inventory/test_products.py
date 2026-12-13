@@ -17,6 +17,8 @@ from rest_framework.test import APIClient
 from apps.accounts.models import User
 from apps.audit.models import AuditLog
 from apps.companies.models import Company
+from apps.media.models import MediaAsset
+from apps.media.storage import MemoryStorage, get_storage, reset_storage_cache
 from apps.tenants.models import Tenant, TenantUser
 from .models import (
     InventorySettings,
@@ -69,8 +71,15 @@ def _jpeg_bytes(width=400, height=300):
 class ProductTestBase(TestCase):
     def setUp(self):
         self.media_root = tempfile.mkdtemp(prefix="nuvvi-products-")
-        self.media_override = override_settings(MIDDLEWARE=[], MEDIA_ROOT=self.media_root)
+        self.media_override = override_settings(
+            MIDDLEWARE=[],
+            MEDIA_ROOT=self.media_root,
+            MEDIA_STORAGE_BACKEND="memory",
+            MEDIA_STORAGE_REQUIRED=False,
+        )
         self.media_override.enable()
+        MemoryStorage.clear()
+        reset_storage_cache()
         self.addCleanup(self.media_override.disable)
         self.addCleanup(shutil.rmtree, self.media_root, True)
 
@@ -709,16 +718,22 @@ class ProductImageTests(ProductTestBase):
         self.assertTrue(response.data["is_primary"])
         self.assertNotIn("url", response.data)
         image = ProductImage.objects.get(pk=response.data["id"])
-        self.assertTrue(image.image.name.startswith(f"products/{self.company.pk}/{product.pk}/"))
-        self.assertTrue(image.image.name.endswith(".webp"))
+        self.assertIsNotNone(image.asset_id)
+        asset = image.asset
+        self.assertTrue(
+            asset.object_key.startswith(
+                f"sandbox/private/companies/{self.company.pk}/inventory/products/{product.pk}/"
+            )
+        )
+        self.assertTrue(asset.object_key.endswith(".webp"))
         self.assertEqual(len(image.checksum), 64)
         self.assertLessEqual(image.width, 1600)
-        stored = Image.open(image.image.path)
+        stored = Image.open(BytesIO(get_storage().get(asset.variants["full"]["key"])))
         self.assertEqual(stored.format, "WEBP")
         self.assertEqual(stored.info.get("exif"), None)
-        self.assertTrue(image.thumbnail.name.endswith(".webp"))
-        thumbnail = Image.open(image.thumbnail.path)
-        self.assertLessEqual(max(thumbnail.size), 320)
+        self.assertIn("thumbnail", asset.variants)
+        thumbnail = Image.open(BytesIO(get_storage().get(asset.variants["thumbnail"]["key"])))
+        self.assertLessEqual(max(thumbnail.size), 160)
 
     def test_jpeg_is_accepted(self):
         product = self.create_product()
@@ -750,9 +765,10 @@ class ProductImageTests(ProductTestBase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("image", response.data)
 
+    @override_settings(IMAGE_MAX_UPLOAD_MB=1)
     def test_size_and_content_type_are_validated(self):
         product = self.create_product()
-        oversized = _png_bytes() + b"\0" * (8 * 1024 * 1024)
+        oversized = _png_bytes() + b"\0" * (2 * 1024 * 1024)
         response = self.upload(product, content=oversized)
         self.assertEqual(response.status_code, 400)
         response = self.upload(product, content=b"no soy una imagen", name="x.png")
@@ -770,10 +786,11 @@ class ProductImageTests(ProductTestBase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response["Content-Type"], "image/webp")
         self.assertIn("private", response["Cache-Control"])
-        self.assertTrue(b"".join(response.streaming_content))
+        self.assertTrue(response.content.startswith(b"RIFF"))
         thumb = self.client.get(url + "?thumb=1")
         self.assertEqual(thumb.status_code, 200)
-        self.assertTrue(b"".join(thumb.streaming_content))
+        self.assertTrue(thumb.content.startswith(b"RIFF"))
+        self.assertNotEqual(thumb.content, response.content)
         anonymous = APIClient()
         self.assertEqual(anonymous.get(url).status_code, 401)
 
@@ -785,7 +802,8 @@ class ProductImageTests(ProductTestBase):
         product = self.create_product()
         image_id = self.upload(product).data["id"]
         image = ProductImage.objects.get(pk=image_id)
-        path, thumbnail_path = image.image.path, image.thumbnail.path
+        asset_id = image.asset_id
+        keys = [variant["key"] for variant in image.asset.variants.values()]
         other = self.upload(product).data["id"]
         with self.captureOnCommitCallbacks(execute=True):
             response = self.client.delete(
@@ -794,8 +812,9 @@ class ProductImageTests(ProductTestBase):
         self.assertEqual(response.status_code, 204)
         self.assertFalse(ProductImage.objects.filter(pk=image_id).exists())
         self.assertTrue(ProductImage.objects.get(pk=other).is_primary)
-        self.assertFalse(Path(path).exists())
-        self.assertFalse(Path(thumbnail_path).exists())
+        self.assertFalse(MediaAsset.objects.filter(pk=asset_id).exists())
+        for key in keys:
+            self.assertFalse(get_storage().exists(key))
 
     def test_delete_foreign_image_is_not_allowed(self):
         product = self.create_product()
@@ -813,6 +832,8 @@ class ProductImageTests(ProductTestBase):
             response = self.upload(product)
         self.assertEqual(response.status_code, 503)
         self.assertEqual(ProductImage.objects.filter(product=product).count(), 0)
+        self.assertEqual(MediaAsset.objects.count(), 0)
+        self.assertFalse(MemoryStorage._objects)
 
 
 class ProductStockPolicyTests(ProductTestBase):

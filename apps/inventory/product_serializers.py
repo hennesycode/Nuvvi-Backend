@@ -53,9 +53,23 @@ class ProductTaxSerializer(serializers.ModelSerializer):
 class ProductImageSerializer(serializers.ModelSerializer):
     """Metadatos de imagen. Nunca expone URL: el archivo se sirve autenticado."""
 
+    variants = serializers.SerializerMethodField()
+
     class Meta:
         model = ProductImage
-        fields = ["id", "alt_text", "is_primary", "position", "width", "height"]
+        fields = ["id", "alt_text", "is_primary", "position", "width", "height", "variants"]
+
+    def get_variants(self, obj):
+        if not obj.asset_id:
+            return {}
+        return {
+            name: {
+                "width": data.get("width"),
+                "height": data.get("height"),
+                "size": data.get("size"),
+            }
+            for name, data in (obj.asset.variants or {}).items()
+        }
 
 
 class ProductStockPolicySerializer(serializers.ModelSerializer):

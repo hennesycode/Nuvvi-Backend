@@ -12,9 +12,12 @@ from pathlib import Path
 import uuid
 
 from django.core.files.base import ContentFile
-from django.http import FileResponse, Http404
+from django.http import FileResponse, Http404, HttpResponse
 from PIL import Image, UnidentifiedImageError
 from rest_framework.exceptions import ValidationError
+
+from apps.media import services as media_services
+from apps.media.models import MediaAsset
 
 from . import catalogs, product_domain
 from .models import (
@@ -879,32 +882,19 @@ def _encode_webp(image, max_dimension):
 def add_product_image(*, product, upload, alt_text="", is_primary=False, actor=None):
     if product.images.count() >= MAX_IMAGES_PER_PRODUCT:
         raise ValidationError({"image": f"Cada producto admite como máximo {MAX_IMAGES_PER_PRODUCT} imágenes."})
-    if upload is None:
-        raise ValidationError({"image": "Selecciona una imagen."})
-    if getattr(upload, "size", 0) > MAX_IMAGE_BYTES:
-        raise ValidationError({"image": "La imagen supera el máximo de 8 MB."})
-    payload = upload.read()
-    if not payload:
-        raise ValidationError({"image": "La imagen está vacía."})
-    try:
-        probe = Image.open(BytesIO(payload))
-        probe.verify()
-        image = Image.open(BytesIO(payload))
-        image.load()
-    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
-        raise ValidationError({"image": "El archivo no es una imagen JPEG, PNG o WebP válida."})
-    if image.format not in ("JPEG", "PNG", "WEBP"):
-        raise ValidationError({"image": "Solo se admiten imágenes JPEG, PNG o WebP."})
-    if image.width * image.height > MAX_IMAGE_PIXELS:
-        raise ValidationError({"image": "La imagen tiene una resolución demasiado alta."})
-
-    main_bytes, width, height = _encode_webp(image, MAIN_IMAGE_MAX)
-    thumb_bytes, thumb_width, thumb_height = _encode_webp(image, THUMBNAIL_MAX)
-
+    asset = media_services.upload_image(
+        company=product.company,
+        upload=upload,
+        module=MediaAsset.Module.PRODUCTS,
+        object_id=product.pk,
+        created_by=actor,
+        profile="product",
+    )
     if is_primary or not product.images.filter(is_primary=True).exists():
         product.images.filter(is_primary=True).update(is_primary=False)
         is_primary = True
     max_position = product.images.order_by("-position").values_list("position", flat=True).first() or 0
+    full = asset.variants.get("full") or {}
     instance = ProductImage(
         company=product.company,
         product=product,
@@ -912,14 +902,17 @@ def add_product_image(*, product, upload, alt_text="", is_primary=False, actor=N
         alt_text=(alt_text or "").strip()[:160],
         position=max_position + 1,
         is_primary=is_primary,
-        width=width,
-        height=height,
-        size=len(main_bytes),
-        checksum=hashlib.sha256(payload).hexdigest(),
+        width=asset.width,
+        height=asset.height,
+        size=full.get("size") or asset.optimized_size,
+        checksum=asset.checksum,
+        asset=asset,
     )
-    instance.image.save(f"{uuid.uuid4().hex}.webp", ContentFile(main_bytes), save=False)
-    instance.thumbnail.save(f"{uuid.uuid4().hex}.webp", ContentFile(thumb_bytes), save=False)
-    instance.save()
+    try:
+        instance.save()
+    except Exception:
+        media_services.delete_asset(asset)
+        raise
     return instance
 
 
@@ -935,7 +928,18 @@ def delete_product_image(image):
             product.images.filter(pk=replacement.pk).update(is_primary=True)
 
 
-def image_file_response(image, *, thumb=False):
+def image_file_response(image, *, thumb=False, variant=None):
+    if image.asset_id:
+        allowed = {"thumbnail", "medium", "full"}
+        chosen = variant if variant in allowed else ("thumbnail" if thumb else "full")
+        data, content_type = media_services.open_variant(
+            image.asset, chosen
+        )
+        response = HttpResponse(data, content_type=content_type)
+        response["Cache-Control"] = "private, no-store"
+        response["X-Content-Type-Options"] = "nosniff"
+        response["Content-Disposition"] = "inline"
+        return response
     field = image.thumbnail if thumb and image.thumbnail else image.image
     if not field or not field.name:
         raise Http404("La imagen no tiene archivo.")

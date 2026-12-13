@@ -25,7 +25,7 @@ Thumbs.db
 # Django
 *.log
 logs/
-media/
+/media/
 staticfiles/
 *.sqlite3
 db.sqlite3
