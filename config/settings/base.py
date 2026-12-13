@@ -45,6 +45,7 @@ INSTALLED_APPS = [
     "apps.contacts",
     "apps.media",
     "apps.inventory",
+    "apps.invoicing",
     "apps.audit",
     "apps.core",
 ]

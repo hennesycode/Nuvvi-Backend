@@ -1,0 +1,154 @@
+from datetime import date
+from decimal import Decimal
+
+from django.core.cache import cache
+from django.db.models import Q, Sum
+from django.utils import timezone
+from drf_spectacular.utils import OpenApiParameter, OpenApiTypes, extend_schema
+from rest_framework import viewsets
+from rest_framework.exceptions import Throttled, ValidationError
+from rest_framework.pagination import PageNumberPagination
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from apps.dian.acquirer import lookup_acquirer
+from apps.tenants.models import TenantUser
+from apps.tenants.portal_access import resolve_portal_company
+
+from .models import SalesInvoice
+from .serializers import SalesInvoiceSerializer
+
+INVOICE_WRITE_ROLES = {
+    TenantUser.Role.OWNER,
+    TenantUser.Role.ADMIN,
+    TenantUser.Role.ACCOUNTANT,
+    TenantUser.Role.SELLER,
+}
+
+
+class InvoicePagination(PageNumberPagination):
+    page_size = 20
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+
+class InvoicePortalMixin:
+    permission_classes = [IsAuthenticated]
+
+    def portal(self):
+        return resolve_portal_company(self.request, require_explicit=True)
+
+
+class SalesInvoiceViewSet(InvoicePortalMixin, viewsets.ReadOnlyModelViewSet):
+    serializer_class = SalesInvoiceSerializer
+    pagination_class = InvoicePagination
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return SalesInvoice.objects.none()
+        qs = SalesInvoice.objects.filter(company=self.portal()[0])
+        status_value = (self.request.query_params.get("status") or "").strip()
+        if status_value:
+            if status_value not in dict(SalesInvoice.STATUSES):
+                raise ValidationError({"status": "Estado inválido."})
+            qs = qs.filter(status=status_value)
+        search = (self.request.query_params.get("search") or "").strip()
+        if search:
+            qs = qs.filter(
+                Q(customer_name__icontains=search)
+                | Q(customer_dni__icontains=search)
+                | Q(number__icontains=search)
+                | Q(prefix__icontains=search)
+            )
+        for param, lookup in (("date_from", "created_at__date__gte"), ("date_to", "created_at__date__lte")):
+            value = self.request.query_params.get(param)
+            if value:
+                try:
+                    parsed = date.fromisoformat(value)
+                except ValueError:
+                    raise ValidationError({param: "Fecha inválida; usa AAAA-MM-DD."})
+                qs = qs.filter(**{lookup: parsed})
+        return qs
+
+
+class InvoiceSummaryView(InvoicePortalMixin, APIView):
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def get(self, request):
+        company = self.portal()[0]
+        today = timezone.localdate()
+        qs = SalesInvoice.objects.filter(company=company)
+        validated = qs.filter(status=SalesInvoice.STATUS_VALIDATED)
+        return Response(
+            {
+                "billed_today": format(
+                    validated.filter(issued_at__date=today).aggregate(total=Sum("total"))["total"]
+                    or Decimal("0"),
+                    ".2f",
+                ),
+                "billed_month": format(
+                    validated.filter(
+                        issued_at__year=today.year, issued_at__month=today.month
+                    ).aggregate(total=Sum("total"))["total"]
+                    or Decimal("0"),
+                    ".2f",
+                ),
+                "drafts": qs.filter(status=SalesInvoice.STATUS_DRAFT).count(),
+                "pending": qs.filter(
+                    status__in=[
+                        SalesInvoice.STATUS_PREPARED,
+                        SalesInvoice.STATUS_SENDING,
+                        SalesInvoice.STATUS_PENDING,
+                    ]
+                ).count(),
+                "rejected": qs.filter(status=SalesInvoice.STATUS_REJECTED).count(),
+                "validated_total": validated.count(),
+                "currency": "COP",
+                "generated_at": timezone.now().isoformat(),
+            }
+        )
+
+
+class AcquirerLookupView(InvoicePortalMixin, APIView):
+    @extend_schema(
+        parameters=[
+            OpenApiParameter("identity_document_id", OpenApiTypes.STR, OpenApiParameter.QUERY, required=True),
+            OpenApiParameter("identification_number", OpenApiTypes.STR, OpenApiParameter.QUERY, required=True),
+            OpenApiParameter("company_id", OpenApiTypes.UUID, OpenApiParameter.QUERY),
+        ],
+        responses={200: OpenApiTypes.OBJECT},
+    )
+    def get(self, request):
+        company, _, _ = resolve_portal_company(
+            request,
+            allowed_roles=INVOICE_WRITE_ROLES,
+            require_explicit=True,
+            denied_message="Tu rol no puede preparar facturas.",
+        )
+        identity_document_id = (request.query_params.get("identity_document_id") or "").strip()
+        identification_number = (request.query_params.get("identification_number") or "").strip()
+        if not identity_document_id or not identification_number:
+            raise ValidationError(
+                {
+                    "identity_document_id": "Selecciona el tipo de identificación.",
+                    "identification_number": "Ingresa el número de identificación.",
+                }
+            )
+        key = f"acquirer:{company.pk}:{request.user.pk}"
+        try:
+            current = cache.get(key, 0)
+            if current >= 30:
+                raise Throttled(detail="Demasiadas consultas de adquiriente. Espera unos minutos.")
+            cache.set(key, current + 1, timeout=900)
+        except Throttled:
+            raise
+        except Exception:
+            # La consulta no debe caer porque el backend de caché esté intermitente.
+            pass
+        result = lookup_acquirer(
+            company=company,
+            identity_document_id=identity_document_id,
+            identification_number=identification_number,
+            request=request,
+        )
+        return Response(result)
