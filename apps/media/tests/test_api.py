@@ -80,6 +80,11 @@ class MediaApiTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("visibility", response.json())
 
+    def test_public_assets_are_disabled_by_default(self):
+        response = self._upload(module="branding.logos", visibility="public")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("visibility", response.json())
+
     def test_read_only_can_view_but_not_upload(self):
         data = self._upload().json()
         reader = User.objects.create_user(email="reader@media.test", password="secret", full_name="Reader")
@@ -141,3 +146,17 @@ class MediaApiTests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
         self.assertIn("image", response.json())
+
+    @override_settings(IMAGE_MAX_UPLOAD_MB=1)
+    def test_oversized_upload_is_rejected_before_parsing(self):
+        payload = b"x" * (2 * 1024 * 1024)
+        response = self.client.post(
+            f"/api/media/images/?company_id={self.company.pk}",
+            {
+                "image": SimpleUploadedFile("grande.png", payload, content_type="image/png"),
+                "module": "inventory.products",
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 413)
+        self.assertIn("1 MB", response.json()["detail"])

@@ -816,6 +816,40 @@ class ProductImageTests(ProductTestBase):
         for key in keys:
             self.assertFalse(get_storage().exists(key))
 
+    def test_replace_image_swaps_asset_keeping_row_and_primary(self):
+        product = self.create_product()
+        image_id = self.upload(product, is_primary=True, alt_text="Original").data["id"]
+        image = ProductImage.objects.get(pk=image_id)
+        old_asset_id = image.asset_id
+        old_keys = [variant["key"] for variant in image.asset.variants.values()]
+        before = self.client.get(
+            f"/api/inventory/products/{product.pk}/images/{image_id}/file/"
+        ).content
+        new_payload = _png_bytes(320, 200, (200, 10, 10))
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                f"/api/inventory/products/{product.pk}/images/{image_id}/replace/",
+                {
+                    "image": SimpleUploadedFile("nueva.png", new_payload, content_type="image/png"),
+                    "alt_text": "Reemplazo",
+                },
+                format="multipart",
+            )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["id"], image_id)
+        self.assertTrue(response.data["is_primary"])
+        image.refresh_from_db()
+        self.assertNotEqual(image.asset_id, old_asset_id)
+        self.assertEqual(image.alt_text, "Reemplazo")
+        self.assertFalse(MediaAsset.objects.filter(pk=old_asset_id).exists())
+        for key in old_keys:
+            self.assertFalse(get_storage().exists(key))
+        after = self.client.get(
+            f"/api/inventory/products/{product.pk}/images/{image_id}/file/"
+        ).content
+        self.assertNotEqual(before, after)
+        self.assertTrue(after.startswith(b"RIFF"))
+
     def test_delete_foreign_image_is_not_allowed(self):
         product = self.create_product()
         other_product = self.create_product(name="Otra")

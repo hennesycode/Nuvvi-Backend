@@ -1,70 +1,44 @@
 # NUVVI Media Storage (Fase 03.3.2.1)
 
-Infraestructura centralizada de imágenes: **Cloudflare R2 + CDN/Worker + Pillow + Django**.
-Todas las imágenes dinámicas de NUVVI se guardan en R2; MySQL solo conserva metadatos.
+Infraestructura centralizada de imágenes: **Cloudflare R2 + Worker + Cache API + Pillow + Django**.
+MySQL solo conserva metadatos; los binarios nunca se guardan en el servidor.
 
-> Estado: implementado y probado localmente con backend en memoria. **No se han creado
-> el bucket, dominios ni credenciales**, y no se ha desplegado nada. La prueba contra el
-> bucket real queda pendiente de que se provisionen credenciales (nunca por chat).
+## 1. Infraestructura configurada (manual)
 
-## 1. Arquitectura
+| Elemento | Valor |
+|---|---|
+| Bucket R2 (único, privado) | `nuvvi-production` |
+| Worker | `nuvvi-media-production` |
+| Binding R2 | `NUVVI_MEDIA` |
+| Secreto del Worker | `MEDIA_SIGNING_SECRET` |
+| Dominio | `media.nuvvi.cloud` |
+| Código del Worker | `cloudflare/media-worker/` de este repositorio |
+| Backend | Django + boto3 (API S3 de R2) |
 
-```
-Frontend (JWT) → API Django → valida permisos + procesa (Pillow) → R2 (S3 API)
-                                  │
-                                  └─ MediaAsset (MySQL): claves, tamaños, checksum, visibilidad
-Frontend ← /api/inventory/.../file/ (proxy autenticado) ← R2
-          (futuro) media.nuvvi.cloud Worker + CDN ← R2 para URLs firmadas
-```
+No se crean buckets adicionales, no se habilita `r2.dev` y el bucket no se expone por
+dominio directo: todo pasa por el Worker, que solo permite lectura (`GET`/`HEAD`).
 
-* **Una sola cubeta** (`nuvvi-production`) mientras iniciemos; privado/público y
-  sandbox/producción se separan por prefijo lógico de objeto y se controlan en el Worker.
-* Aislamiento estricto por `Company`; claves con UUID inmutables.
-* Backend `memory` solo para desarrollo/pruebas. En producción `MEDIA_STORAGE_BACKEND=r2`
-  y `MEDIA_STORAGE_REQUIRED=true`; si falta configuración la app falla al iniciar.
-* No hay fallback silencioso a disco: `MEDIA_LOCAL_FALLBACK` se documenta pero el código
-  no escribe imágenes en `MEDIA_ROOT`.
-
-## 2. Bucket único y dominios
-
-Mientras iniciemos usamos **una sola cubeta**: `nuvvi-production`. No se crean cuatro
-buckets ni se expone el bucket por dominio directo. La separación se hace por prefijo:
-
-| Prefijo | Contenido | Acceso |
-|---|---|---|
-| `sandbox/private/companies/...` | Imágenes privadas de pruebas | Worker privado con firma |
-| `sandbox/public/companies/...` | Logos públicos de pruebas | Worker público (solo prefijo `public/`) |
-| `production/private/companies/...` | Imágenes privadas de clientes | Worker privado con firma |
-| `production/public/companies/...` | Logos autorizados | Worker público (solo prefijo `public/`) |
-
-Dominios: `media.nuvvi.cloud` (privado, Worker; rechaza cualquier clave que no empiece
-por `{environment}/private/`) y `assets.nuvvi.cloud` (público, Worker; rechaza cualquier
-clave que no empiece por `{environment}/public/`).
-**No habilitar `r2.dev` ni acceso público directo al bucket.**
-
-Creación (con Wrangler):
-
-```bash
-npx wrangler r2 bucket create nuvvi-production
-```
-
-Un único token de R2 con permiso de lectura/escritura **solo** sobre `nuvvi-production`.
-CORS (solo si el navegador accede directo; el flujo normal usa la API): únicamente el
-origen de la aplicación, métodos `GET, HEAD`, cabeceras `Authorization, Content-Type`.
-
-## 3. Organización de objetos
+## 2. Organización y versionado de objetos
 
 ```
-{environment}/{private|public}/companies/{company_uuid}/
-  inventory/products/{product_id}/{image_uuid}/thumbnail.webp
-                                              medium.webp
-                                              full.webp
+{environment}/{private}/companies/{company_uuid}/
+  inventory/products/{product_id}/{asset_uuid}/thumbnail.webp
+  inventory/products/{product_id}/{asset_uuid}/medium.webp
+  inventory/products/{product_id}/{asset_uuid}/full.webp
   inventory/categories/...   inventory/brands/...
-  branding/logos/{image_uuid}/logo.webp
-  contacts/...  users/avatars/{image_uuid}/avatar.webp  services/...
+  branding/logos/{asset_uuid}/logo.webp
+  contacts/...  users/avatars/{asset_uuid}/avatar.webp  services/...
 ```
 
-Variantes por perfil (lado mayor, sin ampliar, proporción intacta, WebP):
+* `{environment}` es `sandbox` o `production` (se deriva de la empresa).
+* `{company_uuid}` es el identificador inmutable de Company: aislamiento estricto.
+* `{asset_uuid}` es la versión inmutable del contenido. Un reemplazo crea un nuevo
+  activo (nuevo UUID y nuevas claves) y solo elimina el anterior cuando la transacción
+  confirma; por eso las URLs no se pisan entre versiones.
+* Hoy solo se usan prefijos `private/`; la entrega pública está **deshabilitada**
+  (`MEDIA_ALLOW_PUBLIC_ASSETS=false`) hasta que exista un dominio público aprobado.
+
+Variantes (lado mayor, sin ampliar, proporción intacta, WebP):
 
 | Perfil | Variantes | Uso |
 |---|---|---|
@@ -72,133 +46,137 @@ Variantes por perfil (lado mayor, sin ampliar, proporción intacta, WebP):
 | logo | logo 1024 lossless | Identidad |
 | avatar | avatar 256/q85 | Perfiles |
 
-EXIF se aplica (orientación) y luego se descarta; se conserva alfa; los logos usan
-WebP lossless. Límites: 15 MB, 40 MP, solo JPEG/PNG/WebP, contenido verificado con Pillow.
+EXIF se aplica y luego se descarta; se conserva alfa; los logos usan WebP lossless.
+Límites: 15 MB, 40 MP, solo JPEG/PNG/WebP, contenido verificado con Pillow. Los uploads
+aceptados se procesan en memoria; no hay persistencia de imágenes en `MEDIA_ROOT`.
 
-## 4. Variables de entorno (Dokploy)
+## 3. Flujo de carga y entrega
 
-Copiar el bloque de `.env.example` (sección `NUVVI MEDIA STORAGE`). Reglas:
-
-* Credenciales R2 **solo backend**; jamás en variables `VITE_*`, repositorio o navegador.
-* Un token de R2 limitado a `nuvvi-production` (rotar si se separan buckets después).
-* `MEDIA_SIGNING_SECRET` debe ser aleatorio (32+ bytes) y distinto por ambiente.
-* `MEDIA_STORAGE_REQUIRED=true` en producción; la aplicación falla cerrada si falta R2.
-* `MEDIA_PRIVATE_BASE_URL`/`MEDIA_PUBLIC_BASE_URL` solo cuando el Worker/dominio exista.
-
-## 5. Worker de entrega privada (ejemplo, no desplegado)
-
-El Worker valida la firma **antes** de consultar caché o R2; así un acierto de caché no
-elude permisos. El backend genera `?exp=<unix>&sig=<hmac_sha256(key\n exp\n visibility)>`.
-
-```js
-// wrangler.toml: [[r2_buckets]] binding = "MEDIA_PRIVATE" bucket_name = "nuvvi-production"
-export default {
-  async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    const key = decodeURIComponent(url.pathname.replace(/^\//, ""));
-    const exp = Number(url.searchParams.get("exp") || 0);
-    const sig = url.searchParams.get("sig") || "";
-    if (!key || !/^(sandbox|production)\/private\/companies\/[0-9a-f-]{36}\//.test(key) || exp < Math.floor(Date.now() / 1000)) {
-      return new Response("No autorizado", { status: 403 });
-    }
-    const enc = new TextEncoder();
-    const cryptoKey = await crypto.subtle.importKey(
-      "raw", enc.encode(env.MEDIA_SIGNING_SECRET),
-      { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
-    );
-    const digest = await crypto.subtle.sign("HMAC", cryptoKey, enc.encode(`${key}\n${exp}\nprivate`));
-    const expected = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-    if (!safeEqual(expected, sig)) {
-      return new Response("No autorizado", { status: 403 });
-    }
-    const cache = caches.default;
-    const cacheKey = new Request(url.toString(), request);
-    let response = await cache.match(cacheKey);
-    if (!response) {
-      const object = await env.MEDIA_PRIVATE.get(key);
-      if (!object) return new Response("No encontrado", { status: 404 });
-      response = new Response(object.body, {
-        headers: {
-          "Content-Type": object.httpMetadata?.contentType || "image/webp",
-          "Cache-Control": "private, max-age=60",
-          "X-Content-Type-Options": "nosniff",
-        },
-      });
-      ctx.waitUntil(cache.put(cacheKey, response.clone()));
-    }
-    return response;
-  },
-};
-
-function safeEqual(a, b) {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
+```
+Frontend (JWT) → API Django → permisos + Pillow (WebP, variantes, EXIF) → boto3 → R2
+                                     │
+                                     └─ MediaAsset (MySQL): claves, tamaños, checksum, company
+Frontend ← proxy autenticado /api/inventory/.../file/?variant=...   ← R2
+Navegador/CDN ← media.nuvvi.cloud Worker (URL firmada + Cache API) ← R2
 ```
 
-* Ruta pública: `assets.nuvvi.cloud` se sirve con un Worker (misma cubeta) que **solo**
-  acepta claves `*/public/*`; no se conecta un dominio personalizado directo al bucket.
-* Rotación de `MEDIA_SIGNING_SECRET`: cambiar en backend y Worker a la vez; las URLs
-  anteriores dejan de valer (TTL por defecto 300 s).
+* El proxy autenticado (`Cache-Control: private, no-store`) mantiene el flujo actual
+  de Productos sin exponer URLs.
+* `GET /api/media/assets/{uuid}/url/?variant=...&company_id=...` entrega una URL firmada
+  para `media.nuvvi.cloud` cuando el Worker está configurado.
+* El backend firma con HMAC-SHA256: `sig = hex(hmac(secret, "{key}\n{exp}\nprivate"))`.
+  TTL por defecto y máximo: **300 s**. El Worker rechaza `exp` vencido o TTL > 300 s
+  (+5 s de tolerancia de reloj).
+* El Worker valida firma, expiración y formato de clave **antes** de consultar
+  `caches.default` o `NUVVI_MEDIA`; un acierto de caché nunca omite la autorización.
+  La caché se indexa por la clave canónica (sin `sig`) durante 60 s; la respuesta al
+  navegador es `private, no-store`.
 
-## 6. Integración con Productos
+## 4. Worker versionado
 
-`ProductImage` conserva el contrato (`id`, `alt_text`, `is_primary`, `width`, `height`) y
-añade `asset` (FK a `MediaAsset`). La carga usa `MediaService`; el archivo se sirve por
-`/api/inventory/products/{id}/images/{image_id}/file/?variant=thumbnail|medium|full`
-(proxy autenticado, `Cache-Control: private, no-store`). El frontend pide miniaturas en
-listados y `full` solo en el detalle, con deduplicación de solicitudes concurrentes.
+Directorio: `cloudflare/media-worker/`
 
-Imágenes locales heredadas: `ProductImage` sin `asset` sigue sirviéndose desde disco
-hasta migrarlas:
+```
+media-worker/
+├── wrangler.toml          # nombre, binding NUVVI_MEDIA, bucket, vars no secretas
+├── package.json           # node --test
+├── src/index.js           # GET/HEAD, HMAC, Cache API, sin logs de URL/secreto
+├── src/verify.js          # firma, expiración, claves válidas, comparación constante
+├── test/worker.test.mjs   # 11 pruebas
+└── README.md
+```
+
+Despliegue (no ejecutado en esta fase):
 
 ```bash
-python manage.py migrate
-python manage.py migrate_legacy_media --dry-run
-python manage.py migrate_legacy_media
-python manage.py migrate_legacy_media --delete-local   # solo tras verificar la copia
+cd "Nuvvi BACKEND/cloudflare/media-worker"
+npx wrangler login
+npx wrangler secret put MEDIA_SIGNING_SECRET   # mismo valor que el backend
+npx wrangler deploy
 ```
 
-El comando es idempotente, conserva el original hasta confirmar la variante `full` y
-registra errores sin detener el resto. No se debe ejecutar `--delete-local` sin backup.
+Después, asociar `media.nuvvi.cloud` como Custom Domain del Worker. `wrangler.toml` ya
+declara `NUVVI_MEDIA → nuvvi-production`, `workers_dev = false`, `ALLOWED_ORIGIN` y
+`MEDIA_URL_MAX_TTL_SECONDS=300`. El secreto no está en el repositorio.
 
-## 7. API central
+## 5. Variables de entorno definitivas (Dokploy Backend)
+
+```env
+MEDIA_STORAGE_BACKEND=r2
+MEDIA_STORAGE_REQUIRED=true
+MEDIA_LOCAL_FALLBACK=false
+MEDIA_KEEP_ORIGINAL=false
+
+R2_ACCOUNT_ID=...
+R2_ACCESS_KEY_ID=...
+R2_SECRET_ACCESS_KEY=...
+R2_ENDPOINT_URL=              # opcional; se deriva de R2_ACCOUNT_ID
+R2_REGION=auto
+R2_BUCKET=nuvvi-production
+
+MEDIA_PRIVATE_BASE_URL=https://media.nuvvi.cloud
+MEDIA_PUBLIC_BASE_URL=
+MEDIA_ALLOW_PUBLIC_ASSETS=false
+MEDIA_URL_TTL_SECONDS=300
+MEDIA_URL_MAX_TTL_SECONDS=300
+MEDIA_SIGNING_SECRET=...      # mismo valor que el secreto del Worker
+
+IMAGE_OUTPUT_FORMAT=WEBP
+IMAGE_MAX_UPLOAD_MB=15
+IMAGE_MAX_PIXELS=40000000
+IMAGE_WEBP_QUALITY=90
+IMAGE_WEBP_METHOD=6
+IMAGE_THUMBNAIL_SIZE=160
+IMAGE_THUMBNAIL_QUALITY=80
+IMAGE_MEDIUM_SIZE=640
+IMAGE_MEDIUM_QUALITY=85
+IMAGE_FULL_SIZE=1600
+IMAGE_FULL_QUALITY=90
+IMAGE_LOGO_SIZE=1024
+IMAGE_AVATAR_SIZE=256
+```
+
+El Worker requiere además `MEDIA_SIGNING_SECRET` (secret) y `ALLOWED_ORIGIN`
+(por defecto `https://nuvvi.cloud`). Nunca usar variables `VITE_*` para secretos.
+
+## 6. API e integración
 
 | Método | Ruta | Descripción |
 |---|---|---|
-| POST | `/api/media/images/?company_id=` | multipart `image`, `module`, `object_id` (opcional), `visibility` |
+| POST | `/api/media/images/?company_id=` | multipart `image`, `module`, `object_id`, `visibility` (privada) |
 | GET | `/api/media/assets/{uuid}/?company_id=` | Metadatos |
 | GET | `/api/media/assets/{uuid}/file/?variant=&company_id=` | Binario autenticado |
-| GET | `/api/media/assets/{uuid}/url/?variant=&company_id=` | URL firmada (si CDN configurado) |
+| GET | `/api/media/assets/{uuid}/url/?variant=&company_id=` | URL firmada (300 s) |
 | DELETE | `/api/media/assets/{uuid}/?company_id=` | Elimina objetos y registro |
+| POST | `/api/inventory/products/{id}/images/{image_id}/replace/` | Reemplazo seguro de imagen de producto |
 
-Solo `branding.logos` puede publicarse; escrituras requieren rol de gestión de inventario
-(Titular/Owner/Admin/Warehouse). Un activo de otra empresa responde 404/403 sin filtrar datos.
+Productos usa `MediaAsset` mediante `ProductImage.asset`; conserva el contrato de API,
+sirve `thumbnail|medium|full` y mantiene imágenes locales heredadas hasta migrarlas.
+El reemplazo sube el nuevo contenido, actualiza la misma fila (id/posición/principal) y
+solo entonces elimina el activo anterior, tras el commit.
 
-## 8. Rendimiento y caché
+## 7. Pruebas ejecutadas
 
-* Variantes por uso; listados solo piden `thumbnail` (160 px).
-* Proxy privado: `Cache-Control: private, no-store`; el Worker privado valida firma en
-  cada solicitud y cachea como máximo 60 s tras autenticar.
-* Público: `public, max-age=31536000, immutable` (claves con UUID no se reemplazan).
-* Frontend: `loading="lazy"`, `decoding="async"`, skeleton y dedupe en vuelo.
+| Suite | Resultado |
+|---|---|
+| `manage.py test apps.media` | **29 OK** |
+| `manage.py test apps.media apps.inventory.test_products` | **106 OK** (8 skipped) |
+| `manage.py test apps.inventory apps.media` | **136 OK** (15 skipped) |
+| Worker `node --test` | **11 OK** |
+| `makemigrations --check` | No changes detected |
+| Frontend `npm test` / `npm run build` | 24/24 / OK |
 
-## 9. Verificación local ejecutada
+Cubierto: PNG/JPEG/WebP, alfa, orientación EXIF, metadatos, tamaños, bombas de
+descompresión, límites, compensación ante fallo de R2, R2 con Stubber, HMAC, firma
+inválida, vencida, TTL excesivo, método no permitido, CORS denegado, caché (una sola
+lectura R2 en dos solicitudes), aislamiento por empresa y mismo tenant, reemplazo y
+eliminación, y ausencia de escritura en disco.
 
-* `python manage.py test apps.media apps.inventory.test_products` → **104 pruebas OK**
-  (procesador PNG/JPEG/EXIF/alfa/lossless, límites, storage R2 con Stubber, compensación,
-  URLs HMAC, API, permisos, mismo tenant, integración ProductImage).
-* Migraciones aplican en MySQL (guardas `vendor`) y SQLite de pruebas.
-* Pendiente: prueba real contra `nuvvi-production`, métricas de latencia/CDN, Worker desplegado
-  y regresión MySQL 8.4.13 con el entorno del lead (requiere credenciales/DB aislada).
+## 8. Pendiente antes de publicar
 
-## 10. Publicación (no ejecutar aún)
-
-1. Crear la cubeta única `nuvvi-production` y un token limitado a ella.
-2. Configurar dominios y desplegar el Worker; probar firma/expirados/caché.
-3. Definir variables en Dokploy y reiniciar el backend (falla cerrada si falta algo).
-4. Ejecutar `migrate` y `migrate_legacy_media`; verificar muestras y checksums.
-5. Regresión completa (backend MySQL, frontend, Playwright) y backup externo.
-6. Revisar `autoDeploy` y confirmar autorización antes de publicar en `main`.
+1. Desplegar el Worker y probar el bucket real (no se hace en esta fase).
+2. Ejecutar `migrate` y `migrate_legacy_media --dry-run` en el entorno autorizado.
+3. Regresión MySQL 8.4.13 (la CLI local no accede al MySQL aislado; se usó SQLite).
+4. Repetir Playwright con backend/frontend levantados y R2 Sandbox/producción.
+5. Verificar logs de Cloudflare/Dokploy sin URLs firmadas ni secretos.
+6. Backup externo y revisión de `autoDeploy` antes de publicar en `main`.

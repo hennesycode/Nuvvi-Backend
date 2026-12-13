@@ -14,6 +14,7 @@ from django.db import transaction
 from rest_framework.exceptions import APIException, NotFound, ValidationError
 
 from .models import MediaAsset
+from .concurrency import processing_slot
 from .processors import process_image
 from .storage import StorageError, get_storage
 from .validators import validate_payload
@@ -83,8 +84,9 @@ def store_image_payload(
 ) -> MediaAsset:
     """Valida, procesa y guarda las variantes; compensa si el registro falla."""
     visibility = visibility if visibility in dict(MediaAsset.Visibility.choices) else "private"
-    validate_payload(payload)
-    processed = process_image(payload, profile)
+    with processing_slot():
+        validate_payload(payload)
+        processed = process_image(payload, profile)
     asset_uuid = uuid.uuid4()
     prefix = f"{build_prefix(company, module, object_id, visibility)}/{asset_uuid.hex}"
     storage = get_storage(visibility)
@@ -216,6 +218,8 @@ def signed_url(asset: MediaAsset, variant: str = "medium", ttl: int | None = Non
     if not base or not secret or not chosen:
         return None
     ttl = int(ttl or getattr(settings, "MEDIA_URL_TTL_SECONDS", 300))
+    max_ttl = int(getattr(settings, "MEDIA_URL_MAX_TTL_SECONDS", 300))
+    ttl = max(30, min(ttl, max_ttl))
     expires = int(time.time()) + ttl
     message = f"{chosen['key']}\n{expires}\n{asset.visibility}".encode()
     signature = hmac.new(secret.encode(), message, sha256).hexdigest()

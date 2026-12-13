@@ -12,6 +12,7 @@ from pathlib import Path
 import uuid
 
 from django.core.files.base import ContentFile
+from django.db import transaction
 from django.http import FileResponse, Http404, HttpResponse
 from PIL import Image, UnidentifiedImageError
 from rest_framework.exceptions import ValidationError
@@ -914,6 +915,50 @@ def add_product_image(*, product, upload, alt_text="", is_primary=False, actor=N
         media_services.delete_asset(asset)
         raise
     return instance
+
+
+def replace_product_image(*, image, upload, alt_text=None, actor=None):
+    """Sustituye el contenido conservando la fila (id, posición y principal).
+
+    La imagen anterior solo se elimina cuando la transacción confirma; si la
+    carga o el guardado fallan, se compensa el activo nuevo y se conserva el viejo.
+    """
+    product = image.product
+    new_asset = media_services.upload_image(
+        company=product.company,
+        upload=upload,
+        module=MediaAsset.Module.PRODUCTS,
+        object_id=product.pk,
+        created_by=actor,
+        profile="product",
+    )
+    old_asset = image.asset
+    old_image = image.image
+    old_thumbnail = image.thumbnail
+    full = new_asset.variants.get("full") or {}
+    image.asset = new_asset
+    image.image = ""
+    image.thumbnail = ""
+    image.width = new_asset.width
+    image.height = new_asset.height
+    image.size = full.get("size") or new_asset.optimized_size
+    image.checksum = new_asset.checksum
+    if alt_text is not None:
+        image.alt_text = (alt_text or "").strip()[:160]
+    try:
+        image.save()
+    except Exception:
+        media_services.delete_asset(new_asset)
+        raise
+    if old_asset is not None:
+        media_services.delete_asset_on_commit(old_asset)
+    elif old_image and old_image.name:
+        names = [old_image.name] + (
+            [old_thumbnail.name] if old_thumbnail and old_thumbnail.name else []
+        )
+        storage = old_image.storage
+        transaction.on_commit(lambda: [storage.delete(name) for name in names])
+    return image
 
 
 def delete_product_image(image):

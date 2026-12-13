@@ -53,6 +53,7 @@ MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "corsheaders.middleware.CorsMiddleware",
+    "apps.media.middleware.MediaUploadLimitMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -155,12 +156,23 @@ R2_ENDPOINT_URL = env("R2_ENDPOINT_URL", default="")
 R2_REGION = env("R2_REGION", default="auto")
 # Una sola cubeta mientras iniciamos. La separación privado/público y
 # sandbox/producción es lógica, por prefijo de objeto y validada por el Worker.
-R2_BUCKET = env("R2_BUCKET", default="nuvvi-production")
+R2_BUCKET = env(
+    "R2_BUCKET",
+    default=env("R2_BUCKET_NAME", default=env("R2_PRIVATE_BUCKET", default="nuvvi-production")),
+)
 
-MEDIA_PRIVATE_BASE_URL = env("MEDIA_PRIVATE_BASE_URL", default="")
+MEDIA_PRIVATE_BASE_URL = env(
+    "MEDIA_PRIVATE_BASE_URL", default=env("MEDIA_BASE_URL", default="")
+)
 MEDIA_PUBLIC_BASE_URL = env("MEDIA_PUBLIC_BASE_URL", default="")
 MEDIA_URL_TTL_SECONDS = env.int("MEDIA_URL_TTL_SECONDS", default=300)
+MEDIA_URL_MAX_TTL_SECONDS = env.int("MEDIA_URL_MAX_TTL_SECONDS", default=300)
 MEDIA_SIGNING_SECRET = env("MEDIA_SIGNING_SECRET", default="")
+MEDIA_ALLOW_PUBLIC_ASSETS = env.bool("MEDIA_ALLOW_PUBLIC_ASSETS", default=False)
+
+# Límite de trabajos Pillow simultáneos por proceso (memoria/CPU acotadas).
+MEDIA_MAX_CONCURRENT_PROCESSING = env.int("MEDIA_MAX_CONCURRENT_PROCESSING", default=2)
+MEDIA_PROCESSING_QUEUE_TIMEOUT = env.int("MEDIA_PROCESSING_QUEUE_TIMEOUT", default=10)
 
 IMAGE_OUTPUT_FORMAT = env("IMAGE_OUTPUT_FORMAT", default="WEBP")
 IMAGE_MAX_UPLOAD_MB = env.int("IMAGE_MAX_UPLOAD_MB", default=15)

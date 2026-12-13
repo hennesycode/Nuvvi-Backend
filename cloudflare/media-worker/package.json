@@ -1,0 +1,11 @@
+{
+  "name": "nuvvi-media-worker",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Worker privado de NUVVI Media Storage (Cloudflare R2 + HMAC + Cache API)",
+  "scripts": {
+    "test": "node --test",
+    "deploy": "wrangler deploy"
+  }
+}

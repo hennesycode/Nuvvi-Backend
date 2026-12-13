@@ -615,6 +615,43 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
                     logger.warning("No se pudo compensar el activo de media %s", asset.pk, exc_info=True)
             raise
 
+    @action(detail=True, methods=["post"], url_path=r"images/(?P<image_id>\d+)/replace")
+    def replace_image(self, request, pk=None, image_id=None):
+        created_assets = []
+
+        def change():
+            product = self.get_object()
+            image = product.images.filter(pk=image_id).first()
+            if image is None:
+                raise NotFound("La imagen no existe en este producto.")
+            serializer = ProductImageUploadSerializer(
+                data=request.data, context=self.get_serializer_context()
+            )
+            serializer.is_valid(raise_exception=True)
+            updated = product_services.replace_product_image(
+                image=image,
+                upload=serializer.validated_data["image"],
+                alt_text=serializer.validated_data.get("alt_text"),
+                actor=request.user,
+            )
+            created_assets.append(updated.asset)
+            self.audit(
+                product,
+                "producto_imagen_reemplazada",
+                {"image_id": updated.pk, "asset_id": str(updated.asset_id)},
+            )
+            return Response(ProductImageSerializer(updated).data)
+
+        try:
+            return self._write(change)
+        except Exception:
+            for asset in created_assets:
+                try:
+                    media_services.delete_asset(asset)
+                except Exception:
+                    logger.warning("No se pudo compensar el reemplazo de media %s", asset.pk, exc_info=True)
+            raise
+
     @action(detail=True, methods=["delete"], url_path=r"images/(?P<image_id>\d+)")
     def delete_image(self, request, pk=None, image_id=None):
         def change():

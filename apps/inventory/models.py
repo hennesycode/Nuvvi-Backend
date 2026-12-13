@@ -27,7 +27,7 @@ class TenantOwnedModel(models.Model):
         super().clean()
         # La desactivación tiene las mismas reglas por cualquier vía de escritura,
         # no solo a través del endpoint toggle-active.
-        if self.pk and not self.is_active:
+        if self.pk and not getattr(self, "is_active", True):
             previously_active = (
                 type(self).objects.filter(pk=self.pk).values_list("is_active", flat=True).first()
             )

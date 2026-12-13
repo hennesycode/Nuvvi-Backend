@@ -1,6 +1,7 @@
 """API central de media: carga, metadatos, entrega autenticada y URLs firmadas."""
 import logging
 
+from django.conf import settings
 from django.http import HttpResponse
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
@@ -56,6 +57,11 @@ class MediaUploadView(APIView):
         visibility = str(request.data.get("visibility") or MediaAsset.Visibility.PRIVATE)
         if visibility not in dict(MediaAsset.Visibility.choices):
             return Response({"visibility": ["Visibilidad no válida."]}, status=status.HTTP_400_BAD_REQUEST)
+        if visibility == MediaAsset.Visibility.PUBLIC and not getattr(settings, "MEDIA_ALLOW_PUBLIC_ASSETS", False):
+            return Response(
+                {"visibility": ["La entrega pública está deshabilitada; usa imágenes privadas."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         if visibility == MediaAsset.Visibility.PUBLIC and module != MediaAsset.Module.LOGOS:
             return Response(
                 {"visibility": ["Solo los logos pueden publicarse en el prefijo público."]},
