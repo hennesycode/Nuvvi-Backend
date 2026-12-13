@@ -277,3 +277,109 @@ class PasswordSetupView(APIView):
             message="Usuario creó contraseña desde enlace de invitación.",
         )
         return Response({"detail": "Contraseña creada correctamente."})
+
+
+class PortalContextView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from django.db.models import Q
+        from apps.companies.models import Company
+        from apps.subscriptions.models import Subscription
+        from apps.tenants.models import TenantUser
+
+        user = request.user
+        companies_qs = (
+            Company.objects.select_related("tenant")
+            .filter(archived_at__isnull=True)
+            .filter(
+                Q(owner_user=user)
+                | Q(tenant__users__user=user, tenant__users__is_active=True)
+            )
+            .distinct()
+            .order_by("legal_name")
+        )
+
+        memberships = {
+            m.tenant_id: m.get_role_display()
+            for m in TenantUser.objects.filter(user=user, is_active=True)
+        }
+
+        companies = []
+        for c in companies_qs:
+            role_label = "Titular" if c.owner_user_id == user.id else memberships.get(c.tenant_id, "Usuario")
+            companies.append({
+                "id": str(c.id),
+                "tenant_id": c.tenant_id,
+                "legal_name": c.legal_name,
+                "trade_name": c.trade_name,
+                "nit": c.nit,
+                "verification_digit": c.verification_digit,
+                "email": c.email,
+                "environment": c.environment,
+                "local_status": c.local_status,
+                "onboarding_status": c.onboarding_status,
+                "onboarding_status_label": c.get_onboarding_status_display(),
+                "role_label": role_label,
+            })
+
+        requested_company_id = request.query_params.get("company_id")
+        active_company = next(
+            (c for c in companies if c["id"] == requested_company_id),
+            companies[0] if companies else None,
+        )
+
+        subscription_data = None
+        if active_company and active_company["tenant_id"]:
+            sub = (
+                Subscription.objects.select_related("plan", "bundle")
+                .prefetch_related("payments")
+                .filter(tenant_id=active_company["tenant_id"])
+                .exclude(status=Subscription.Status.ARCHIVED)
+                .order_by("-created_at")
+                .first()
+            )
+            if sub:
+                assigned = int(sub.matias_assigned_documents or 0)
+                consumed = int(sub.matias_consumed_documents or 0)
+                available = max(0, assigned - consumed)
+                percent = round((consumed / assigned) * 100, 1) if assigned > 0 else 0.0
+                subscription_data = {
+                    "id": sub.pk,
+                    "status": sub.status,
+                    "plan_name": (sub.plan_snapshot or {}).get("name") or sub.plan.name,
+                    "billing_cycle": sub.billing_cycle,
+                    "current_period_start": sub.current_period_start.isoformat(),
+                    "current_period_end": sub.current_period_end.isoformat(),
+                    "price_snapshot": str(sub.price_snapshot),
+                    "auto_renew": sub.auto_renew,
+                    "effective_permissions": sub.effective_permissions,
+                    "effective_limits": sub.effective_limits,
+                    "quota": {
+                        "assigned_documents": assigned,
+                        "consumed_documents": consumed,
+                        "available_documents": available,
+                        "consumption_percent": percent,
+                        "rollover_documents": int(sub.rollover_documents or 0),
+                        "sync_status": sub.matias_sync_status,
+                    },
+                    "payments": [
+                        {
+                            "id": p.pk,
+                            "amount": str(p.amount),
+                            "status": p.status,
+                            "payment_kind": p.payment_kind,
+                            "payment_method": p.payment_method,
+                            "plan_name_snapshot": p.plan_name_snapshot,
+                            "paid_at": p.paid_at.isoformat() if p.paid_at else None,
+                            "created_at": p.created_at.isoformat(),
+                        }
+                        for p in sub.payments.all()[:10]
+                    ],
+                }
+
+        return Response({
+            "companies": companies,
+            "active_company": active_company,
+            "subscription": subscription_data,
+        })

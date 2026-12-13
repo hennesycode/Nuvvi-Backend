@@ -11,6 +11,7 @@ urlpatterns = [
     path("auth/token/", LoginView.as_view(), name="token-obtain-pair"),
     path("auth/token/refresh/", TokenRefreshView.as_view(), name="token-refresh"),
     path("auth/me/", views.MeView.as_view(), name="auth-me"),
+    path("auth/portal-context/", views.PortalContextView.as_view(), name="auth-portal-context"),
     path("auth/profile/", views.ProfileView.as_view(), name="auth-profile"),
     path("auth/change-password/", views.PasswordChangeView.as_view(), name="auth-change-password"),
     path("auth/set-password/<str:token>/", views.PasswordSetupView.as_view(), name="auth-set-password"),
