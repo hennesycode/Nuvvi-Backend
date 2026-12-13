@@ -422,6 +422,26 @@ class InventoryTests(TestCase):
         self.assertNotEqual(InventorySettings.objects.get(company=self.company).default_warehouse_id,
                             InventorySettings.objects.get(company=other).default_warehouse_id)
 
+    @patch("apps.inventory.catalogs.fetch_inventory_catalogs", return_value={"quantity_units": [
+        {"id": 1, "code": "94", "name": "Unidad"},
+        {"id": 5, "code": "SET", "name": "Set de prueba"},
+    ]})
+    def test_enable_non_default_unit_from_representative_catalog(self, fetch):
+        response = self.client.post("/api/inventory/settings/initialize/", {}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(InventoryUnit.objects.filter(company=self.company, matias_unit_id="1").exists())
+        self.assertFalse(InventoryUnit.objects.filter(company=self.company, matias_unit_id="5").exists())
+
+        response = self.client.post("/api/inventory/units/", {"matias_unit_id": "5"}, format="json")
+        self.assertEqual(response.status_code, 201)
+        unit = InventoryUnit.objects.get(company=self.company, matias_unit_id="5")
+        self.assertEqual(unit.code, "SET")
+        self.assertEqual(unit.name, "Set de prueba")
+
+        duplicate = self.client.post("/api/inventory/units/", {"matias_unit_id": "5"}, format="json")
+        self.assertEqual(duplicate.status_code, 400)
+        self.assertIn("ya está habilitada", str(duplicate.data))
+
 
 @skipUnless(connection.vendor == "mysql", "Requires a disposable MySQL test database")
 @skipUnlessDBFeature("has_select_for_update")
