@@ -115,7 +115,7 @@ class StockMovementViewSet(PortalMixin, viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
             return StockMovement.objects.none()
-        qs = StockMovement.objects.filter(company=self.portal()[0]).prefetch_related(
+        qs = StockMovement.objects.filter(company=self.portal()[0]).select_related("reversal_of").prefetch_related(
             Prefetch("lines", queryset=StockMovementLine.objects.select_related("variant__product", "location"))
         )
         line_filters = {}
@@ -202,7 +202,7 @@ class StockBalanceViewSet(PortalMixin, viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
             return StockBalance.objects.none()
-        qs = StockBalance.objects.filter(company=self.portal()[0])
+        qs = StockBalance.objects.filter(company=self.portal()[0]).select_related("variant__product", "location")
         for param in ("variant", "location", "warehouse"):
             value = self.request.query_params.get(param)
             if value:

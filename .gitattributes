@@ -1,0 +1,2 @@
+# Scripts ejecutados dentro de contenedores Linux: forzar LF en cualquier clon.
+*.sh text eol=lf

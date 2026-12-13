@@ -15,25 +15,31 @@ class StockMovementLineSerializer(serializers.ModelSerializer):
 
 class StockMovementSerializer(serializers.ModelSerializer):
     lines = StockMovementLineSerializer(many=True, read_only=True)
+    reversal_of_sequence = serializers.IntegerField(source="reversal_of.sequence", read_only=True, allow_null=True)
 
     class Meta:
         model = StockMovement
-        fields = ["id", "sequence", "movement_type", "status", "reason", "reference", "observations", "reversal_of", "created_by", "confirmed_by", "created_at", "confirmed_at", "lines"]
+        fields = ["id", "sequence", "movement_type", "status", "reason", "reference", "observations", "reversal_of", "reversal_of_sequence", "created_by", "confirmed_by", "created_at", "confirmed_at", "lines"]
         read_only_fields = fields
 
 
 class StockBalanceSerializer(serializers.ModelSerializer):
+    product_name = serializers.CharField(source="variant.product.name", read_only=True)
+    variant_sku = serializers.CharField(source="variant.sku", read_only=True)
+
     class Meta:
         model = StockBalance
-        fields = ["id", "variant", "location", "quantity", "updated_at"]
+        fields = ["id", "variant", "product_name", "variant_sku", "location", "quantity", "updated_at"]
         read_only_fields = fields
 
 
 class StockMovementSummarySerializer(serializers.ModelSerializer):
+    reversal_of_sequence = serializers.IntegerField(source="reversal_of.sequence", read_only=True, allow_null=True)
+
     class Meta:
         model = StockMovement
         fields = ["id", "sequence", "movement_type", "status", "reason", "reference", "observations",
-                  "reversal_of", "created_by", "confirmed_by", "created_at", "confirmed_at"]
+                  "reversal_of", "reversal_of_sequence", "created_by", "confirmed_by", "created_at", "confirmed_at"]
         read_only_fields = fields
 
 

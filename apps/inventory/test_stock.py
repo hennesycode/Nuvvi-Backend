@@ -57,6 +57,21 @@ class StockTests(ProductTestBase):
         with self.assertRaises(ValidationError):
             obj.save()
 
+    def test_balance_labels_and_reversal_sequence_are_exposed(self):
+        pk = self.draft(quantity="1.500")
+        self.assertEqual(self.confirm(pk).status_code, 200)
+        balances = self.client.get("/api/inventory/stock-balances/")
+        self.assertEqual(balances.status_code, 200, balances.data)
+        row = next(item for item in balances.data["results"] if item["variant"] == self.variant.pk)
+        self.assertEqual(row["product_name"], "Producto")
+        self.assertEqual(row["variant_sku"], "STOCK")
+        reversal = self.client.post(f"{self.url}{pk}/reverse/", {"reason": "Error"}, format="json")
+        self.assertEqual(reversal.status_code, 201, reversal.data)
+        self.assertEqual(reversal.data["reversal_of_sequence"], 1)
+        listed = self.client.get(self.url, {"movement_type": "reversal"})
+        self.assertEqual(listed.status_code, 200, listed.data)
+        self.assertEqual(listed.data["results"][0]["reversal_of_sequence"], 1)
+
     def test_draft_idempotency_replays_same_payload_and_conflicts_on_change(self):
         payload = self.payload(quantity="2.000")
         first = self.client.post(self.url, payload, format="json")
