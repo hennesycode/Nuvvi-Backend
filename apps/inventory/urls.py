@@ -1,7 +1,7 @@
 from django.urls import path
 from rest_framework.routers import DefaultRouter
 
-from .views import AttributeViewSet, BrandViewSet, CatalogsView, CategoryViewSet, InitializeView, LocationViewSet, SettingsView, UnitViewSet, WarehouseViewSet
+from .views import AttributeViewSet, BrandViewSet, CatalogsView, CategoryViewSet, InitializeView, LocationViewSet, SettingsView, UnitViewSet, ValidationView, WarehouseViewSet
 
 router = DefaultRouter()
 router.register("categories", CategoryViewSet, basename="inventory-category")
@@ -15,4 +15,5 @@ urlpatterns = [
     path("settings/", SettingsView.as_view(), name="inventory-settings"),
     path("settings/initialize/", InitializeView.as_view(), name="inventory-initialize"),
     path("catalogs/", CatalogsView.as_view(), name="inventory-catalogs"),
+    path("validate/", ValidationView.as_view(), name="inventory-validate"),
 ] + router.urls

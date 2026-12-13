@@ -1,14 +1,79 @@
+import re
+
 from django.db import transaction
 from django.utils import timezone
+from django.utils.text import slugify
 from rest_framework.exceptions import ValidationError
 
 from . import catalogs
 from .domain import ancestors_of, depth_of, validate_hierarchy
-from .models import InventorySettings, InventoryUnit, StorageLocation, Warehouse
+from .models import (
+    InventorySettings,
+    InventoryUnit,
+    ProductAttribute,
+    ProductBrand,
+    ProductCategory,
+    StorageLocation,
+    Warehouse,
+)
 from apps.tenants.models import Tenant
 
 DEFAULT_WAREHOUSE_CODE = "PRINCIPAL"
 DEFAULT_LOCATION_CODE = "PRINCIPAL"
+
+AVAILABILITY_FIELDS = {
+    "categories": ("name", "Ya existe una categoría con este nombre en este nivel."),
+    "brands": ("name", "Ya existe una marca con este nombre."),
+    "warehouses": ("code", "Ya existe un almacén con este código."),
+    "locations": ("code", "Ya existe una ubicación con este código en este almacén."),
+    "attributes": ("code", "Ya existe un atributo con este código."),
+    "units": ("matias_unit_id", "Esta unidad de medida ya está habilitada."),
+}
+
+
+def normalize_availability_value(resource, field, value):
+    """Normaliza el valor igual que los serializadores antes de compararlo."""
+    value = str(value or "").strip()
+    if resource in ("warehouses", "locations") and field == "code":
+        return re.sub(r"\s+", "-", value.upper())
+    if resource == "attributes" and field == "code":
+        return slugify(value)[:60]
+    return value
+
+
+def check_availability(*, company, resource, field, value, exclude_id=None, parent=None, warehouse=None):
+    """Comprueba en tiempo real si un nombre o código puede usarse en la empresa.
+
+    Devuelve ``{"available": bool, "normalized": str, "detail": str | None}``. No
+    revela registros de otras empresas ni el contenido de los existentes.
+    """
+    rule = AVAILABILITY_FIELDS.get(resource)
+    if rule is None or field != rule[0]:
+        raise ValidationError({"resource": "El recurso o el campo a validar no es compatible."})
+    normalized = normalize_availability_value(resource, field, value)
+    if not normalized:
+        raise ValidationError({"value": "El valor a validar no puede estar vacío."})
+    message = rule[1]
+
+    if resource == "categories":
+        queryset = ProductCategory.objects.filter(company=company, parent=parent)
+    elif resource == "brands":
+        queryset = ProductBrand.objects.filter(company=company)
+    elif resource == "warehouses":
+        queryset = Warehouse.objects.filter(company=company)
+    elif resource == "locations":
+        if warehouse is None:
+            raise ValidationError({"warehouse": "Selecciona un almacén."})
+        queryset = StorageLocation.objects.filter(company=company, warehouse=warehouse)
+    elif resource == "attributes":
+        queryset = ProductAttribute.objects.filter(company=company)
+    else:
+        queryset = InventoryUnit.objects.filter(company=company)
+
+    if exclude_id is not None:
+        queryset = queryset.exclude(pk=exclude_id)
+    taken = queryset.filter(**{f"{field}__iexact": normalized}).exists()
+    return {"available": not taken, "normalized": normalized, "detail": message if taken else None}
 
 
 def ensure_default_location(warehouse, *, created_by=None):

@@ -213,3 +213,48 @@ class CatalogsView(PortalMixin, APIView):
     def get(self, request):
         company, _, _ = self.portal()
         return Response(catalogs.fetch_inventory_catalogs(company.environment))
+
+
+class ValidationView(PortalMixin, APIView):
+    """Disponibilidad en tiempo real de nombres/códigos dentro de la empresa activa."""
+
+    def get(self, request):
+        company, _, _ = self.portal()
+        resource = (request.query_params.get("resource") or "").strip()
+        field = (request.query_params.get("field") or "").strip()
+        value = request.query_params.get("value") or ""
+        exclude = (request.query_params.get("exclude") or "").strip()
+        exclude_id = None
+        if exclude:
+            try:
+                exclude_id = int(exclude)
+            except ValueError:
+                raise ValidationError({"exclude": "El identificador a excluir no es válido."})
+
+        parent = None
+        if resource == "categories":
+            parent_id = (request.query_params.get("parent") or "").strip()
+            if parent_id:
+                parent = ProductCategory.objects.filter(pk=parent_id, company=company).first()
+                if parent is None:
+                    raise ValidationError({"parent": "La categoría padre no es válida."})
+
+        warehouse = None
+        if resource == "locations":
+            warehouse_id = (request.query_params.get("warehouse") or "").strip()
+            if not warehouse_id:
+                raise ValidationError({"warehouse": "Selecciona un almacén."})
+            warehouse = Warehouse.objects.filter(pk=warehouse_id, company=company).first()
+            if warehouse is None:
+                raise ValidationError({"warehouse": "El almacén no es válido."})
+
+        result = services.check_availability(
+            company=company,
+            resource=resource,
+            field=field,
+            value=value,
+            exclude_id=exclude_id,
+            parent=parent,
+            warehouse=warehouse,
+        )
+        return Response(result)

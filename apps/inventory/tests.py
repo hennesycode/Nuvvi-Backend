@@ -189,6 +189,136 @@ class InventoryTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("Ya existe una ubicación con este código", str(response.data["code"]))
 
+    def test_availability_endpoint_scopes_by_company_and_parent(self):
+        url = "/api/inventory/validate/"
+        brand = ProductBrand.objects.create(company=self.company, name="Marca")
+        response = self.client.get(
+            url, {"resource": "brands", "field": "name", "value": "marca", "company_id": self.company.pk}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.data["available"])
+        response = self.client.get(
+            url,
+            {
+                "resource": "brands",
+                "field": "name",
+                "value": "Marca",
+                "exclude": brand.pk,
+                "company_id": self.company.pk,
+            },
+        )
+        self.assertTrue(response.data["available"])
+        other = _create_company(name="Otra", nit="555")
+        ProductBrand.objects.create(company=other, name="Compartida")
+        response = self.client.get(
+            url,
+            {"resource": "brands", "field": "name", "value": "Compartida", "company_id": self.company.pk},
+        )
+        self.assertTrue(response.data["available"])
+
+        root = ProductCategory.objects.create(company=self.company, name="Raíz")
+        ProductCategory.objects.create(company=self.company, parent=root, name="Hija")
+        response = self.client.get(
+            url,
+            {
+                "resource": "categories",
+                "field": "name",
+                "value": "hija",
+                "parent": root.pk,
+                "company_id": self.company.pk,
+            },
+        )
+        self.assertFalse(response.data["available"])
+        other_root = ProductCategory.objects.create(company=self.company, name="Otra raíz")
+        response = self.client.get(
+            url,
+            {
+                "resource": "categories",
+                "field": "name",
+                "value": "Hija",
+                "parent": other_root.pk,
+                "company_id": self.company.pk,
+            },
+        )
+        self.assertTrue(response.data["available"])
+
+        warehouse = Warehouse.objects.create(company=self.company, code="BOD-01", name="Bodega")
+        StorageLocation.objects.create(company=self.company, warehouse=warehouse, code="POS-1", name="Posición")
+        response = self.client.get(
+            url,
+            {
+                "resource": "warehouses",
+                "field": "code",
+                "value": "bod 01",
+                "company_id": self.company.pk,
+            },
+        )
+        self.assertFalse(response.data["available"])
+        self.assertEqual(response.data["normalized"], "BOD-01")
+        response = self.client.get(
+            url,
+            {
+                "resource": "locations",
+                "field": "code",
+                "value": "pos 1",
+                "warehouse": warehouse.pk,
+                "company_id": self.company.pk,
+            },
+        )
+        self.assertFalse(response.data["available"])
+
+        ProductAttribute.objects.create(company=self.company, name="Color", code="color")
+        response = self.client.get(
+            url,
+            {"resource": "attributes", "field": "code", "value": "Color", "company_id": self.company.pk},
+        )
+        self.assertFalse(response.data["available"])
+        InventoryUnit.objects.create(company=self.company, matias_unit_id="94", name="Unidad")
+        response = self.client.get(
+            url,
+            {
+                "resource": "units",
+                "field": "matias_unit_id",
+                "value": "94",
+                "company_id": self.company.pk,
+            },
+        )
+        self.assertFalse(response.data["available"])
+
+    def test_availability_endpoint_rejects_foreign_scope_and_invalid_payloads(self):
+        url = "/api/inventory/validate/"
+        other = _create_company(name="Ajena", nit="666")
+        foreign_category = ProductCategory.objects.create(company=other, name="Ajena")
+        response = self.client.get(
+            url,
+            {
+                "resource": "categories",
+                "field": "name",
+                "value": "Nueva",
+                "parent": foreign_category.pk,
+                "company_id": self.company.pk,
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        response = self.client.get(
+            url, {"resource": "products", "field": "name", "value": "X", "company_id": self.company.pk}
+        )
+        self.assertEqual(response.status_code, 400)
+        response = self.client.get(
+            url, {"resource": "brands", "field": "name", "value": "", "company_id": self.company.pk}
+        )
+        self.assertEqual(response.status_code, 400)
+        readonly = User.objects.create_user(email="availability@example.com", password="secret", full_name="Read")
+        TenantUser.objects.create(tenant=self.tenant, user=readonly, role=TenantUser.Role.READONLY)
+        self.client.force_authenticate(readonly)
+        response = self.client.get(url, {"resource": "brands", "field": "name", "value": "Libre"})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["available"])
+        anonymous = APIClient()
+        self.assertEqual(
+            anonymous.get(url, {"resource": "brands", "field": "name", "value": "Libre"}).status_code, 401
+        )
+
     def test_tenant_reference_and_read_only_role(self):
         other = Company.objects.create(tenant=Tenant.objects.create(name="Other"), legal_name="Other",
             nit="444", email="other@example.com", owner_first_name="A", owner_last_name="B",
