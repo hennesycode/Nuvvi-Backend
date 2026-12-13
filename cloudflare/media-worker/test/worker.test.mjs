@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import worker from "../src/index.js";
-import { hmacHex, isValidObjectKey, verifySignedRequest } from "../src/verify.js";
+import worker, { hmacHex, isValidObjectKey, verifySignedRequest } from "../worker.js";
 
 const SECRET = "test-signing-secret";
 const COMPANY = "8bca12cc-520a-4f92-9ac9-76760888d94a";

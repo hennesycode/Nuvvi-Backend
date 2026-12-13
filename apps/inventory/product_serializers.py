@@ -3,6 +3,8 @@ from decimal import Decimal
 
 from rest_framework import serializers
 
+from apps.media import services as media_services
+
 from . import product_domain, product_services
 from .models import (
     InventoryUnit,
@@ -51,13 +53,14 @@ class ProductTaxSerializer(serializers.ModelSerializer):
 
 
 class ProductImageSerializer(serializers.ModelSerializer):
-    """Metadatos de imagen. Nunca expone URL: el archivo se sirve autenticado."""
+    """Metadatos de imagen y URLs firmadas directas (cuando el CDN está configurado)."""
 
     variants = serializers.SerializerMethodField()
+    urls = serializers.SerializerMethodField()
 
     class Meta:
         model = ProductImage
-        fields = ["id", "alt_text", "is_primary", "position", "width", "height", "variants"]
+        fields = ["id", "alt_text", "is_primary", "position", "width", "height", "variants", "urls"]
 
     def get_variants(self, obj):
         if not obj.asset_id:
@@ -70,6 +73,11 @@ class ProductImageSerializer(serializers.ModelSerializer):
             }
             for name, data in (obj.asset.variants or {}).items()
         }
+
+    def get_urls(self, obj):
+        if not obj.asset_id:
+            return {}
+        return media_services.signed_variant_urls(obj.asset)
 
 
 class ProductStockPolicySerializer(serializers.ModelSerializer):
@@ -162,6 +170,7 @@ class ProductListSerializer(serializers.ModelSerializer):
     final_price = serializers.SerializerMethodField()
     margin_percent = serializers.SerializerMethodField()
     primary_image_id = serializers.SerializerMethodField()
+    primary_image_urls = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
@@ -169,6 +178,7 @@ class ProductListSerializer(serializers.ModelSerializer):
             "id", "name", "sku", "category_name", "brand_name", "unit_name",
             "product_type", "has_variants", "variant_count", "cost", "base_price",
             "final_price", "margin_percent", "is_active", "primary_image_id", "updated_at",
+            "primary_image_urls",
         ]
 
     def _variants(self, obj):
@@ -228,6 +238,17 @@ class ProductListSerializer(serializers.ModelSerializer):
                     return image.pk
             return None
         return obj.images.filter(is_primary=True).values_list("pk", flat=True).first()
+
+    def get_primary_image_urls(self, obj):
+        prefetched = getattr(obj, "_primary_images", None)
+        image = (
+            prefetched[0]
+            if prefetched
+            else obj.images.filter(is_primary=True).select_related("asset").first()
+        )
+        if not image or not image.asset_id:
+            return {}
+        return media_services.signed_variant_urls(image.asset, {"thumbnail"})
 
 
 class ProductDetailSerializer(serializers.ModelSerializer):

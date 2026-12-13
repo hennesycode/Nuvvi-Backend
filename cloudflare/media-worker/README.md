@@ -54,7 +54,8 @@ el secreto en el repositorio.
 - No hay `console.log` de URLs, firmas ni secretos.
 - Error de configuración (sin secreto/binding) responde `503` sin detalles internos.
 - Respuesta al navegador: `Cache-Control: private, no-store`; la Cache API guarda una
-  copia por clave canónica durante 60 s **después** de autorizar cada solicitud.
+  copia por clave canónica durante **24 h** (objetos versionados e inmutables) **después**
+  de autorizar cada solicitud. La autorización se revalida en cada petición.
 
 ## Pruebas
 

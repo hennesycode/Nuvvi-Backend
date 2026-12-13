@@ -56,12 +56,14 @@ aceptados se procesan en memoria; no hay persistencia de imágenes en `MEDIA_ROO
 Frontend (JWT) → API Django → permisos + Pillow (WebP, variantes, EXIF) → boto3 → R2
                                      │
                                      └─ MediaAsset (MySQL): claves, tamaños, checksum, company
-Frontend ← proxy autenticado /api/inventory/.../file/?variant=...   ← R2
-Navegador/CDN ← media.nuvvi.cloud Worker (URL firmada + Cache API) ← R2
+Navegador ← URL firmada → media.nuvvi.cloud Worker (Cache API) ← R2
+Django solo autoriza y firma; no transporta las imágenes en el flujo habitual.
 ```
 
-* El proxy autenticado (`Cache-Control: private, no-store`) mantiene el flujo actual
-  de Productos sin exponer URLs.
+* El frontend usa directamente las URLs firmadas de `media.nuvvi.cloud` (listados,
+  tarjetas y detalle). El proxy autenticado queda solo como fallback y para imágenes
+  locales heredadas; con CDN configurado, el endpoint de archivo responde `302` a la
+  URL firmada en lugar de transportar bytes.
 * `GET /api/media/assets/{uuid}/url/?variant=...&company_id=...` entrega una URL firmada
   para `media.nuvvi.cloud` cuando el Worker está configurado.
 * El backend firma con HMAC-SHA256: `sig = hex(hmac(secret, "{key}\n{exp}\nprivate"))`.
@@ -69,8 +71,13 @@ Navegador/CDN ← media.nuvvi.cloud Worker (URL firmada + Cache API) ← R2
   (+5 s de tolerancia de reloj).
 * El Worker valida firma, expiración y formato de clave **antes** de consultar
   `caches.default` o `NUVVI_MEDIA`; un acierto de caché nunca omite la autorización.
-  La caché se indexa por la clave canónica (sin `sig`) durante 60 s; la respuesta al
-  navegador es `private, no-store`.
+  La caché se indexa por la clave canónica (sin `sig`) durante **24 h**; la respuesta
+  al navegador es `private, no-store`.
+* **Revocación**: las claves son inmutables (UUID de activo) y una eliminación deja de
+  emitir URLs nuevas; las URLs ya firmadas expiran en ≤300 s. Por eso el objeto puede
+  permanecer 24 h en caché sin conceder acceso a nuevas consultas. Para revocación
+  inmediata de una URL vigente se debe purgar la URL/clave en Cloudflare (API de purge),
+  operación administrativa; no se habilita acceso público.
 
 ## 4. Worker versionado
 
@@ -80,8 +87,7 @@ Directorio: `cloudflare/media-worker/`
 media-worker/
 ├── wrangler.toml          # nombre, binding NUVVI_MEDIA, bucket, vars no secretas
 ├── package.json           # node --test
-├── src/index.js           # GET/HEAD, HMAC, Cache API, sin logs de URL/secreto
-├── src/verify.js          # firma, expiración, claves válidas, comparación constante
+├── worker.js              # archivo único para Quick Edit/Wrangler (GET/HEAD, HMAC, caché)
 ├── test/worker.test.mjs   # 11 pruebas
 └── README.md
 ```
@@ -95,9 +101,11 @@ npx wrangler secret put MEDIA_SIGNING_SECRET   # mismo valor que el backend
 npx wrangler deploy
 ```
 
-Después, asociar `media.nuvvi.cloud` como Custom Domain del Worker. `wrangler.toml` ya
-declara `NUVVI_MEDIA → nuvvi-production`, `workers_dev = false`, `ALLOWED_ORIGIN` y
-`MEDIA_URL_MAX_TTL_SECONDS=300`. El secreto no está en el repositorio.
+`wrangler.toml` declara el dominio personalizado (`[[routes]] pattern = "media.nuvvi.cloud"`,
+`custom_domain = true`), `workers_dev = false`, `preview_urls = false`,
+`NUVVI_MEDIA → nuvvi-production`, `ALLOWED_ORIGIN = https://nuvvi.cloud` y
+`MEDIA_URL_MAX_TTL_SECONDS=300`. El secreto no está en el repositorio: se registra con
+`wrangler secret put MEDIA_SIGNING_SECRET` (ya configurado manualmente).
 
 ## 5. Variables de entorno definitivas (Dokploy Backend)
 
@@ -120,6 +128,8 @@ MEDIA_ALLOW_PUBLIC_ASSETS=false
 MEDIA_URL_TTL_SECONDS=300
 MEDIA_URL_MAX_TTL_SECONDS=300
 MEDIA_SIGNING_SECRET=...      # mismo valor que el secreto del Worker
+MEDIA_MAX_CONCURRENT_PROCESSING=2
+MEDIA_PROCESSING_QUEUE_TIMEOUT=10
 
 IMAGE_OUTPUT_FORMAT=WEBP
 IMAGE_MAX_UPLOAD_MB=15
@@ -139,6 +149,10 @@ IMAGE_AVATAR_SIZE=256
 El Worker requiere además `MEDIA_SIGNING_SECRET` (secret) y `ALLOWED_ORIGIN`
 (por defecto `https://nuvvi.cloud`). Nunca usar variables `VITE_*` para secretos.
 
+**Compatibilidad**: si Dokploy aún conserva `R2_BUCKET_NAME` o `MEDIA_BASE_URL`, el
+backend las acepta como fallback mientras no exista la variable definitiva
+(`R2_BUCKET` y `MEDIA_PRIVATE_BASE_URL` tienen prioridad). Renombrarlas en Dokploy.
+
 ## 6. API e integración
 
 | Método | Ruta | Descripción |
@@ -148,6 +162,7 @@ El Worker requiere además `MEDIA_SIGNING_SECRET` (secret) y `ALLOWED_ORIGIN`
 | GET | `/api/media/assets/{uuid}/file/?variant=&company_id=` | Binario autenticado |
 | GET | `/api/media/assets/{uuid}/url/?variant=&company_id=` | URL firmada (300 s) |
 | DELETE | `/api/media/assets/{uuid}/?company_id=` | Elimina objetos y registro |
+| GET | `/api/inventory/products/{id}/images/{image_id}/url/?variant=&company_id=` | Renovación de URL firmada para Productos |
 | POST | `/api/inventory/products/{id}/images/{image_id}/replace/` | Reemplazo seguro de imagen de producto |
 
 Productos usa `MediaAsset` mediante `ProductImage.asset`; conserva el contrato de API,
@@ -155,16 +170,31 @@ sirve `thumbnail|medium|full` y mantiene imágenes locales heredadas hasta migra
 El reemplazo sube el nuevo contenido, actualiza la misma fila (id/posición/principal) y
 solo entonces elimina el activo anterior, tras el commit.
 
-## 7. Pruebas ejecutadas
+## 7. Límites, concurrencia y logs
+
+* **Uploads**: `MEDIA_MAX_CONCURRENT_PROCESSING=2` acota trabajos Pillow simultáneos por
+  proceso; `MEDIA_PROCESSING_QUEUE_TIMEOUT=10` responde `503` si la cola está saturada.
+* **Tamaño**: middleware `MediaUploadLimitMiddleware` rechaza `413` por `Content-Length`
+  antes de parsear el multipart en los endpoints de media, de modo que un archivo
+  rechazado no llega al manejador temporal. Configurar además el proxy/Dokploy con
+  `client_max_body_size 20m` y el límite de Cloudflare; los aceptados quedan en memoria.
+* **Logs**: el Worker no registra URLs, firmas ni secretos. En Django/Gunicorn usar un
+  `access_log_format` sin query string; en Cloudflare Logpush **no** incluir
+  `ClientRequestURI` con query (`exp`, `sig`) o redactarla. No habilitar logs de cuerpo.
+  Las URLs firmadas tampoco deben incluirse en reportes de errores.
+
+## 8. Pruebas ejecutadas
 
 | Suite | Resultado |
 |---|---|
-| `manage.py test apps.media` | **29 OK** |
-| `manage.py test apps.media apps.inventory.test_products` | **106 OK** (8 skipped) |
-| `manage.py test apps.inventory apps.media` | **136 OK** (15 skipped) |
+| `manage.py test apps.media` | **30 OK** |
+| `manage.py test apps.media apps.inventory.test_products` | **108 OK** (8 skipped) |
+| `manage.py test apps.inventory apps.media` (SQLite) | **138 OK** (15 skipped) |
+| `manage.py test apps.inventory apps.media` (MySQL 8.4.13 en contenedor desechable) | **138 OK** |
 | Worker `node --test` | **11 OK** |
 | `makemigrations --check` | No changes detected |
 | Frontend `npm test` / `npm run build` | 24/24 / OK |
+| `wrangler deploy --dry-run` | Bundle 5.85 KiB, binding `NUVVI_MEDIA` y vars validados |
 
 Cubierto: PNG/JPEG/WebP, alfa, orientación EXIF, metadatos, tamaños, bombas de
 descompresión, límites, compensación ante fallo de R2, R2 con Stubber, HMAC, firma
@@ -172,11 +202,12 @@ inválida, vencida, TTL excesivo, método no permitido, CORS denegado, caché (u
 lectura R2 en dos solicitudes), aislamiento por empresa y mismo tenant, reemplazo y
 eliminación, y ausencia de escritura en disco.
 
-## 8. Pendiente antes de publicar
+## 9. Pendiente antes de publicar
 
-1. Desplegar el Worker y probar el bucket real (no se hace en esta fase).
+1. Desplegar el Worker y probar el bucket real. Bloqueado en este entorno: Wrangler no
+   tiene sesión (`wrangler whoami` = no autenticado) y no hay `CLOUDFLARE_API_TOKEN` ni
+   credenciales R2 locales. No se solicitaron secretos por chat.
 2. Ejecutar `migrate` y `migrate_legacy_media --dry-run` en el entorno autorizado.
-3. Regresión MySQL 8.4.13 (la CLI local no accede al MySQL aislado; se usó SQLite).
-4. Repetir Playwright con backend/frontend levantados y R2 Sandbox/producción.
-5. Verificar logs de Cloudflare/Dokploy sin URLs firmadas ni secretos.
-6. Backup externo y revisión de `autoDeploy` antes de publicar en `main`.
+3. Repetir Playwright con backend/frontend levantados y R2/Worker desplegados.
+4. Verificar logs de Cloudflare/Dokploy sin URLs firmadas ni secretos.
+5. Backup externo y revisión de `autoDeploy` antes de publicar en `main`.

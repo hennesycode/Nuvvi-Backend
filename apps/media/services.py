@@ -227,6 +227,24 @@ def signed_url(asset: MediaAsset, variant: str = "medium", ttl: int | None = Non
     return {"url": url, "expires_at": expires, "variant": variant}
 
 
+def signed_variant_urls(asset: MediaAsset, variants=None) -> dict:
+    """URLs firmadas por variante para consumo directo del navegador."""
+    result = {}
+    for name, data in (asset.variants or {}).items():
+        if variants is not None and name not in variants:
+            continue
+        signed = signed_url(asset, name)
+        if not signed:
+            continue
+        result[name] = {
+            **signed,
+            "width": data.get("width"),
+            "height": data.get("height"),
+            "size": data.get("size"),
+        }
+    return result
+
+
 def delete_company_assets(company) -> int:
     """Limpieza administrativa: elimina todos los activos de una empresa."""
     count = 0

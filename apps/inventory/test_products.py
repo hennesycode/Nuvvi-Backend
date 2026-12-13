@@ -850,6 +850,41 @@ class ProductImageTests(ProductTestBase):
         self.assertNotEqual(before, after)
         self.assertTrue(after.startswith(b"RIFF"))
 
+    @override_settings(
+        MEDIA_PRIVATE_BASE_URL="https://media.nuvvi.test",
+        MEDIA_SIGNING_SECRET="test-signing",
+        MEDIA_URL_TTL_SECONDS=300,
+        MEDIA_URL_MAX_TTL_SECONDS=300,
+    )
+    def test_signed_urls_are_exposed_and_file_redirects_to_cdn(self):
+        product = self.create_product()
+        image_id = self.upload(product, is_primary=True).data["id"]
+        detail = self.client.get(f"/api/inventory/products/{product.pk}/")
+        image = detail.data["images"][0]
+        self.assertIn("urls", image)
+        self.assertIn("full", image["urls"])
+        self.assertTrue(image["urls"]["full"]["url"].startswith("https://media.nuvvi.test/"))
+        self.assertGreater(image["urls"]["full"]["expires_at"], 0)
+
+        listing = self.client.get("/api/inventory/products/")
+        row = next(item for item in listing.data["results"] if item["id"] == product.pk)
+        self.assertIn("thumbnail", row["primary_image_urls"])
+        self.assertTrue(row["primary_image_urls"]["thumbnail"]["url"].startswith("https://media.nuvvi.test/"))
+
+        url_response = self.client.get(
+            f"/api/inventory/products/{product.pk}/images/{image_id}/url/?variant=medium"
+        )
+        self.assertEqual(url_response.status_code, 200)
+        self.assertEqual(url_response.data["variant"], "medium")
+        self.assertTrue(url_response.data["url"].startswith("https://media.nuvvi.test/"))
+
+        file_response = self.client.get(
+            f"/api/inventory/products/{product.pk}/images/{image_id}/file/?variant=thumbnail"
+        )
+        self.assertEqual(file_response.status_code, 302)
+        self.assertTrue(file_response["Location"].startswith("https://media.nuvvi.test/"))
+        self.assertIn("private", file_response["Cache-Control"])
+
     def test_delete_foreign_image_is_not_allowed(self):
         product = self.create_product()
         other_product = self.create_product(name="Otra")

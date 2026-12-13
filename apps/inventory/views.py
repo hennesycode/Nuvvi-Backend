@@ -415,6 +415,13 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
             queryset = queryset.order_by(*mapped, "id")
         else:
             queryset = queryset.order_by("name", "id")
+        queryset = queryset.prefetch_related(
+            Prefetch(
+                "images",
+                queryset=ProductImage.objects.filter(is_primary=True).select_related("asset"),
+                to_attr="_primary_images",
+            )
+        )
         return queryset
 
     def _numeric_param(self, name):
@@ -665,6 +672,25 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
             return Response(status=status.HTTP_204_NO_CONTENT)
 
         return self._write(change)
+
+    @action(detail=True, methods=["get"], url_path=r"images/(?P<image_id>\d+)/url")
+    def image_url(self, request, pk=None, image_id=None):
+        product = self.get_object()
+        image = product.images.filter(pk=image_id).first()
+        if image is None:
+            raise NotFound("La imagen no existe en este producto.")
+        if not image.asset_id:
+            raise NotFound("La imagen no dispone de URL firmada.")
+        variant = (request.query_params.get("variant") or "thumbnail").strip().lower()
+        if variant not in ("thumbnail", "medium", "full"):
+            raise ValidationError({"variant": "Variante no válida."})
+        signed = media_services.signed_url(image.asset, variant)
+        if not signed:
+            return Response(
+                {"detail": "El CDN de imágenes no está configurado."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return Response(signed)
 
     @action(detail=True, methods=["get"], url_path=r"images/(?P<image_id>\d+)/file")
     def image_file(self, request, pk=None, image_id=None):

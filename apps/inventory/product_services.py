@@ -13,7 +13,7 @@ import uuid
 
 from django.core.files.base import ContentFile
 from django.db import transaction
-from django.http import FileResponse, Http404, HttpResponse
+from django.http import FileResponse, Http404, HttpResponse, HttpResponseRedirect
 from PIL import Image, UnidentifiedImageError
 from rest_framework.exceptions import ValidationError
 
@@ -977,6 +977,12 @@ def image_file_response(image, *, thumb=False, variant=None):
     if image.asset_id:
         allowed = {"thumbnail", "medium", "full"}
         chosen = variant if variant in allowed else ("thumbnail" if thumb else "full")
+        signed = media_services.signed_url(image.asset, chosen)
+        if signed:
+            # Con CDN configurado Django solo autoriza; el navegador descarga de Cloudflare.
+            response = HttpResponseRedirect(signed["url"])
+            response["Cache-Control"] = "private, no-store"
+            return response
         data, content_type = media_services.open_variant(
             image.asset, chosen
         )

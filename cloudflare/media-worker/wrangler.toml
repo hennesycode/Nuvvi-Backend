@@ -1,5 +1,5 @@
 name = "nuvvi-media-production"
-main = "src/index.js"
+main = "worker.js"
 compatibility_date = "2026-12-13"
 workers_dev = false
 preview_urls = false
