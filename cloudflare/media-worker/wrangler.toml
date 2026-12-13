@@ -12,6 +12,7 @@ bucket_name = "nuvvi-production"
 # Dominio personalizado versionado junto con el Worker.
 [[routes]]
 pattern = "media.nuvvi.cloud"
+zone_name = "nuvvi.cloud"
 custom_domain = true
 
 [vars]
