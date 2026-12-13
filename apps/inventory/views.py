@@ -4,6 +4,7 @@ from decimal import Decimal
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Min, OuterRef, Prefetch, Q, Subquery, Sum, Case, When, F, DecimalField, ExpressionWrapper
+from django.db.models.functions import Coalesce
 from django.utils.dateparse import parse_date
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
@@ -34,7 +35,15 @@ from .product_serializers import (
 from .serializers import AttributeSerializer, BrandSerializer, CategorySerializer, LocationSerializer, SettingsSerializer, UnitSerializer, WarehouseSerializer
 from .models import StockBalance, StockMovement, StockMovementLine
 from . import stock_services
-from .stock_serializers import StockBalanceSerializer, StockMovementSerializer, StockMovementInputSerializer, StockReversalInputSerializer, StockKardexResponseSerializer
+from .stock_serializers import (
+    StockBalanceSerializer,
+    StockMovementSerializer,
+    StockMovementInputSerializer,
+    StockReversalInputSerializer,
+    StockKardexResponseSerializer,
+    StockTransferSerializer,
+    StockTransferInputSerializer,
+)
 
 logger = logging.getLogger("django")
 
@@ -115,7 +124,9 @@ class StockMovementViewSet(PortalMixin, viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
             return StockMovement.objects.none()
-        qs = StockMovement.objects.filter(company=self.portal()[0]).select_related("reversal_of").prefetch_related(
+        qs = StockMovement.objects.filter(company=self.portal()[0]).select_related(
+            "reversal_of", "source_location", "destination_location"
+        ).prefetch_related(
             Prefetch("lines", queryset=StockMovementLine.objects.select_related("variant__product", "location"))
         )
         line_filters = {}
@@ -244,7 +255,13 @@ class StockKardexView(PortalMixin, APIView):
         base = StockMovementLine.objects.filter(
             movement__company=company, variant_id=variant,
             movement__status__in=[StockMovement.CONFIRMED, StockMovement.REVERSED],
-        ).select_related("movement__reversal_of", "location", "variant")
+        ).select_related(
+            "movement__reversal_of",
+            "movement__source_location",
+            "movement__destination_location",
+            "location",
+            "variant",
+        )
         for param in ("location", "warehouse"):
             value = request.query_params.get(param)
             if value:
@@ -264,8 +281,7 @@ class StockKardexView(PortalMixin, APIView):
         if dates.get("date_from") and dates.get("date_to") and dates["date_from"] > dates["date_to"]:
             raise ValidationError({"date_to": "La fecha final precede a la inicial."})
         signed = Case(
-            When(Q(movement__movement_type=StockMovement.OUT) |
-                 (Q(movement__movement_type=StockMovement.REVERSAL) & ~Q(movement__reversal_of__movement_type=StockMovement.OUT)),
+            When(direction=StockMovementLine.DIRECTION_OUT,
                  then=ExpressionWrapper(-F("quantity"), output_field=DecimalField(max_digits=18, decimal_places=3))),
             default=F("quantity"), output_field=DecimalField(max_digits=18, decimal_places=3),
         )
@@ -310,6 +326,114 @@ class StockKardexView(PortalMixin, APIView):
             "current_balance": format(current, ".3f"),
         })
         return result
+
+
+class StockTransferViewSet(PortalMixin, viewsets.ReadOnlyModelViewSet):
+    """Traslados entre ubicaciones de la misma empresa sobre el libro existente."""
+
+    serializer_class = StockTransferSerializer
+    pagination_class = StockPagination
+    http_method_names = ["get", "post", "head", "options"]
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return StockMovement.objects.none()
+        qs = StockMovement.objects.filter(
+            company=self.portal()[0], movement_type=StockMovement.TRANSFER
+        ).select_related(
+            "source_location__warehouse",
+            "destination_location__warehouse",
+            "reversal_of",
+            "created_by",
+            "confirmed_by",
+        ).prefetch_related(
+            Prefetch("lines", queryset=StockMovementLine.objects.select_related("variant__product", "location"))
+        )
+        for param in ("source", "destination"):
+            value = self.request.query_params.get(param)
+            if value:
+                if not value.isdigit():
+                    raise ValidationError({param: "Debe ser un identificador numérico."})
+                field = "source_location_id" if param == "source" else "destination_location_id"
+                qs = qs.filter(**{field: value})
+        status_value = self.request.query_params.get("status")
+        if status_value:
+            if status_value not in dict(StockMovement.STATUSES):
+                raise ValidationError({"status": "Valor inválido."})
+            qs = qs.filter(status=status_value)
+        search = self.request.query_params.get("search", "").strip()
+        if search:
+            qs = qs.filter(
+                Q(reason__icontains=search)
+                | Q(reference__icontains=search)
+                | Q(observations__icontains=search)
+                | Q(lines__variant__sku__icontains=search)
+                | Q(lines__variant__product__name__icontains=search)
+            ).distinct()
+        for param, lookup in (("date_from", "confirmed_at__date__gte"), ("date_to", "confirmed_at__date__lte")):
+            value = self.request.query_params.get(param)
+            if value:
+                try:
+                    date = parse_date(value)
+                except ValueError:
+                    date = None
+                if date is None:
+                    raise ValidationError({param: "Fecha inválida; usa AAAA-MM-DD."})
+                qs = qs.filter(**{lookup: date})
+        ordering = self.request.query_params.get("ordering", "-id")
+        if ordering not in ("id", "-id", "sequence", "-sequence", "confirmed_at", "-confirmed_at"):
+            raise ValidationError({"ordering": "Orden no permitido."})
+        return qs.order_by(ordering, "id")
+
+    @extend_schema(request=StockTransferInputSerializer, responses={201: StockTransferSerializer})
+    def create(self, request):
+        serializer = StockTransferInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        company, _, _ = self.portal()
+
+        def change():
+            movement = stock_services.create_transfer_draft(
+                company=company, actor=request.user, data=serializer.validated_data
+            )
+            self.audit(movement, "traslado_borrador_creado")
+            return movement
+
+        movement = self._write(change)
+        return Response(self.get_serializer(movement).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["post"])
+    def confirm(self, request, pk=None):
+        original = self.get_object()
+        company, tenant, _ = self.portal()
+        movement = self._write(
+            lambda: stock_services.confirm(
+                company=company,
+                tenant=tenant,
+                movement_id=original.pk,
+                actor=request.user,
+                audit=lambda obj: self.audit(obj, "traslado_confirmado"),
+            )
+        )
+        return Response(self.get_serializer(movement).data)
+
+    @extend_schema(request=StockReversalInputSerializer, responses={201: StockTransferSerializer})
+    @action(detail=True, methods=["post"])
+    def reverse(self, request, pk=None):
+        original = self.get_object()
+        serializer = StockReversalInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        company, tenant, _ = self.portal()
+        movement = self._write(
+            lambda: stock_services.reverse(
+                company=company,
+                tenant=tenant,
+                actor=request.user,
+                movement_id=original.pk,
+                reason=serializer.validated_data["reason"],
+                audit=lambda obj: self.audit(obj, "traslado_revertido"),
+            )
+        )
+        return Response(self.get_serializer(movement).data, status=status.HTTP_201_CREATED)
 
 
 class AuditUnavailable(APIException):
@@ -567,6 +691,14 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
             .prefetch_related("attribute_values__attribute", "attribute_values__value")
             .order_by("position", "id")
         )
+        stock_total = (
+            StockBalance.objects.filter(
+                company=OuterRef("company_id"), variant__product_id=OuterRef("pk")
+            )
+            .values("variant__product_id")
+            .annotate(total=Sum("quantity"))
+            .values("total")
+        )
         return (
             Product.objects.filter(company=company)
             .select_related("category", "brand", "unit")
@@ -577,6 +709,11 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
                 min_final_price_annotated=Min("variants__final_price"),
                 min_cost_annotated=Min("variants__cost"),
                 min_sku_annotated=Min("variants__sku"),
+                total_stock_annotated=Coalesce(
+                    Subquery(stock_total, output_field=DecimalField(max_digits=18, decimal_places=3)),
+                    Decimal("0.000"),
+                    output_field=DecimalField(max_digits=18, decimal_places=3),
+                ),
             )
         )
 

@@ -25,9 +25,12 @@ class StockConcurrencyTests(TransactionTestCase):
         self.variant = ProductVariant.objects.create(company=self.company, product=product, sku="PAR-STOCK", is_default=True)
         warehouse = Warehouse.objects.create(company=self.company, code="MAIN", name="Principal", is_default=True)
         self.location = StorageLocation.objects.create(company=self.company, warehouse=warehouse, code="A", name="A", is_default=True)
+        self.warehouse2 = Warehouse.objects.create(company=self.company, code="POS", name="Mostrador", is_default=False)
+        self.location2 = StorageLocation.objects.create(company=self.company, warehouse=self.warehouse2, code="B", name="B", is_default=True)
         self.client = APIClient()
         self.client.force_authenticate(self.user)
         self.url = "/api/inventory/stock-movements/"
+        self.transfers_url = "/api/inventory/stock-transfers/"
 
     def draft(self, kind, quantity):
         response = self.client.post(self.url, {
@@ -95,3 +98,45 @@ class StockConcurrencyTests(TransactionTestCase):
         self.assertEqual(self.parallel([f"{self.url}{pk}/confirm/"] * 2), [200, 400])
         self.assertEqual(StockBalance.objects.get(company=self.company).quantity, Decimal("5"))
         self.assertEqual(StockMovement.objects.get(pk=pk).sequence, 1)
+
+    def transfer_draft(self, quantity):
+        response = self.client.post(self.transfers_url, {
+            "idempotency_key": str(uuid.uuid4()),
+            "source_location": self.location.pk,
+            "destination_location": self.location2.pk,
+            "reason": "Traslado concurrente",
+            "lines": [{"variant": self.variant.pk, "quantity": quantity}],
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        return response.data["id"]
+
+    def balance_at(self, location):
+        return StockBalance.objects.get(company=self.company, variant=self.variant, location=location).quantity
+
+    def test_parallel_transfers_cannot_overdraw_source(self):
+        initial = self.draft("in", "5")
+        self.assertEqual(self.client.post(f"{self.url}{initial}/confirm/", {}, format="json").status_code, 200)
+        ids = [self.transfer_draft("4.000"), self.transfer_draft("4.000")]
+        self.assertEqual(self.parallel([f"{self.transfers_url}{pk}/confirm/" for pk in ids]), [200, 400])
+        self.assertEqual(self.balance_at(self.location), Decimal("1"))
+        self.assertEqual(self.balance_at(self.location2), Decimal("4"))
+        self.assertEqual(
+            self.balance_at(self.location) + self.balance_at(self.location2), Decimal("5")
+        )
+
+    def test_parallel_confirmation_of_same_transfer_applies_once(self):
+        initial = self.draft("in", "5")
+        self.assertEqual(self.client.post(f"{self.url}{initial}/confirm/", {}, format="json").status_code, 200)
+        transfer = self.transfer_draft("2.000")
+        self.assertEqual(self.parallel([f"{self.transfers_url}{transfer}/confirm/"] * 2), [200, 400])
+        self.assertEqual(self.balance_at(self.location), Decimal("3"))
+        self.assertEqual(self.balance_at(self.location2), Decimal("2"))
+
+    def test_parallel_transfers_create_destination_balance_once(self):
+        initial = self.draft("in", "5")
+        self.assertEqual(self.client.post(f"{self.url}{initial}/confirm/", {}, format="json").status_code, 200)
+        ids = [self.transfer_draft("2.000"), self.transfer_draft("2.000")]
+        self.assertEqual(self.parallel([f"{self.transfers_url}{pk}/confirm/" for pk in ids]), [200, 200])
+        self.assertEqual(self.balance_at(self.location), Decimal("1"))
+        self.assertEqual(self.balance_at(self.location2), Decimal("4"))
+        self.assertEqual(StockBalance.objects.filter(company=self.company, location=self.location2).count(), 1)

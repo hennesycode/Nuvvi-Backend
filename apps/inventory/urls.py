@@ -2,7 +2,7 @@ from django.urls import path
 from rest_framework.routers import DefaultRouter
 
 from .views import AttributeViewSet, BrandViewSet, CatalogsView, CategoryViewSet, InitializeView, LocationViewSet, ProductViewSet, SettingsView, UnitViewSet, ValidationView, WarehouseViewSet
-from .views import StockBalanceViewSet, StockMovementViewSet, StockKardexView
+from .views import StockBalanceViewSet, StockMovementViewSet, StockKardexView, StockTransferViewSet
 
 router = DefaultRouter()
 router.register("categories", CategoryViewSet, basename="inventory-category")
@@ -14,6 +14,7 @@ router.register("units", UnitViewSet, basename="inventory-unit")
 router.register("products", ProductViewSet, basename="inventory-product")
 router.register("stock-balances", StockBalanceViewSet, basename="inventory-stock-balance")
 router.register("stock-movements", StockMovementViewSet, basename="inventory-stock-movement")
+router.register("stock-transfers", StockTransferViewSet, basename="inventory-stock-transfer")
 
 urlpatterns = [
     path("stock-kardex/", StockKardexView.as_view(), name="inventory-stock-kardex"),

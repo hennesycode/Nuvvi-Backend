@@ -755,8 +755,9 @@ class StockMovement(models.Model):
     INITIAL = "initial"
     IN = "in"
     OUT = "out"
+    TRANSFER = "transfer"
     REVERSAL = "reversal"
-    TYPES = [(INITIAL, "Saldo inicial"), (IN, "Entrada"), (OUT, "Salida"), (REVERSAL, "Reversión")]
+    TYPES = [(INITIAL, "Saldo inicial"), (IN, "Entrada"), (OUT, "Salida"), (TRANSFER, "Traslado"), (REVERSAL, "Reversión")]
     DRAFT = "draft"
     CONFIRMED = "confirmed"
     REVERSED = "reversed"
@@ -770,6 +771,12 @@ class StockMovement(models.Model):
     observations = models.TextField(blank=True, default="")
     idempotency_key = models.UUIDField(null=True, blank=True)
     payload_hash = models.CharField(max_length=64, blank=True, default="")
+    source_location = models.ForeignKey(
+        StorageLocation, on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
+    destination_location = models.ForeignKey(
+        StorageLocation, on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
     reversal_of = models.OneToOneField("self", on_delete=models.PROTECT, null=True, blank=True, related_name="reversal")
     created_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, related_name="+")
     confirmed_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
@@ -782,15 +789,45 @@ class StockMovement(models.Model):
         constraints = [
             models.UniqueConstraint(fields=["company", "sequence"], name="inv_move_company_sequence"),
             models.UniqueConstraint(fields=["company", "idempotency_key"], name="inv_move_company_idempotency"),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        movement_type="transfer",
+                        source_location__isnull=False,
+                        destination_location__isnull=False,
+                    )
+                    & ~Q(source_location=models.F("destination_location"))
+                )
+                | (
+                    ~Q(movement_type="transfer")
+                    & Q(source_location__isnull=True, destination_location__isnull=True)
+                ),
+                name="inv_transfer_locations",
+            ),
         ]
 
+    def clean(self):
+        if self.movement_type == self.TRANSFER:
+            if not self.source_location_id or not self.destination_location_id:
+                raise ValidationError({"source_location": "El traslado requiere origen y destino."})
+            if self.source_location_id == self.destination_location_id:
+                raise ValidationError({"destination_location": "El destino debe ser distinto del origen."})
+            if (
+                self.source_location.company_id != self.company_id
+                or self.destination_location.company_id != self.company_id
+            ):
+                raise ValidationError({"source_location": "Las ubicaciones pertenecen a otra empresa."})
+        elif self.source_location_id or self.destination_location_id:
+            raise ValidationError({"source_location": "Solo los traslados tienen origen y destino."})
+
     def save(self, *args, **kwargs):
+        self.clean()
         if self.reversal_of_id and (self.reversal_of.company_id != self.company_id or self.movement_type != self.REVERSAL):
             raise ValidationError({"reversal_of": "La reversión debe pertenecer a la misma empresa."})
         if self.pk:
             old = type(self).objects.get(pk=self.pk)
             if old.status != self.DRAFT:
-                immutable = ("company_id", "sequence", "movement_type", "reason", "reference", "observations", "idempotency_key", "payload_hash", "reversal_of_id", "created_by_id", "confirmed_by_id", "confirmed_at")
+                immutable = ("company_id", "sequence", "movement_type", "reason", "reference", "observations", "idempotency_key", "payload_hash", "source_location_id", "destination_location_id", "reversal_of_id", "created_by_id", "confirmed_by_id", "confirmed_at")
                 if any(getattr(old, name) != getattr(self, name) for name in immutable) or not (
                     old.status == self.status or (old.status == self.CONFIRMED and self.status == self.REVERSED)
                 ):
@@ -805,10 +842,14 @@ class StockMovement(models.Model):
 
 class StockMovementLine(models.Model):
     objects = StockProtectedQuerySet.as_manager()
+    DIRECTION_OUT = "out"
+    DIRECTION_IN = "in"
+    DIRECTIONS = [(DIRECTION_OUT, "Salida"), (DIRECTION_IN, "Entrada")]
     company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="+")
     movement = models.ForeignKey(StockMovement, on_delete=models.PROTECT, related_name="lines")
     variant = models.ForeignKey(ProductVariant, on_delete=models.PROTECT, related_name="stock_movement_lines")
     location = models.ForeignKey(StorageLocation, on_delete=models.PROTECT, related_name="stock_movement_lines")
+    direction = models.CharField(max_length=3, choices=DIRECTIONS, default=DIRECTION_IN)
     quantity = models.DecimalField(max_digits=18, decimal_places=3)
     balance_before = models.DecimalField(max_digits=18, decimal_places=3, null=True, blank=True)
     balance_after = models.DecimalField(max_digits=18, decimal_places=3, null=True, blank=True)
@@ -826,6 +867,15 @@ class StockMovementLine(models.Model):
                 raise ValidationError({"company": "El movimiento pertenece a otra empresa."})
             domain.ensure_same_company(self.movement.company_id, self.variant, field="variant", message="Variante de otra empresa.")
             domain.ensure_same_company(self.movement.company_id, self.location, field="location", message="Ubicación de otra empresa.")
+            movement = self.movement
+            if movement.movement_type == StockMovement.TRANSFER:
+                expected = movement.source_location_id if self.direction == self.DIRECTION_OUT else movement.destination_location_id
+                if self.location_id != expected:
+                    raise ValidationError({"location": "La ubicación no corresponde al origen/destino del traslado."})
+            elif movement.movement_type != StockMovement.REVERSAL:
+                expected = self.DIRECTION_OUT if movement.movement_type == StockMovement.OUT else self.DIRECTION_IN
+                if self.direction != expected:
+                    raise ValidationError({"direction": "La dirección no corresponde al tipo de movimiento."})
         if self.quantity <= 0:
             raise ValidationError({"quantity": "La cantidad debe ser positiva."})
 

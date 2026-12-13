@@ -171,12 +171,13 @@ class ProductListSerializer(serializers.ModelSerializer):
     margin_percent = serializers.SerializerMethodField()
     primary_image_id = serializers.SerializerMethodField()
     primary_image_urls = serializers.SerializerMethodField()
+    total_stock = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
         fields = [
             "id", "name", "sku", "category_name", "brand_name", "unit_name",
-            "product_type", "has_variants", "variant_count", "cost", "base_price",
+            "product_type", "has_variants", "variant_count", "total_stock", "cost", "base_price",
             "final_price", "margin_percent", "is_active", "primary_image_id", "updated_at",
             "primary_image_urls",
         ]
@@ -250,6 +251,9 @@ class ProductListSerializer(serializers.ModelSerializer):
             return {}
         return media_services.signed_variant_urls(image.asset, {"thumbnail"})
 
+    def get_total_stock(self, obj) -> str:
+        return format(getattr(obj, "total_stock_annotated", 0) or 0, ".3f")
+
 
 class ProductDetailSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source="category.name", read_only=True, default="")
@@ -265,6 +269,7 @@ class ProductDetailSerializer(serializers.ModelSerializer):
     has_variants = serializers.SerializerMethodField()
     primary_image_id = serializers.SerializerMethodField()
     price_summary = serializers.SerializerMethodField()
+    total_stock = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
@@ -272,7 +277,7 @@ class ProductDetailSerializer(serializers.ModelSerializer):
             "id", "name", "description", "commercial_reference", "model_name",
             "category", "category_name", "brand", "brand_name", "unit", "unit_name",
             "identification_standard_id", "identification_standard_name", "product_type",
-            "tax_behavior", "is_active", "sku", "variant_count", "has_variants",
+            "tax_behavior", "is_active", "sku", "variant_count", "has_variants", "total_stock",
             "attributes", "taxes", "variants", "images", "stock_policy",
             "primary_image_id", "price_summary", "created_at", "updated_at",
         ]
@@ -300,6 +305,9 @@ class ProductDetailSerializer(serializers.ModelSerializer):
             if image.is_primary:
                 return image.pk
         return None
+
+    def get_total_stock(self, obj) -> str:
+        return format(getattr(obj, "total_stock_annotated", 0) or 0, ".3f")
 
     def get_price_summary(self, obj) -> dict:
         summary = product_services.ProductQ.price_summary(obj)
