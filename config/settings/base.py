@@ -42,6 +42,7 @@ INSTALLED_APPS = [
     "apps.dian",
     "apps.companies",
     "apps.billing",
+    "apps.contacts",
     "apps.audit",
     "apps.core",
 ]
