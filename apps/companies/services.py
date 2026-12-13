@@ -855,7 +855,7 @@ class CompanyApplicationService:
         if access_fields_present:
             self._update_company_access_user(company, data)
 
-        write_audit_log(request=self.request, action="empresa_actualizada_proveedor" if provider_fields_changed else "empresa_actualizada_localmente", entity="Company", entity_id=company.id, status=AuditLog.STATUS_SUCCESS, message="Empresa actualizada en NUVVI y el proveedor." if provider_fields_changed else "Información complementaria de la empresa actualizada en NUVVI.", metadata={"previous": previous, "current": payload, "provider_sync": provider_fields_changed})
+        write_audit_log(request=self.request, tenant=company.tenant, action="empresa_actualizada_proveedor" if provider_fields_changed else "empresa_actualizada_localmente", entity="Company", entity_id=company.id, status=AuditLog.STATUS_SUCCESS, message="Empresa actualizada en NUVVI y el proveedor." if provider_fields_changed else "Información complementaria de la empresa actualizada en NUVVI.", metadata={"previous": previous, "current": payload, "provider_sync": provider_fields_changed})
         return company
 
     def _update_company_access_user(self, company, data):
@@ -896,6 +896,7 @@ class CompanyApplicationService:
                 )
             write_audit_log(
                 request=self.request,
+                tenant=company.tenant,
                 action="usuario_acceso_cliente_creado",
                 entity="accounts.User",
                 entity_id=owner.id,
@@ -927,6 +928,7 @@ class CompanyApplicationService:
             TenantUser.objects.filter(tenant=company.tenant, user=owner).update(is_active=owner.is_active)
         write_audit_log(
             request=self.request,
+            tenant=company.tenant,
             action="usuario_acceso_cliente_actualizado",
             entity="accounts.User",
             entity_id=owner.id,

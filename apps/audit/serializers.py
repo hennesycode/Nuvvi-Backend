@@ -22,3 +22,30 @@ class AuditLogSerializer(serializers.ModelSerializer):
 
     def get_created_at_colombia(self, obj):
         return timezone.localtime(obj.created_at).strftime("%d/%m/%Y %I:%M:%S %p")
+
+
+class PortalAuditLogSerializer(serializers.ModelSerializer):
+    """Sanitized activity serializer for company portal users (no internal IPs/paths/stacktraces)."""
+
+    actor_name = serializers.CharField(source="actor.full_name", read_only=True)
+    actor_email = serializers.EmailField(source="actor.email", read_only=True)
+    status_label = serializers.CharField(source="get_status_display", read_only=True)
+    created_at_colombia = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AuditLog
+        fields = [
+            "id",
+            "action",
+            "entity",
+            "status",
+            "status_label",
+            "message",
+            "created_at",
+            "created_at_colombia",
+            "actor_name",
+            "actor_email",
+        ]
+
+    def get_created_at_colombia(self, obj):
+        return timezone.localtime(obj.created_at).strftime("%d/%m/%Y %I:%M:%S %p")

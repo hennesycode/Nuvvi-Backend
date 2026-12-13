@@ -324,10 +324,15 @@ class PortalContextView(APIView):
             })
 
         requested_company_id = request.query_params.get("company_id")
-        active_company = next(
-            (c for c in companies if c["id"] == requested_company_id),
-            companies[0] if companies else None,
-        )
+        if requested_company_id:
+            active_company = next((c for c in companies if c["id"] == requested_company_id), None)
+            if active_company is None:
+                return Response(
+                    {"detail": "No tienes autorización para acceder a esta empresa."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+        else:
+            active_company = companies[0] if companies else None
 
         subscription_data = None
         if active_company and active_company["tenant_id"]:
