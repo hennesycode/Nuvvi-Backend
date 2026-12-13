@@ -43,6 +43,7 @@ INSTALLED_APPS = [
     "apps.companies",
     "apps.billing",
     "apps.contacts",
+    "apps.inventory",
     "apps.audit",
     "apps.core",
 ]
