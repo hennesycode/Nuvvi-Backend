@@ -151,3 +151,116 @@ Las listas usan `count`, `next`, `previous` y `results`; aceptan `page`,
 `page_size` (máximo 100), `search` por nombre e `is_active`. La inicialización
 no reactiva registros desactivados y devuelve `created.warnings` cuando falta
 una unidad predeterminada; en ese caso `initialized_at` permanece vacío.
+
+## Productos, variantes y precios (Fase 03.3.2)
+
+Cada producto, variante, impuesto, imagen, histórico y política pertenece a una
+**empresa**. Las referencias (categoría, marca, unidad, atributo, valor,
+almacén, ubicación y producto de la variante) se validan por empresa en el
+servicio y en la base (MySQL).
+
+### Reglas de dominio y servicios
+
+- **SKU único por empresa** entre todas las variantes (activas o no). El SKU
+  manual se normaliza a mayúsculas y cumple `[A-Z0-9][A-Z0-9._-]{0,59}`. La
+  generación automática usa `InventorySettings.sku_prefix` y
+  `sku_next_number`, en formato `PREFIX-000001`.
+- **Concurrencia de SKU:** la escritura bloquea la fila `Tenant` y luego
+  `InventorySettings` (`select_for_update`); incrementar el consecutivo y crear
+  la variante ocurre en la misma transacción, por lo que dos solicitudes
+  simultáneas no repiten SKU ni números.
+- **Combinaciones:** `combination_key` es la lista ordenada de IDs de valores
+  (`10-12`) y es única por producto. Un producto simple tiene exactamente una
+  variante interna (`is_default=True`, clave vacía); uno con variantes exige un
+  valor por cada atributo declarado y no admite variante predeterminada.
+- **Código de barras:** opcional, `[A-Za-z0-9._-]{4,64}` y único por empresa
+  cuando no está vacío. La comparación es insensible a mayúsculas para que
+  SQLite y la colación `utf8mb4_0900_ai_ci` de MySQL se comporten igual.
+- **Precios:** `Decimal` y `ROUND_HALF_UP` a 4 decimales. `base_price`,
+  `final_price = base*(1+Σrate/100)+Σfixed`, `tax_amount = final-base` y
+  `margin_percent = (base-cost)/base*100`. Los modos son directo (con o sin
+  impuesto incluido), recargo (`base=cost*(1+markup/100)`) y margen
+  (`base=cost/(1-margin/100)`, margen estrictamente menor a 100). Al cambiar
+  impuestos se recalculan todas las variantes y se registra histórico.
+- **Impuestos:** `taxed` admite impuestos; `exempt` y `excluded` exigen lista
+  vacía (al cambiar el comportamiento se limpian y se recalcula). La tarifa y el
+  valor fijo los define el payload; de MATIAS solo se leen `id`, `code` y
+  `name_taxe` del catálogo sincronizado, sin llamadas de red durante la
+  escritura.
+- **Costos:** visibles para `owner`, `admin`, `warehouse` y `accountant`;
+  ocultos (`null`) para `readonly`, `cashier` y `developer`. La escritura de
+  productos exige rol de gestión de inventario.
+- **Stock:** solo `min_stock`, `max_stock`, `reorder_point`, almacén/ubicación
+  preferidos. Lotes, series y vencimiento se rechazan (`400`) hasta una fase
+  posterior; el stock no es editable en producto ni variante.
+- **Imágenes:** máximo 8 por producto y 8 MB por archivo; JPEG/PNG/WebP
+  verificados con Pillow, re-codificados a WebP sin metadatos (máx. 1600 px) y
+  miniatura de 320 px. Se guarda checksum SHA-256. Una sola imagen principal por
+  producto (transacción). `ProductImage.delete()` programa el borrado de los
+  archivos con `transaction.on_commit`, nunca antes del commit.
+- **Archivos:** no se expone URL pública. `GET
+  /api/inventory/products/{id}/images/{image_id}/file/` exige autenticación,
+  resuelve la imagen dentro de la empresa activa y responde `FileResponse`
+  privado (`Cache-Control: private, no-store`).
+- **Auditoría:** creación, actualización, cambio de estado, duplicación y
+  operaciones de imágenes registran `AuditLog`. Si `write_audit_log` devuelve
+  `None`, la transacción se revierte y la API responde `503`.
+
+### Migración `0006_products_mysql_integrity`
+
+Solo MySQL/InnoDB (MariaDB se rechaza de forma explícita). Añade:
+
+- columnas generadas `STORED` + índice único para código de barras no vacío
+  (`company_id`, `_inv_barcode_key`), variante predeterminada única
+  (`_inv_default_product`) e imagen principal única (`_inv_primary_product`);
+- índices únicos `(company_id, id)` en producto, variante, marca y atributo,
+  necesarios como destino de las claves compuestas;
+- claves foráneas compuestas `(company_id, ...)` para producto→categoría,
+  marca y unidad; uso→producto y atributo; variante→producto; valor de
+  atributo→variante y atributo; impuesto→producto; imagen→producto;
+  histórico→producto y variante; política→producto, almacén y ubicación.
+
+**Antes de desplegar 0006**, verificar que no existan datos que violen las
+nuevas restricciones (la migración falla y no reasigna datos):
+
+```sql
+SELECT p.id, p.company_id, p.category_id, p.brand_id, p.unit_id
+FROM inventory_product p
+LEFT JOIN inventory_product_category c ON c.id = p.category_id
+LEFT JOIN inventory_product_brand b ON b.id = p.brand_id
+LEFT JOIN inventory_unit u ON u.id = p.unit_id
+WHERE (c.id IS NOT NULL AND c.company_id <> p.company_id)
+   OR (b.id IS NOT NULL AND b.company_id <> p.company_id)
+   OR (u.id IS NOT NULL AND u.company_id <> p.company_id);
+
+SELECT company_id, sku, COUNT(*) FROM inventory_product_variant
+GROUP BY company_id, sku HAVING COUNT(*) > 1;
+SELECT company_id, barcode, COUNT(*) FROM inventory_product_variant
+WHERE barcode <> '' GROUP BY company_id, barcode HAVING COUNT(*) > 1;
+SELECT product_id, COUNT(*) FROM inventory_product_variant
+WHERE is_default GROUP BY product_id HAVING COUNT(*) > 1;
+SELECT product_id, COUNT(*) FROM inventory_product_image
+WHERE is_primary GROUP BY product_id HAVING COUNT(*) > 1;
+SELECT v.id, v.company_id, v.product_id FROM inventory_product_variant v
+JOIN inventory_product p ON p.id = v.product_id WHERE v.company_id <> p.company_id;
+```
+
+La migración es reversible (`migrate inventory 0005`); se validó en MySQL 8.4
+desde base vacía, reversión y reaplicación. En SQLite se omite por completo: no
+admite añadir restricciones con `ALTER TABLE` y su protección equivalente es la
+capa de dominio/servicio.
+
+### Limitaciones conocidas de esta fase
+
+- SQLite no aplica las claves compuestas ni las columnas generadas; las pruebas
+  de base de datos de esta fase se ejecutan en MySQL.
+- La colación de MySQL hace que el código de barras y el SKU (normalizado)
+  comparen sin distinguir mayúsculas; la API replica esa semántica.
+- Si falla la auditoría después de escrituras de imagen, la fila se revierte,
+  pero los archivos recién guardados pueden quedar huérfanos en el
+  almacenamiento; su limpieza es una tarea operativa pendiente.
+- La duplicación no copia archivos de imagen ni bodegas/lotes (no existen aún);
+  genera SKU nuevos y deja el producto duplicado inactivo.
+- La eliminación de una variante con histórico arrastra su histórico
+  (`CASCADE`); no se conserva para ventas ya emitidas porque aún no existe el
+  módulo de documentos.

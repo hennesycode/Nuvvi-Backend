@@ -32,6 +32,23 @@ def fetch_inventory_catalogs(environment):
     return result
 
 
+def synced_catalogs(environment):
+    """Catálogos ya sincronizados, **sin** llamadas de red a MATIAS.
+
+    Se usa en escrituras de productos/impuestos para no bloquear la operación ni
+    consumir cuota del proveedor: si el catálogo no está sincronizado se devuelve
+    una lista vacía y la API conserva los datos recibidos.
+    """
+    if environment not in dict(MatiasConnection.ENVIRONMENT_CHOICES):
+        return {key: [] for key in INVENTORY_CATALOGS}
+    connection = get_connection(environment)
+    result = {}
+    for key, endpoint in INVENTORY_CATALOGS.items():
+        sync = connection.catalog_syncs.filter(endpoint=endpoint).first()
+        result[key] = sync.catalog_data if sync and sync.catalog_data else []
+    return result
+
+
 def unit_identity(item):
     """Extrae (id, code, name) de un registro del catálogo de unidades de medida."""
     unit_id = str(item.get("id") or item.get("value") or "")
@@ -49,3 +66,36 @@ def find_unit(catalog, matias_unit_id):
 
 def identification_identity(item):
     return str(item.get("id") or item.get("value") or ""), str(item.get("name") or item.get("description") or item.get("code") or "")
+
+
+def tax_identity(item):
+    """Extrae (id, code, name) del catálogo `/taxes` de MATIAS.
+
+    El catálogo oficial expone ``id``, ``code`` y ``name_taxe`` y **no** incluye la
+    tarifa: la tarifa la define el payload validado de NUVVI.
+    """
+    tax_id = str(item.get("id") or item.get("value") or "")
+    code = str(item.get("code") or item.get("tax_code") or "")
+    name = str(
+        item.get("name_taxe")
+        or item.get("name")
+        or item.get("description")
+        or item.get("label")
+        or code
+        or tax_id
+    )
+    return tax_id, code, name
+
+
+def find_tax(catalog, tax_id):
+    for item in catalog or []:
+        if tax_identity(item)[0] == str(tax_id):
+            return tax_identity(item)
+    return None
+
+
+def find_identification(catalog, identification_id):
+    for item in catalog or []:
+        if identification_identity(item)[0] == str(identification_id):
+            return identification_identity(item)
+    return None

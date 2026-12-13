@@ -1,9 +1,9 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import Count, Min, OuterRef, Prefetch, Q, Subquery
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import APIException, ValidationError
+from rest_framework.exceptions import APIException, MethodNotAllowed, NotFound, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
@@ -13,8 +13,17 @@ from apps.audit.models import AuditLog
 from apps.audit.services import write_audit_log
 from apps.tenants.models import Tenant
 from apps.tenants.portal_access import INVENTORY_MANAGE_ROLES, resolve_portal_company
-from . import catalogs, services
+from . import catalogs, product_domain, product_services, services
 from .models import InventorySettings, InventoryUnit, ProductAttribute, ProductBrand, ProductCategory, StorageLocation, Warehouse
+from .models import Product, ProductImage, ProductVariant
+from .product_serializers import (
+    PriceHistorySerializer,
+    ProductDetailSerializer,
+    ProductImageSerializer,
+    ProductImageUploadSerializer,
+    ProductListSerializer,
+    ProductWriteSerializer,
+)
 from .serializers import AttributeSerializer, BrandSerializer, CategorySerializer, LocationSerializer, SettingsSerializer, UnitSerializer, WarehouseSerializer
 
 
@@ -23,15 +32,37 @@ class PortalMixin:
 
     def portal(self):
         if not hasattr(self, "_portal"):
+            allowed_roles = None
+            if (
+                self.request.method not in ("GET", "HEAD", "OPTIONS")
+                and self.requires_manage_role()
+            ):
+                allowed_roles = INVENTORY_MANAGE_ROLES
             self._portal = resolve_portal_company(
-                self.request, allowed_roles=INVENTORY_MANAGE_ROLES if self.request.method not in ("GET", "HEAD", "OPTIONS") else None,
+                self.request,
+                allowed_roles=allowed_roles,
                 require_explicit=True,
             )
         return self._portal
 
+    def requires_manage_role(self):
+        """Las escrituras de inventario exigen un rol de gestión."""
+        return True
+
     def context(self):
         company, tenant, _ = self.portal()
         return {"request": self.request, "tenant": tenant, "company": company, "environment": company.environment}
+
+    def current_role(self):
+        return self.portal()[2]
+
+    def show_costs(self):
+        return product_domain.allowed_roles_can_view_costs(self.current_role())
+
+    def get_serializer_context(self):
+        context = self.context()
+        context["show_costs"] = self.show_costs()
+        return context
 
     def audit(self, obj, verb, details=None):
         company, tenant, _ = self.portal()
@@ -41,6 +72,19 @@ class PortalMixin:
                                 metadata={"company_id": str(company.pk), **(details or {})})
         if entry is None:
             raise AuditUnavailable()
+
+    def _write(self, callback):
+        _, tenant, _ = self.portal()
+        try:
+            with transaction.atomic():
+                Tenant.objects.select_for_update().get(pk=tenant.pk)
+                return callback()
+        except DjangoValidationError as exc:
+            # Invariantes de dominio (models.clean) también protegen escrituras que
+            # no pasan por las validaciones de campo del serializador.
+            raise ValidationError(exc.message_dict if hasattr(exc, "message_dict") else exc.messages)
+        except IntegrityError:
+            raise ValidationError({"detail": "Ya existe un registro con esos datos."})
 
 
 class AuditUnavailable(APIException):
@@ -69,22 +113,6 @@ class InventoryViewSet(PortalMixin, viewsets.ModelViewSet):
         if search:
             qs = qs.filter(Q(name__icontains=search))
         return qs
-
-    def get_serializer_context(self):
-        return self.context()
-
-    def _write(self, callback):
-        _, tenant, _ = self.portal()
-        try:
-            with transaction.atomic():
-                Tenant.objects.select_for_update().get(pk=tenant.pk)
-                return callback()
-        except DjangoValidationError as exc:
-            # Invariantes de dominio (models.clean) también protegen escrituras que
-            # no pasan por las validaciones de campo del serializador.
-            raise ValidationError(exc.message_dict if hasattr(exc, "message_dict") else exc.messages)
-        except IntegrityError:
-            raise ValidationError({"detail": "Ya existe un registro con esos datos."})
 
     def create(self, request, *args, **kwargs):
         return self._write(lambda: super(InventoryViewSet, self).create(request, *args, **kwargs))
@@ -258,3 +286,333 @@ class ValidationView(PortalMixin, APIView):
             warehouse=warehouse,
         )
         return Response(result)
+
+
+class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
+    """Productos, variantes, precios, imágenes y política de stock (Fase 03.3.2)."""
+
+    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
+    pagination_class = InventoryPagination
+    # Los filtros y el ordenamiento se implementan explícitamente en
+    # ``get_queryset`` para traducir ``final_price``/``cost``/``sku`` a
+    # anotaciones sobre las variantes.
+    filter_backends = []
+    lookup_value_regex = r"\d+"
+    ordering_fields = {
+        "name": "name",
+        "-name": "-name",
+        "created_at": "created_at",
+        "-created_at": "-created_at",
+        "updated_at": "updated_at",
+        "-updated_at": "-updated_at",
+        "final_price": "min_final_price_annotated",
+        "-final_price": "-min_final_price_annotated",
+        "cost": "min_cost_annotated",
+        "-cost": "-min_cost_annotated",
+        "sku": "min_sku_annotated",
+        "-sku": "-min_sku_annotated",
+    }
+
+    MANAGED_ACTIONS = {
+        "create", "update", "partial_update", "destroy", "toggle_active", "duplicate",
+        "upload_image", "delete_image",
+    }
+
+    def requires_manage_role(self):
+        return getattr(self, "action", None) in self.MANAGED_ACTIONS
+
+    # ------------------------------------------------------------------ querysets
+    def _base_queryset(self):
+        company = self.portal()[0]
+        primary_image = ProductImage.objects.filter(
+            product=OuterRef("pk"), is_primary=True
+        ).values("id")[:1]
+        variants = (
+            ProductVariant.objects.select_related("product")
+            .prefetch_related("attribute_values__attribute", "attribute_values__value")
+            .order_by("position", "id")
+        )
+        return (
+            Product.objects.filter(company=company)
+            .select_related("category", "brand", "unit")
+            .prefetch_related(Prefetch("variants", queryset=variants))
+            .annotate(
+                primary_image_annotated=Subquery(primary_image),
+                variant_count_annotated=Count("variants", distinct=True),
+                min_final_price_annotated=Min("variants__final_price"),
+                min_cost_annotated=Min("variants__cost"),
+                min_sku_annotated=Min("variants__sku"),
+            )
+        )
+
+    def get_queryset(self):
+        queryset = self._base_queryset()
+        action = getattr(self, "action", None)
+        if action not in (None, "list"):
+            queryset = queryset.prefetch_related(
+                "taxes", "images", "attribute_usages__attribute", "stock_policy"
+            )
+        if action != "list":
+            return queryset
+
+        params = self.request.query_params
+        search = (params.get("search") or "").strip()
+        if search:
+            queryset = queryset.filter(
+                Q(name__icontains=search)
+                | Q(commercial_reference__icontains=search)
+                | Q(model_name__icontains=search)
+                | Q(variants__sku__icontains=search)
+                | Q(variants__barcode__icontains=search)
+            ).distinct()
+
+        for field, lookup in (("category", "category_id"), ("brand", "brand_id"), ("unit", "unit_id")):
+            value = self._numeric_param(field)
+            if value is not None:
+                queryset = queryset.filter(**{lookup: value})
+
+        product_type = (params.get("product_type") or "").strip()
+        if product_type:
+            if product_type not in dict(Product.TYPE_CHOICES):
+                raise ValidationError({"product_type": "El tipo de producto no es válido."})
+            queryset = queryset.filter(product_type=product_type)
+
+        has_variants = (params.get("has_variants") or "").strip().lower()
+        if has_variants:
+            if has_variants not in ("true", "false", "1", "0"):
+                raise ValidationError({"has_variants": "Usa true o false."})
+            queryset = queryset.filter(
+                product_type=Product.TYPE_VARIANT
+                if has_variants in ("true", "1")
+                else Product.TYPE_SIMPLE
+            )
+
+        is_active = (params.get("is_active") or "").strip().lower()
+        if is_active:
+            if is_active not in ("true", "false", "1", "0"):
+                raise ValidationError({"is_active": "Usa true o false."})
+            queryset = queryset.filter(is_active=is_active in ("true", "1"))
+
+        ordering = [part.strip() for part in (params.get("ordering") or "").split(",") if part.strip()]
+        if ordering:
+            mapped = []
+            for part in ordering:
+                if part not in self.ordering_fields:
+                    raise ValidationError(
+                        {
+                            "ordering": "Orden permitido: " + ", ".join(sorted(self.ordering_fields)) + "."
+                        }
+                    )
+                mapped.append(self.ordering_fields[part])
+            queryset = queryset.order_by(*mapped, "id")
+        else:
+            queryset = queryset.order_by("name", "id")
+        return queryset
+
+    def _numeric_param(self, name):
+        raw = (self.request.query_params.get(name) or "").strip()
+        if not raw:
+            return None
+        try:
+            return int(raw)
+        except ValueError:
+            raise ValidationError({name: "Debe ser un identificador numérico."})
+
+    def get_serializer_class(self):
+        if getattr(self, "action", None) == "list":
+            return ProductListSerializer
+        return ProductDetailSerializer
+
+    @staticmethod
+    def _fresh(product):
+        """Descarta las relaciones precargadas antes de serializar tras una mutación."""
+        product.refresh_from_db()
+        product._prefetched_objects_cache = {}
+        return product
+
+    # ------------------------------------------------------------------ CRUD
+    def create(self, request, *args, **kwargs):
+        def change():
+            serializer = ProductWriteSerializer(
+                data=request.data, context=self.get_serializer_context()
+            )
+            serializer.is_valid(raise_exception=True)
+            product = product_services.ProductWriteService().create_product(
+                company=self.portal()[0],
+                actor=request.user,
+                data=serializer.validated_data,
+            )
+            self.audit(
+                product,
+                "producto_creado",
+                {"variant_count": product.variants.count(), "fields": sorted(serializer.validated_data)},
+            )
+            return Response(
+                ProductDetailSerializer(product, context=self.get_serializer_context()).data,
+                status=status.HTTP_201_CREATED,
+            )
+
+        return self._write(change)
+
+    def update(self, request, *args, **kwargs):
+        def change():
+            product = self.get_object()
+            serializer = ProductWriteSerializer(
+                instance=product,
+                data=request.data,
+                partial=True,
+                context=self.get_serializer_context(),
+            )
+            serializer.is_valid(raise_exception=True)
+            product = product_services.ProductWriteService().update_product(
+                product=product, actor=request.user, data=serializer.validated_data
+            )
+            product = self._fresh(product)
+            self.audit(
+                product,
+                "producto_actualizado",
+                {"fields": sorted(serializer.validated_data.keys())},
+            )
+            return Response(
+                ProductDetailSerializer(product, context=self.get_serializer_context()).data
+            )
+
+        return self._write(change)
+
+    def destroy(self, request, *args, **kwargs):
+        raise MethodNotAllowed("DELETE", detail="Los productos no se eliminan; desactívalos.")
+
+    # ------------------------------------------------------------------ actions
+    @action(detail=True, methods=["post"], url_path="toggle-active")
+    def toggle_active(self, request, pk=None):
+        def change():
+            product = self.get_object()
+            blocker = (
+                product.deactivation_blocker() if product.is_active else product.activation_blocker()
+            )
+            if blocker:
+                raise ValidationError({"detail": blocker})
+            product.is_active = not product.is_active
+            product.save(update_fields=["is_active", "updated_at"])
+            product = self._fresh(product)
+            self.audit(product, "producto_estado", {"is_active": product.is_active})
+            return Response(
+                ProductDetailSerializer(product, context=self.get_serializer_context()).data
+            )
+
+        return self._write(change)
+
+    @action(detail=True, methods=["post"], url_path="duplicate")
+    def duplicate(self, request, pk=None):
+        def change():
+            product = self.get_object()
+            clone = product_services.ProductWriteService().duplicate_product(
+                product=product, actor=request.user
+            )
+            self.audit(clone, "producto_duplicado", {"source_product_id": product.pk})
+            return Response(
+                ProductDetailSerializer(clone, context=self.get_serializer_context()).data,
+                status=status.HTTP_201_CREATED,
+            )
+
+        return self._write(change)
+
+    @action(detail=True, methods=["get"], url_path="price-history")
+    def price_history(self, request, pk=None):
+        product = self.get_object()
+        queryset = product.price_history.select_related("variant").order_by("-created_at", "-id")
+        variant_id = self._numeric_param("variant")
+        if variant_id is not None:
+            queryset = queryset.filter(variant_id=variant_id)
+        rows = list(queryset)
+        return Response(
+            {
+                "count": len(rows),
+                "results": PriceHistorySerializer(
+                    rows, many=True, context=self.get_serializer_context()
+                ).data,
+            }
+        )
+
+    @action(detail=False, methods=["get"], url_path="stats")
+    def stats(self, request):
+        return Response(product_services.ProductQ.stats(self.portal()[0]))
+
+    @action(detail=False, methods=["get"], url_path="validate")
+    def validate_field(self, request):
+        exclude = (request.query_params.get("exclude") or "").strip()
+        exclude_id = None
+        if exclude:
+            try:
+                exclude_id = int(exclude)
+            except ValueError:
+                raise ValidationError({"exclude": "El identificador a excluir no es válido."})
+        return Response(
+            product_services.check_field_availability(
+                company=self.portal()[0],
+                field=(request.query_params.get("field") or "").strip(),
+                value=request.query_params.get("value") or "",
+                exclude_variant_id=exclude_id,
+            )
+        )
+
+    @action(detail=False, methods=["post"], url_path="generate-variants")
+    def generate_variants(self, request):
+        attributes = request.data.get("attributes")
+        if not isinstance(attributes, list):
+            raise ValidationError({"attributes": "Envía una lista de atributos con sus valores."})
+        return Response(
+            product_services.generate_variant_combinations(
+                company=self.portal()[0], attributes=attributes
+            )
+        )
+
+    # ------------------------------------------------------------------ images
+    @action(detail=True, methods=["post"], url_path="images")
+    def upload_image(self, request, pk=None):
+        def change():
+            product = self.get_object()
+            serializer = ProductImageUploadSerializer(
+                data=request.data, context=self.get_serializer_context()
+            )
+            serializer.is_valid(raise_exception=True)
+            image = product_services.add_product_image(
+                product=product,
+                upload=serializer.validated_data["image"],
+                alt_text=serializer.validated_data.get("alt_text", ""),
+                is_primary=serializer.validated_data.get("is_primary", False),
+                actor=request.user,
+            )
+            self.audit(
+                product,
+                "producto_imagen_creada",
+                {"image_id": image.pk, "is_primary": image.is_primary},
+            )
+            return Response(
+                ProductImageSerializer(image).data, status=status.HTTP_201_CREATED
+            )
+
+        return self._write(change)
+
+    @action(detail=True, methods=["delete"], url_path=r"images/(?P<image_id>\d+)")
+    def delete_image(self, request, pk=None, image_id=None):
+        def change():
+            product = self.get_object()
+            image = product.images.filter(pk=image_id).first()
+            if image is None:
+                raise NotFound("La imagen no existe en este producto.")
+            details = {"image_id": image.pk, "was_primary": image.is_primary}
+            product_services.delete_product_image(image)
+            self.audit(product, "producto_imagen_eliminada", details)
+            return Response(status=status.HTTP_204_NO_CONTENT)
+
+        return self._write(change)
+
+    @action(detail=True, methods=["get"], url_path=r"images/(?P<image_id>\d+)/file")
+    def image_file(self, request, pk=None, image_id=None):
+        product = self.get_object()
+        image = product.images.filter(pk=image_id).first()
+        if image is None:
+            raise NotFound("La imagen no existe en este producto.")
+        thumb = (request.query_params.get("thumb") or "").lower() in ("1", "true", "yes")
+        return product_services.image_file_response(image, thumb=thumb)

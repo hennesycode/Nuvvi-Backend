@@ -1,11 +1,13 @@
 from decimal import Decimal
+from pathlib import Path
+import uuid
 
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import models, transaction
 from django.db.models import Q
 from django.db.models.functions import Lower
 
-from . import domain
+from . import domain, product_domain
 
 
 class TenantOwnedModel(models.Model):
@@ -75,6 +77,8 @@ class ProductCategory(TenantOwnedModel):
     def deactivation_blocker(self):
         if self.children.filter(is_active=True).exists():
             return "Desactiva primero las subcategorías activas de esta categoría."
+        if self.products.filter(is_active=True).exists():
+            return "No puedes desactivar una categoría con productos activos."
         return None
 
     def activation_blocker(self):
@@ -96,6 +100,11 @@ class ProductBrand(TenantOwnedModel):
 
     def __str__(self):
         return self.name
+
+    def deactivation_blocker(self):
+        if self.products.filter(is_active=True).exists():
+            return "No puedes desactivar una marca con productos activos."
+        return None
 
 
 class Warehouse(TenantOwnedModel):
@@ -230,6 +239,11 @@ class ProductAttribute(TenantOwnedModel):
     def __str__(self):
         return self.name
 
+    def deactivation_blocker(self):
+        if self.attribute_usages.filter(product__is_active=True).exists():
+            return "No puedes desactivar un atributo usado por productos activos."
+        return None
+
 
 class ProductAttributeValue(models.Model):
     attribute = models.ForeignKey(ProductAttribute, on_delete=models.CASCADE, related_name="values")
@@ -275,6 +289,8 @@ class InventoryUnit(TenantOwnedModel):
     def deactivation_blocker(self):
         if self.is_default:
             return "No puedes desactivar la unidad de medida predeterminada."
+        if self.products.filter(is_active=True).exists():
+            return "No puedes desactivar una unidad usada por productos activos."
         return None
 
 
@@ -309,3 +325,370 @@ class InventorySettings(models.Model):
     def clean(self):
         super().clean()
         domain.validate_settings_defaults(self)
+
+
+def product_image_upload(instance, filename):
+    suffix = Path(filename).suffix.lower() or ".bin"
+    return f"products/{instance.company_id}/{instance.product_id}/{uuid.uuid4().hex}{suffix}"
+
+
+class Product(TenantOwnedModel):
+    TYPE_SIMPLE = "simple"
+    TYPE_VARIANT = "variant"
+    TYPE_CHOICES = [(TYPE_SIMPLE, "Simple"), (TYPE_VARIANT, "Con variantes")]
+
+    TAX_TAXED = "taxed"
+    TAX_EXEMPT = "exempt"
+    TAX_EXCLUDED = "excluded"
+    TAX_BEHAVIOR_CHOICES = [
+        (TAX_TAXED, "Gravado"),
+        (TAX_EXEMPT, "Exento"),
+        (TAX_EXCLUDED, "Excluido"),
+    ]
+
+    name = models.CharField(max_length=200)
+    description = models.TextField(blank=True, default="")
+    commercial_reference = models.CharField(max_length=80, blank=True, default="")
+    model_name = models.CharField(max_length=120, blank=True, default="")
+    category = models.ForeignKey(
+        ProductCategory, on_delete=models.PROTECT, null=True, blank=True, related_name="products"
+    )
+    brand = models.ForeignKey(ProductBrand, on_delete=models.PROTECT, null=True, blank=True, related_name="products")
+    unit = models.ForeignKey(
+        InventoryUnit, on_delete=models.PROTECT, null=True, blank=True, related_name="products"
+    )
+    identification_standard_id = models.CharField(max_length=50, blank=True, default="")
+    identification_standard_name = models.CharField(max_length=160, blank=True, default="")
+    product_type = models.CharField(max_length=20, choices=TYPE_CHOICES, default=TYPE_SIMPLE)
+    tax_behavior = models.CharField(max_length=20, choices=TAX_BEHAVIOR_CHOICES, default=TAX_TAXED)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        db_table = "inventory_product"
+        ordering = ["name", "id"]
+        indexes = [
+            models.Index(fields=["company", "is_active"], name="inv_prod_company_active_idx"),
+            models.Index(fields=["company", "category"], name="inv_prod_company_cat_idx"),
+            models.Index(fields=["company", "brand"], name="inv_prod_company_brand_idx"),
+        ]
+
+    def __str__(self):
+        return self.name
+
+    def clean(self):
+        super().clean()
+        for field, message in (
+            ("category", "La categoría pertenece a otra empresa."),
+            ("brand", "La marca pertenece a otra empresa."),
+            ("unit", "La unidad de medida pertenece a otra empresa."),
+        ):
+            reference = getattr(self, field)
+            domain.ensure_same_company(self.company_id, reference, field=field, message=message)
+        if self.tax_behavior != self.TAX_TAXED and self.pk and self.taxes.exists():
+            raise ValidationError(
+                {"tax_behavior": "Un producto exento o excluido no puede tener impuestos configurados."}
+            )
+
+
+class ProductAttributeUsage(models.Model):
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="+")
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="attribute_usages")
+    attribute = models.ForeignKey(ProductAttribute, on_delete=models.PROTECT, related_name="attribute_usages")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "inventory_product_attribute_usage"
+        constraints = [
+            models.UniqueConstraint(fields=["product", "attribute"], name="inv_unique_product_attribute"),
+        ]
+        indexes = [models.Index(fields=["company", "attribute"], name="inv_usage_company_attr_idx")]
+
+    def __str__(self):
+        return f"{self.product.name} · {self.attribute.name}"
+
+    def clean(self):
+        super().clean()
+        domain.ensure_same_company(
+            self.company_id, self.product, field="product", message="El producto pertenece a otra empresa."
+        )
+        domain.ensure_same_company(
+            self.company_id, self.attribute, field="attribute", message="El atributo pertenece a otra empresa."
+        )
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        return super().save(*args, **kwargs)
+
+
+class ProductVariant(TenantOwnedModel):
+    MODE_DIRECT = "direct"
+    MODE_MARKUP = "markup"
+    MODE_MARGIN = "margin"
+    PRICE_MODE_CHOICES = [
+        (MODE_DIRECT, "Precio directo"),
+        (MODE_MARKUP, "Recargo sobre costo"),
+        (MODE_MARGIN, "Margen deseado"),
+    ]
+
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="variants")
+    sku = models.CharField(max_length=60)
+    barcode = models.CharField(max_length=64, blank=True, default="")
+    combination_key = models.CharField(max_length=255, blank=True, default="")
+    is_default = models.BooleanField(default=False)
+    cost = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    base_price = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    final_price = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    tax_amount = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    price_mode = models.CharField(max_length=20, choices=PRICE_MODE_CHOICES, default=MODE_DIRECT)
+    markup_percent = models.DecimalField(max_digits=9, decimal_places=4, null=True, blank=True)
+    margin_percent = models.DecimalField(max_digits=9, decimal_places=4, null=True, blank=True)
+    price_includes_tax = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True)
+    position = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        db_table = "inventory_product_variant"
+        ordering = ["position", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "sku"], name="inv_unique_variant_sku_company"),
+            models.UniqueConstraint(fields=["product", "combination_key"], name="inv_unique_variant_combination"),
+            models.UniqueConstraint(
+                fields=["company", "barcode"],
+                condition=~Q(barcode=""),
+                name="inv_unique_variant_barcode_company",
+            ),
+            models.UniqueConstraint(
+                fields=["product"], condition=Q(is_default=True), name="inv_one_default_variant"
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["company", "barcode"], name="inv_var_company_barcode_idx"),
+            models.Index(fields=["product", "is_active"], name="inv_variant_product_active_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.product.name} · {self.sku}"
+
+    def clean(self):
+        super().clean()
+        domain.ensure_same_company(
+            self.company_id, self.product, field="product", message="El producto pertenece a otra empresa."
+        )
+        if self.cost < 0 or self.base_price < 0 or self.final_price < 0 or self.tax_amount < 0:
+            raise ValidationError({"cost": "Los valores monetarios no pueden ser negativos."})
+        if self.sku and not product_domain.is_valid_sku(self.sku):
+            raise ValidationError(
+                {"sku": "El SKU debe empezar por letra o número y solo admite A-Z, 0-9, punto, guion y guion bajo (máximo 60)."}
+            )
+        if self.barcode and not product_domain.is_valid_barcode(self.barcode):
+            raise ValidationError(
+                {"barcode": "El código de barras debe tener entre 4 y 64 caracteres A-Z, a-z, 0-9, punto, guion o guion bajo."}
+            )
+        if self.price_mode not in dict(self.PRICE_MODE_CHOICES):
+            raise ValidationError({"price_mode": "El modo de precio no es válido."})
+        if self.product_id and self.product.product_type == Product.TYPE_SIMPLE and not self.is_default:
+            raise ValidationError({"is_default": "Un producto simple requiere su variante predeterminada."})
+
+
+class ProductVariantAttributeValue(models.Model):
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="+")
+    variant = models.ForeignKey(ProductVariant, on_delete=models.CASCADE, related_name="attribute_values")
+    attribute = models.ForeignKey(ProductAttribute, on_delete=models.PROTECT, related_name="+")
+    value = models.ForeignKey(ProductAttributeValue, on_delete=models.PROTECT, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "inventory_product_variant_attribute_value"
+        constraints = [
+            models.UniqueConstraint(fields=["variant", "attribute"], name="inv_unique_variant_attribute"),
+            models.UniqueConstraint(fields=["variant", "value"], name="inv_unique_variant_attribute_value"),
+        ]
+
+    def __str__(self):
+        return f"{self.variant.sku} · {self.value.value}"
+
+    def clean(self):
+        super().clean()
+        domain.ensure_same_company(
+            self.company_id, self.variant, field="variant", message="La variante pertenece a otra empresa."
+        )
+        domain.ensure_same_company(
+            self.company_id, self.attribute, field="attribute", message="El atributo pertenece a otra empresa."
+        )
+        if self.value_id and self.attribute_id and self.value.attribute_id != self.attribute_id:
+            raise ValidationError({"value": "El valor no pertenece al atributo seleccionado."})
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        return super().save(*args, **kwargs)
+
+
+class ProductTax(models.Model):
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="+")
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="taxes")
+    tax_id = models.CharField(max_length=50)
+    code = models.CharField(max_length=20, blank=True, default="")
+    name = models.CharField(max_length=120)
+    rate = models.DecimalField(max_digits=7, decimal_places=4, default=Decimal("0.0000"))
+    fixed_amount = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "inventory_product_tax"
+        constraints = [models.UniqueConstraint(fields=["product", "tax_id"], name="inv_unique_product_tax")]
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"{self.product.name} · {self.name}"
+
+    def clean(self):
+        super().clean()
+        domain.ensure_same_company(
+            self.company_id, self.product, field="product", message="El producto pertenece a otra empresa."
+        )
+        if self.rate < 0 or self.fixed_amount < 0:
+            raise ValidationError({"rate": "Los impuestos no pueden ser negativos."})
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        return super().save(*args, **kwargs)
+
+
+class ProductImage(TenantOwnedModel):
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="images")
+    image = models.FileField(upload_to=product_image_upload, max_length=255)
+    thumbnail = models.FileField(upload_to=product_image_upload, max_length=255, blank=True)
+    alt_text = models.CharField(max_length=160, blank=True, default="")
+    position = models.PositiveIntegerField(default=0)
+    is_primary = models.BooleanField(default=False)
+    width = models.PositiveIntegerField(null=True, blank=True)
+    height = models.PositiveIntegerField(null=True, blank=True)
+    size = models.PositiveIntegerField(null=True, blank=True)
+    checksum = models.CharField(max_length=64, blank=True, default="")
+
+    class Meta:
+        db_table = "inventory_product_image"
+        ordering = ["-is_primary", "position", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["product"], condition=Q(is_primary=True), name="inv_one_primary_image"),
+        ]
+        indexes = [models.Index(fields=["company", "product"], name="inv_image_company_product_idx")]
+
+    def __str__(self):
+        return f"{self.product.name} · imagen {self.pk}"
+
+    def clean(self):
+        super().clean()
+        domain.ensure_same_company(
+            self.company_id, self.product, field="product", message="El producto pertenece a otra empresa."
+        )
+
+    def delete(self, *args, **kwargs):
+        names = [
+            field.name
+            for field in (self.image, self.thumbnail)
+            if field and field.name
+        ]
+        storages = [
+            field.storage
+            for field in (self.image, self.thumbnail)
+            if field and field.name
+        ]
+        result = super().delete(*args, **kwargs)
+        # Los archivos solo se eliminan cuando la transacción confirma: si la
+        # escritura o la auditoría fallan, la fila y sus archivos siguen intactos.
+        for storage, name in zip(storages, names):
+            transaction.on_commit(lambda storage=storage, name=name: storage.delete(name))
+        return result
+
+
+class ProductPriceHistory(models.Model):
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="+")
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="price_history")
+    variant = models.ForeignKey(ProductVariant, on_delete=models.CASCADE, related_name="price_history")
+    cost = models.DecimalField(max_digits=18, decimal_places=4)
+    base_price = models.DecimalField(max_digits=18, decimal_places=4)
+    final_price = models.DecimalField(max_digits=18, decimal_places=4)
+    tax_amount = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    margin_percent = models.DecimalField(max_digits=9, decimal_places=4, null=True, blank=True)
+    markup_percent = models.DecimalField(max_digits=9, decimal_places=4, null=True, blank=True)
+    price_mode = models.CharField(max_length=20)
+    taxes_snapshot = models.JSONField(default=list, blank=True)
+    reason = models.CharField(max_length=80, blank=True, default="")
+    changed_by = models.ForeignKey(
+        "accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "inventory_product_price_history"
+        ordering = ["-created_at", "-id"]
+        indexes = [models.Index(fields=["company", "variant", "-created_at"], name="inv_price_hist_variant_idx")]
+
+    def __str__(self):
+        return f"{self.variant.sku} · {self.created_at:%Y-%m-%d %H:%M}"
+
+
+class ProductStockPolicy(models.Model):
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="+")
+    product = models.OneToOneField(Product, on_delete=models.CASCADE, related_name="stock_policy")
+    min_stock = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal("0.000"))
+    max_stock = models.DecimalField(max_digits=18, decimal_places=3, null=True, blank=True)
+    reorder_point = models.DecimalField(max_digits=18, decimal_places=3, null=True, blank=True)
+    preferred_warehouse = models.ForeignKey(
+        Warehouse, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    preferred_location = models.ForeignKey(
+        StorageLocation, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    control_lots = models.BooleanField(default=False)
+    control_serial_numbers = models.BooleanField(default=False)
+    control_expiry = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "inventory_product_stock_policy"
+
+    def __str__(self):
+        return f"Política de inventario · {self.product.name}"
+
+    def clean(self):
+        super().clean()
+        domain.ensure_same_company(
+            self.company_id, self.product, field="product", message="El producto pertenece a otra empresa."
+        )
+        domain.ensure_same_company(
+            self.company_id,
+            self.preferred_warehouse,
+            field="preferred_warehouse",
+            message="El almacén pertenece a otra empresa.",
+        )
+        domain.ensure_same_company(
+            self.company_id,
+            self.preferred_location,
+            field="preferred_location",
+            message="La ubicación pertenece a otra empresa.",
+        )
+        for value, field in (
+            (self.min_stock, "min_stock"),
+            (self.max_stock, "max_stock"),
+            (self.reorder_point, "reorder_point"),
+        ):
+            if value is not None and value < 0:
+                raise ValidationError({field: "Los valores de stock no pueden ser negativos."})
+        if self.max_stock is not None and self.min_stock is not None and self.min_stock > self.max_stock:
+            raise ValidationError({"max_stock": "El stock máximo no puede ser menor que el mínimo."})
+        if self.preferred_location_id:
+            if self.preferred_warehouse_id and self.preferred_location.warehouse_id != self.preferred_warehouse_id:
+                raise ValidationError({"preferred_location": "La ubicación no pertenece al almacén seleccionado."})
+            if not self.preferred_warehouse_id:
+                self.preferred_warehouse_id = self.preferred_location.warehouse_id
+        if self.control_lots or self.control_serial_numbers or self.control_expiry:
+            raise ValidationError(
+                {"control_lots": "El control por lotes, series y vencimientos estará disponible en una fase posterior."}
+            )
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        return super().save(*args, **kwargs)
