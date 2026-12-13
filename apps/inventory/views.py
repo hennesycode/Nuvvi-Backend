@@ -1,10 +1,12 @@
 import logging
+from decimal import Decimal
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Min, OuterRef, Prefetch, Q, Subquery
+from django.db.models import Count, Min, OuterRef, Prefetch, Q, Subquery, Sum, Case, When, F, DecimalField, ExpressionWrapper
+from django.utils.dateparse import parse_date
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import extend_schema, extend_schema_view
+from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import APIException, MethodNotAllowed, NotFound, ValidationError
@@ -30,6 +32,9 @@ from .product_serializers import (
     ProductWriteSerializer,
 )
 from .serializers import AttributeSerializer, BrandSerializer, CategorySerializer, LocationSerializer, SettingsSerializer, UnitSerializer, WarehouseSerializer
+from .models import StockBalance, StockMovement, StockMovementLine
+from . import stock_services
+from .stock_serializers import StockBalanceSerializer, StockMovementSerializer, StockMovementInputSerializer, StockReversalInputSerializer, StockKardexResponseSerializer
 
 logger = logging.getLogger("django")
 
@@ -94,6 +99,217 @@ class PortalMixin:
             raise ValidationError(exc.message_dict if hasattr(exc, "message_dict") else exc.messages)
         except IntegrityError:
             raise ValidationError({"detail": "Ya existe un registro con esos datos."})
+
+
+class StockPagination(PageNumberPagination):
+    page_size = 20
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+
+class StockMovementViewSet(PortalMixin, viewsets.ReadOnlyModelViewSet):
+    serializer_class = StockMovementSerializer
+    pagination_class = StockPagination
+    http_method_names = ["get", "post", "head", "options"]
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return StockMovement.objects.none()
+        qs = StockMovement.objects.filter(company=self.portal()[0]).prefetch_related(
+            Prefetch("lines", queryset=StockMovementLine.objects.select_related("variant__product", "location"))
+        )
+        line_filters = {}
+        for param in ("variant", "location"):
+            value = self.request.query_params.get(param)
+            if value:
+                if not value.isdigit():
+                    raise ValidationError({param: "Debe ser un identificador numérico."})
+                line_filters[f"lines__{param}_id"] = value
+        warehouse = self.request.query_params.get("warehouse")
+        if warehouse:
+            if not warehouse.isdigit():
+                raise ValidationError({"warehouse": "Debe ser un identificador numérico."})
+            line_filters["lines__location__warehouse_id"] = warehouse
+        if line_filters:
+            qs = qs.filter(**line_filters).distinct()
+        search = self.request.query_params.get("search", "").strip()
+        if search:
+            qs = qs.filter(Q(reason__icontains=search) | Q(reference__icontains=search) |
+                           Q(lines__variant__sku__icontains=search) |
+                           Q(lines__variant__product__name__icontains=search)).distinct()
+        ordering = self.request.query_params.get("ordering", "-id")
+        if ordering not in ("id", "-id", "sequence", "-sequence", "confirmed_at", "-confirmed_at"):
+            raise ValidationError({"ordering": "Orden no permitido."})
+        qs = qs.order_by(ordering, "id")
+        for param in ("status", "movement_type"):
+            value = self.request.query_params.get(param)
+            if value:
+                choices = StockMovement.STATUSES if param == "status" else StockMovement.TYPES
+                if value not in dict(choices):
+                    raise ValidationError({param: "Valor inválido."})
+                qs = qs.filter(**{param: value})
+        for param, lookup in (("date_from", "confirmed_at__date__gte"), ("date_to", "confirmed_at__date__lte")):
+            value = self.request.query_params.get(param)
+            if value:
+                try:
+                    date = parse_date(value)
+                except ValueError:
+                    date = None
+                if date is None:
+                    raise ValidationError({param: "Fecha inválida; usa AAAA-MM-DD."})
+                qs = qs.filter(**{lookup: date})
+        return qs
+
+    @extend_schema(request=StockMovementInputSerializer, responses={201: StockMovementSerializer})
+    def create(self, request):
+        serializer = StockMovementInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        def change():
+            movement = stock_services.create_draft(company=self.portal()[0], actor=request.user, data=serializer.validated_data)
+            self.audit(movement, "stock_borrador_creado")
+            return movement
+        movement = self._write(change)
+        return Response(self.get_serializer(movement).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["post"])
+    def confirm(self, request, pk=None):
+        original = self.get_object()
+        company, tenant, _ = self.portal()
+        movement = self._write(lambda: stock_services.confirm(
+            company=company, tenant=tenant, movement_id=original.pk, actor=request.user,
+            audit=lambda obj: self.audit(obj, "stock_movimiento_confirmado"),
+        ))
+        return Response(self.get_serializer(movement).data)
+
+    @extend_schema(request=StockReversalInputSerializer, responses={201: StockMovementSerializer})
+    @action(detail=True, methods=["post"])
+    def reverse(self, request, pk=None):
+        original = self.get_object()
+        serializer = StockReversalInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        company, tenant, _ = self.portal()
+        movement = self._write(lambda: stock_services.reverse(
+            company=company, tenant=tenant, actor=request.user, movement_id=original.pk,
+            reason=serializer.validated_data["reason"], audit=lambda obj: self.audit(obj, "stock_movimiento_revertido"),
+        ))
+        return Response(self.get_serializer(movement).data, status=status.HTTP_201_CREATED)
+
+
+class StockBalanceViewSet(PortalMixin, viewsets.ReadOnlyModelViewSet):
+    serializer_class = StockBalanceSerializer
+    pagination_class = StockPagination
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return StockBalance.objects.none()
+        qs = StockBalance.objects.filter(company=self.portal()[0])
+        for param in ("variant", "location", "warehouse"):
+            value = self.request.query_params.get(param)
+            if value:
+                if not value.isdigit():
+                    raise ValidationError({param: "Debe ser un identificador numérico."})
+                lookup = "location__warehouse_id" if param == "warehouse" else f"{param}_id"
+                qs = qs.filter(**{lookup: value})
+        search = self.request.query_params.get("search", "").strip()
+        if search:
+            qs = qs.filter(Q(variant__sku__icontains=search) | Q(variant__product__name__icontains=search))
+        return qs.order_by("variant_id", "location_id")
+
+
+class StockKardexView(PortalMixin, APIView):
+    """Libro por variante; la apertura ignora filtros descriptivos del periodo."""
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter("variant", OpenApiTypes.INT, OpenApiParameter.QUERY, required=True),
+            OpenApiParameter("location", OpenApiTypes.INT, OpenApiParameter.QUERY),
+            OpenApiParameter("warehouse", OpenApiTypes.INT, OpenApiParameter.QUERY),
+            OpenApiParameter("date_from", OpenApiTypes.DATE, OpenApiParameter.QUERY),
+            OpenApiParameter("date_to", OpenApiTypes.DATE, OpenApiParameter.QUERY),
+            OpenApiParameter("movement_type", OpenApiTypes.STR, OpenApiParameter.QUERY),
+            OpenApiParameter("search", OpenApiTypes.STR, OpenApiParameter.QUERY),
+            OpenApiParameter("ordering", OpenApiTypes.STR, OpenApiParameter.QUERY),
+            OpenApiParameter("page", OpenApiTypes.INT, OpenApiParameter.QUERY),
+            OpenApiParameter("page_size", OpenApiTypes.INT, OpenApiParameter.QUERY),
+        ],
+        responses={200: StockKardexResponseSerializer},
+    )
+    def get(self, request):
+        company = self.portal()[0]
+        variant = request.query_params.get("variant", "")
+        if not variant.isdigit():
+            raise ValidationError({"variant": "Selecciona una variante."})
+        if not ProductVariant.objects.filter(company=company, pk=variant).exists():
+            raise NotFound("La variante no existe en esta empresa.")
+        base = StockMovementLine.objects.filter(
+            movement__company=company, variant_id=variant,
+            movement__status__in=[StockMovement.CONFIRMED, StockMovement.REVERSED],
+        ).select_related("movement__reversal_of", "location", "variant")
+        for param in ("location", "warehouse"):
+            value = request.query_params.get(param)
+            if value:
+                if not value.isdigit():
+                    raise ValidationError({param: "Debe ser un identificador numérico."})
+                base = base.filter(**{("location_id" if param == "location" else "location__warehouse_id"): value})
+        dates = {}
+        for param in ("date_from", "date_to"):
+            value = request.query_params.get(param)
+            if value:
+                try:
+                    dates[param] = parse_date(value)
+                except ValueError:
+                    dates[param] = None
+                if dates[param] is None:
+                    raise ValidationError({param: "Fecha inválida; usa AAAA-MM-DD."})
+        if dates.get("date_from") and dates.get("date_to") and dates["date_from"] > dates["date_to"]:
+            raise ValidationError({"date_to": "La fecha final precede a la inicial."})
+        signed = Case(
+            When(Q(movement__movement_type=StockMovement.OUT) |
+                 (Q(movement__movement_type=StockMovement.REVERSAL) & ~Q(movement__reversal_of__movement_type=StockMovement.OUT)),
+                 then=ExpressionWrapper(-F("quantity"), output_field=DecimalField(max_digits=18, decimal_places=3))),
+            default=F("quantity"), output_field=DecimalField(max_digits=18, decimal_places=3),
+        )
+        opening = base.filter(movement__confirmed_at__date__lt=dates["date_from"]).aggregate(total=Sum(signed))["total"] if dates.get("date_from") else None
+        rows = base
+        if dates.get("date_from"):
+            rows = rows.filter(movement__confirmed_at__date__gte=dates["date_from"])
+        if dates.get("date_to"):
+            rows = rows.filter(movement__confirmed_at__date__lte=dates["date_to"])
+        # Los filtros descriptivos solo ocultan filas; nunca alteran el saldo físico.
+        period_totals = rows.annotate(delta=signed).aggregate(
+            entries=Sum(Case(When(delta__gt=0, then=F("delta")), default=0,
+                             output_field=DecimalField(max_digits=18, decimal_places=3))),
+            exits=Sum(Case(When(delta__lt=0, then=-F("delta")), default=0,
+                           output_field=DecimalField(max_digits=18, decimal_places=3))),
+        )
+        current = base.aggregate(total=Sum(signed))["total"] or Decimal("0")
+        kind = request.query_params.get("movement_type")
+        if kind:
+            if kind not in dict(StockMovement.TYPES):
+                raise ValidationError({"movement_type": "Valor inválido."})
+            rows = rows.filter(movement__movement_type=kind)
+        search = request.query_params.get("search", "").strip()
+        if search:
+            rows = rows.filter(Q(movement__reference__icontains=search) | Q(movement__reason__icontains=search) | Q(movement__observations__icontains=search))
+        ordering = request.query_params.get("ordering", "sequence")
+        if ordering not in ("sequence", "-sequence"):
+            raise ValidationError({"ordering": "Usa sequence o -sequence."})
+        rows = rows.annotate(signed_quantity=signed).order_by(("movement__sequence" if ordering == "sequence" else "-movement__sequence"), "id")
+        paginator = StockPagination()
+        page = paginator.paginate_queryset(rows, request, view=self)
+        from .stock_serializers import StockKardexLineSerializer
+        result = paginator.get_paginated_response(StockKardexLineSerializer(page, many=True).data)
+        opening = opening or Decimal("0")
+        entries = period_totals["entries"] or Decimal("0")
+        exits = period_totals["exits"] or Decimal("0")
+        result.data.update({
+            "opening_balance": format(opening, ".3f"),
+            "total_entries": format(entries, ".3f"),
+            "total_exits": format(exits, ".3f"),
+            "closing_balance": format(opening + entries - exits, ".3f"),
+            "current_balance": format(current, ".3f"),
+        })
+        return result
 
 
 class AuditUnavailable(APIException):

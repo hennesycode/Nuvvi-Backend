@@ -574,6 +574,8 @@ class ProductWriteService:
             # restricción de variante predeterminada única del producto simple.
             provided_ids = {entry["id"] for entry in variants_input if entry.get("id")}
             removed = product.variants.exclude(pk__in=provided_ids) if provided_ids else product.variants.all()
+            if removed.filter(stock_movement_lines__isnull=False).exists() or removed.filter(stock_balances__isnull=False).exists():
+                raise ValidationError({"variants": "No puedes eliminar variantes con movimientos o saldos de inventario."})
             removed.delete()
             existing = {variant.pk: variant for variant in product.variants.all()}
             reserved = set()

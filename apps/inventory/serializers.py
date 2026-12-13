@@ -319,10 +319,11 @@ class AttributeSerializer(TenantScopedSerializer):
 
 class UnitSerializer(TenantScopedSerializer):
     matias_unit_id = serializers.CharField(max_length=50)
+    quantity_precision = serializers.IntegerField(min_value=0, max_value=3, required=False)
 
     class Meta:
         model = InventoryUnit
-        fields = ["id", "matias_unit_id", "code", "name", "alias", "is_default", "is_active", "created_at", "updated_at"]
+        fields = ["id", "matias_unit_id", "code", "name", "alias", "quantity_precision", "is_default", "is_active", "created_at", "updated_at"]
         read_only_fields = ["id", "code", "name", "is_default", "is_active", "created_at", "updated_at"]
 
     def validate_matias_unit_id(self, value):

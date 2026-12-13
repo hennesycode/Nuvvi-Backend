@@ -270,6 +270,7 @@ class InventoryUnit(TenantOwnedModel):
     code = models.CharField(max_length=30, blank=True, default="")
     name = models.CharField(max_length=160)
     alias = models.CharField(max_length=80, blank=True, default="")
+    quantity_precision = models.PositiveSmallIntegerField(default=3)
     is_default = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True)
 
@@ -287,6 +288,8 @@ class InventoryUnit(TenantOwnedModel):
     def clean(self):
         super().clean()
         domain.validate_unit(self)
+        if self.quantity_precision > 3:
+            raise ValidationError({"quantity_precision": "La precisión debe estar entre 0 y 3."})
 
     def deactivation_blocker(self):
         if self.is_default:
@@ -703,6 +706,143 @@ class ProductStockPolicy(models.Model):
     def save(self, *args, **kwargs):
         self.clean()
         return super().save(*args, **kwargs)
+
+
+class StockProtectedQuerySet(models.QuerySet):
+    """Bloquea escrituras masivas que eluden validaciones y bloqueo de servicios."""
+
+    def update(self, **kwargs):
+        raise ValidationError("Las escrituras masivas de stock no están permitidas.")
+
+    def delete(self):
+        raise ValidationError("Las eliminaciones masivas de stock no están permitidas.")
+
+    def bulk_create(self, objs, **kwargs):
+        raise ValidationError("Las creaciones masivas de stock no están permitidas.")
+
+    def bulk_update(self, objs, fields, **kwargs):
+        raise ValidationError("Las escrituras masivas de stock no están permitidas.")
+
+
+class StockBalance(models.Model):
+    objects = StockProtectedQuerySet.as_manager()
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="+")
+    variant = models.ForeignKey(ProductVariant, on_delete=models.PROTECT, related_name="stock_balances")
+    location = models.ForeignKey(StorageLocation, on_delete=models.PROTECT, related_name="stock_balances")
+    quantity = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal("0"))
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "inventory_stock_balance"
+        constraints = [
+            models.UniqueConstraint(fields=["company", "variant", "location"], name="inv_stock_balance_unique"),
+            models.CheckConstraint(condition=Q(quantity__gte=0), name="inv_stock_balance_nonnegative"),
+        ]
+
+    def clean(self):
+        domain.ensure_same_company(self.company_id, self.variant, field="variant", message="Variante de otra empresa.")
+        domain.ensure_same_company(self.company_id, self.location, field="location", message="Ubicación de otra empresa.")
+        if self.quantity < 0:
+            raise ValidationError({"quantity": "El saldo no puede ser negativo."})
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        return super().save(*args, **kwargs)
+
+
+class StockMovement(models.Model):
+    objects = StockProtectedQuerySet.as_manager()
+    INITIAL = "initial"
+    IN = "in"
+    OUT = "out"
+    REVERSAL = "reversal"
+    TYPES = [(INITIAL, "Saldo inicial"), (IN, "Entrada"), (OUT, "Salida"), (REVERSAL, "Reversión")]
+    DRAFT = "draft"
+    CONFIRMED = "confirmed"
+    REVERSED = "reversed"
+    STATUSES = [(DRAFT, "Borrador"), (CONFIRMED, "Confirmado"), (REVERSED, "Revertido")]
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="+")
+    sequence = models.PositiveIntegerField(null=True, blank=True)
+    movement_type = models.CharField(max_length=12, choices=TYPES)
+    status = models.CharField(max_length=12, choices=STATUSES, default=DRAFT)
+    reason = models.CharField(max_length=255)
+    reference = models.CharField(max_length=120, blank=True, default="")
+    observations = models.TextField(blank=True, default="")
+    idempotency_key = models.UUIDField(null=True, blank=True)
+    payload_hash = models.CharField(max_length=64, blank=True, default="")
+    reversal_of = models.OneToOneField("self", on_delete=models.PROTECT, null=True, blank=True, related_name="reversal")
+    created_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, related_name="+")
+    confirmed_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "inventory_stock_movement"
+        ordering = ["-id"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "sequence"], name="inv_move_company_sequence"),
+            models.UniqueConstraint(fields=["company", "idempotency_key"], name="inv_move_company_idempotency"),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.reversal_of_id and (self.reversal_of.company_id != self.company_id or self.movement_type != self.REVERSAL):
+            raise ValidationError({"reversal_of": "La reversión debe pertenecer a la misma empresa."})
+        if self.pk:
+            old = type(self).objects.get(pk=self.pk)
+            if old.status != self.DRAFT:
+                immutable = ("company_id", "sequence", "movement_type", "reason", "reference", "observations", "idempotency_key", "payload_hash", "reversal_of_id", "created_by_id", "confirmed_by_id", "confirmed_at")
+                if any(getattr(old, name) != getattr(self, name) for name in immutable) or not (
+                    old.status == self.status or (old.status == self.CONFIRMED and self.status == self.REVERSED)
+                ):
+                    raise ValidationError("El movimiento confirmado es inmutable.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.status != self.DRAFT:
+            raise ValidationError("El movimiento confirmado es inmutable.")
+        return super().delete(*args, **kwargs)
+
+
+class StockMovementLine(models.Model):
+    objects = StockProtectedQuerySet.as_manager()
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="+")
+    movement = models.ForeignKey(StockMovement, on_delete=models.PROTECT, related_name="lines")
+    variant = models.ForeignKey(ProductVariant, on_delete=models.PROTECT, related_name="stock_movement_lines")
+    location = models.ForeignKey(StorageLocation, on_delete=models.PROTECT, related_name="stock_movement_lines")
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    balance_before = models.DecimalField(max_digits=18, decimal_places=3, null=True, blank=True)
+    balance_after = models.DecimalField(max_digits=18, decimal_places=3, null=True, blank=True)
+
+    class Meta:
+        db_table = "inventory_stock_movement_line"
+        constraints = [
+            models.CheckConstraint(condition=Q(quantity__gt=0), name="inv_move_line_positive"),
+            models.UniqueConstraint(fields=["movement", "variant", "location"], name="inv_move_line_unique"),
+        ]
+
+    def clean(self):
+        if self.movement_id:
+            if self.company_id != self.movement.company_id:
+                raise ValidationError({"company": "El movimiento pertenece a otra empresa."})
+            domain.ensure_same_company(self.movement.company_id, self.variant, field="variant", message="Variante de otra empresa.")
+            domain.ensure_same_company(self.movement.company_id, self.location, field="location", message="Ubicación de otra empresa.")
+        if self.quantity <= 0:
+            raise ValidationError({"quantity": "La cantidad debe ser positiva."})
+
+    def save(self, *args, **kwargs):
+        if self.movement_id and not self.company_id:
+            self.company_id = self.movement.company_id
+        self.clean()
+        if self.pk and StockMovementLine.objects.filter(pk=self.pk).exclude(movement__status=StockMovement.DRAFT).exists():
+            raise ValidationError("Las líneas confirmadas son inmutables.")
+        if not self.pk and self.movement.status != StockMovement.DRAFT:
+            raise ValidationError("No se pueden añadir líneas a movimientos confirmados.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.movement.status != StockMovement.DRAFT:
+            raise ValidationError("Las líneas confirmadas son inmutables.")
+        return super().delete(*args, **kwargs)
 
 
 @receiver(post_delete, sender=ProductImage)
