@@ -2,6 +2,7 @@ from decimal import Decimal
 
 from django.db import IntegrityError, transaction
 from django.db.models import Sum
+from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import APIException
 
@@ -83,73 +84,77 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
         return f"{max(obj.total - paid, Decimal('0.00')):.2f}"
 
     def get_matias_money(self, obj) -> dict:
-        lines = list(obj.lines.all())
-        sources = [
+        return build_stored_matias_money(obj)
+
+
+def build_stored_matias_money(obj) -> dict:
+    lines = list(obj.lines.all())
+    sources = [
+        {
+            "product_name": line.product_name,
+            "variant_sku": line.variant_sku,
+            "description": line.description or line.product_name,
+            "unit_code": line.unit_code,
+        }
+        for line in lines
+    ]
+    result = {
+        "lines": [
             {
-                "product_name": line.product_name,
-                "variant_sku": line.variant_sku,
-                "description": line.description or line.product_name,
-                "unit_code": line.unit_code,
+                "quantity": line.quantity,
+                "unit_price": line.unit_price,
+                "net_unit_price": line.net_unit_price,
+                "price_includes_tax": line.price_includes_tax,
+                "gross_amount": line.gross_amount,
+                "discount_amount": line.discount_amount,
+                "global_discount_amount": line.global_discount_amount,
+                "net_amount": line.net_amount,
+                "tax_amount": line.tax_amount,
+                "total": line.total,
+                "taxes": [
+                    {
+                        "tax_id": tax.tax_id,
+                        "code": tax.code,
+                        "name": tax.name,
+                        "rate": tax.rate,
+                        "kind": tax.kind,
+                        "taxable_base": tax.taxable_base,
+                        "amount": tax.amount,
+                        "per_unit_amount": tax.amount / line.quantity if line.quantity else Decimal("0"),
+                    }
+                    for tax in line.taxes.all()
+                ],
             }
             for line in lines
-        ]
-        result = {
-            "lines": [
-                {
-                    "quantity": line.quantity,
-                    "unit_price": line.unit_price,
-                    "net_unit_price": line.net_unit_price,
-                    "price_includes_tax": line.price_includes_tax,
-                    "gross_amount": line.gross_amount,
-                    "discount_amount": line.discount_amount,
-                    "global_discount_amount": line.global_discount_amount,
-                    "net_amount": line.net_amount,
-                    "tax_amount": line.tax_amount,
-                    "total": line.total,
-                    "taxes": [
-                        {
-                            "tax_id": tax.tax_id,
-                            "code": tax.code,
-                            "name": tax.name,
-                            "rate": tax.rate,
-                            "kind": tax.kind,
-                            "taxable_base": tax.taxable_base,
-                            "amount": tax.amount,
-                            "per_unit_amount": tax.amount / line.quantity if line.quantity else Decimal("0"),
-                        }
-                        for tax in line.taxes.all()
-                    ],
-                }
-                for line in lines
-            ],
-            "subtotal_net": obj.subtotal_net,
-            "tax_exclusive_amount": sum(
-                (line.net_amount for line in lines if line.taxes.exists()), Decimal("0.00")
-            ),
-            "tax_inclusive_amount": obj.subtotal_net + obj.tax_total,
-            "payable_amount": obj.total,
-            "tax_groups": [],
-        }
-        for line in lines:
-            for tax in line.taxes.all():
-                key = (tax.tax_id, str(tax.rate))
-                existing = next((g for g in result["tax_groups"] if (g["tax_id"], str(g["rate"])) == key), None)
-                if existing:
-                    existing["taxable_base"] += tax.taxable_base
-                    existing["amount"] += tax.amount
-                else:
-                    result["tax_groups"].append(
-                        {
-                            "tax_id": tax.tax_id,
-                            "code": tax.code,
-                            "name": tax.name,
-                            "rate": tax.rate,
-                            "kind": tax.kind,
-                            "taxable_base": tax.taxable_base,
-                            "amount": tax.amount,
-                        }
-                    )
-        return build_matias_money(result, sources)
+        ],
+        "subtotal_net": obj.subtotal_net,
+        "tax_exclusive_amount": sum((line.net_amount for line in lines if line.taxes.exists()), Decimal("0.00")),
+        "tax_inclusive_amount": obj.subtotal_net + obj.tax_total,
+        "payable_amount": obj.total,
+        "tax_groups": [],
+    }
+    for line in lines:
+        for tax in line.taxes.all():
+            existing = next(
+                (g for g in result["tax_groups"] if g["tax_id"] == tax.tax_id and g["rate"] == tax.rate),
+                None,
+            )
+            if existing:
+                existing["taxable_base"] += tax.taxable_base
+                existing["amount"] += tax.amount
+            else:
+                result["tax_groups"].append(
+                    {
+                        "tax_id": tax.tax_id,
+                        "code": tax.code,
+                        "name": tax.name,
+                        "rate": tax.rate,
+                        "kind": tax.kind,
+                        "taxable_base": tax.taxable_base,
+                        "amount": tax.amount,
+                    }
+                )
+    return build_matias_money(result, sources)
 
 
 class InvoiceLineInputSerializer(serializers.Serializer):
@@ -380,6 +385,7 @@ def _customer_snapshot(customer, data):
         "company_name", "dni", "email", "identity_document_id", "identity_document_code",
         "verification_digit", "type_organization_id", "tax_regime_id", "tax_level_id",
         "country_id", "department_id", "city_id", "address", "postal_code", "mobile",
+        "consumer_final",
     }
     return {key: snapshot.get(key, "") for key in allowed if key in snapshot}
 
@@ -439,6 +445,11 @@ def save_draft(serializer: InvoiceDraftInputSerializer, *, instance=None, actor=
                 if existing:
                     return existing, False
             raise
+
+        if instance is not None:
+            invoice.preparations.filter(status="prepared").update(
+                status="invalidated", invalidated_at=timezone.now()
+            )
 
         invoice.lines.all().delete()
         for position, (prepared, computed) in enumerate(zip(data["_prepared"], result["lines"])):
@@ -507,3 +518,14 @@ def save_draft(serializer: InvoiceDraftInputSerializer, *, instance=None, actor=
                 position=position,
             )
     return invoice, True
+
+class InvoicePrepareInputSerializer(serializers.Serializer):
+    resolution_id = serializers.CharField(max_length=40)
+    graphic_representation = serializers.BooleanField(default=True)
+    send_email = serializers.BooleanField(default=False)
+
+    def validate_resolution_id(self, value):
+        value = str(value).strip()
+        if not value:
+            raise serializers.ValidationError("Selecciona una resolución de numeración.")
+        return value

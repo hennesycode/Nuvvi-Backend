@@ -168,3 +168,61 @@ class SalesInvoicePayment(models.Model):
     class Meta:
         db_table = "invoicing_sales_invoice_payment"
         ordering = ["position", "id"]
+
+class NumberingRangeSnapshot(models.Model):
+    """Caché aislada por empresa de resoluciones/rangos consultados a MATIAS."""
+
+    KIND_RESOLUTIONS = "resolutions"
+    KIND_DIAN_RANGES = "dian_ranges"
+
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="numbering_snapshots")
+    environment = models.CharField(max_length=20, default="sandbox")
+    document_type = models.PositiveSmallIntegerField(default=7)
+    kind = models.CharField(max_length=20, default=KIND_RESOLUTIONS)
+    payload = models.JSONField(default=dict, blank=True)
+    success = models.BooleanField(default=False)
+    error_message = models.TextField(blank=True, default="")
+    fetched_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "invoicing_numbering_snapshot"
+        ordering = ["-fetched_at"]
+        indexes = [models.Index(fields=["company", "kind", "document_type"], name="inv_num_snap_company_kind_idx")]
+
+
+class InvoiceFiscalPreparation(models.Model):
+    """Representación fiscal preparada localmente. No emite ni consume numeración."""
+
+    STATUS_PREPARED = "prepared"
+    STATUS_INVALIDATED = "invalidated"
+    STATUSES = [
+        (STATUS_PREPARED, "Preparada"),
+        (STATUS_INVALIDATED, "Invalidada"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, related_name="preparations")
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="+")
+    environment = models.CharField(max_length=20, default="sandbox")
+    invoice_version = models.PositiveIntegerField(default=1)
+    document_uuid = models.UUIDField()
+    resolution_id = models.CharField(max_length=40, blank=True, default="")
+    resolution_number = models.CharField(max_length=40)
+    prefix = models.CharField(max_length=20, blank=True, default="")
+    status = models.CharField(max_length=20, choices=STATUSES, default=STATUS_PREPARED)
+    payload_hash = models.CharField(max_length=64)
+    payload = models.JSONField(default=dict, blank=True)
+    checks = models.JSONField(default=list, blank=True)
+    blocking = models.JSONField(default=list, blank=True)
+    warnings = models.JSONField(default=list, blank=True)
+    totals = models.JSONField(default=dict, blank=True)
+    graphic_representation = models.BooleanField(default=True)
+    send_email = models.BooleanField(default=False)
+    created_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    invalidated_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "invoicing_fiscal_preparation"
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["invoice", "status"], name="inv_fiscal_prep_invoice_idx")]

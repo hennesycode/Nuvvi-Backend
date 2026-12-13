@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from django.core.cache import cache
 from django.db.models import Q, Sum
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, OpenApiTypes, extend_schema
 from rest_framework import status, viewsets
@@ -16,8 +17,14 @@ from apps.dian.acquirer import lookup_acquirer
 from apps.tenants.models import TenantUser
 from apps.tenants.portal_access import resolve_portal_company
 
-from .models import SalesInvoice
-from .serializers import InvoiceDraftInputSerializer, SalesInvoiceSerializer, save_draft
+from .models import InvoiceFiscalPreparation, SalesInvoice
+from .serializers import (
+    InvoiceDraftInputSerializer,
+    InvoicePrepareInputSerializer,
+    SalesInvoiceSerializer,
+    save_draft,
+)
+from .fiscal import FiscalError, fetch_resolutions, latest_preparation, prepare_invoice
 
 INVOICE_WRITE_ROLES = {
     TenantUser.Role.OWNER,
@@ -200,3 +207,66 @@ class AcquirerLookupView(InvoicePortalMixin, APIView):
             request=request,
         )
         return Response(result)
+
+class NumberingRangeView(InvoicePortalMixin, APIView):
+    @extend_schema(
+        parameters=[OpenApiParameter("sync", OpenApiTypes.INT, OpenApiParameter.QUERY)],
+        responses={200: OpenApiTypes.OBJECT},
+    )
+    def get(self, request):
+        company = self.portal()[0]
+        sync = (request.query_params.get("sync") or "").lower() in ("1", "true", "yes")
+        return Response(fetch_resolutions(company, sync=sync))
+
+
+class InvoicePrepareView(InvoicePortalMixin, APIView):
+    @extend_schema(request=InvoicePrepareInputSerializer, responses={200: OpenApiTypes.OBJECT})
+    def post(self, request, invoice_id):
+        company, _, _ = resolve_portal_company(
+            request,
+            allowed_roles=INVOICE_WRITE_ROLES,
+            require_explicit=True,
+            denied_message="Tu rol no puede preparar facturas.",
+        )
+        invoice = get_object_or_404(SalesInvoice, company=company, pk=invoice_id)
+        serializer = InvoicePrepareInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            result = prepare_invoice(
+                invoice,
+                resolution_id=serializer.validated_data["resolution_id"],
+                graphic_representation=serializer.validated_data["graphic_representation"],
+                send_email=serializer.validated_data["send_email"],
+                user=request.user,
+                request=request,
+            )
+        except FiscalError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+        return Response(result)
+
+
+class InvoicePreparationView(InvoicePortalMixin, APIView):
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def get(self, request, invoice_id):
+        company = self.portal()[0]
+        invoice = get_object_or_404(SalesInvoice, company=company, pk=invoice_id)
+        preparation = latest_preparation(invoice)
+        if not preparation:
+            return Response({"prepared": False, "invoice_version": invoice.version})
+        return Response(
+            {
+                "prepared": True,
+                "preparation_id": str(preparation.pk),
+                "document_uuid": str(preparation.document_uuid),
+                "payload_hash": preparation.payload_hash,
+                "invoice_version": preparation.invoice_version,
+                "resolution_number": preparation.resolution_number,
+                "prefix": preparation.prefix,
+                "checks": preparation.checks,
+                "warnings": preparation.warnings,
+                "totals": preparation.totals,
+                "payload": preparation.payload,
+                "created_at": preparation.created_at,
+                "stale": preparation.invoice_version != invoice.version,
+            }
+        )

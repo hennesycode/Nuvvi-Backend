@@ -1,0 +1,635 @@
+"""Preparación fiscal de facturas: resoluciones, validaciones y payload MATIAS.
+
+No transmite documentos, no consume numeración y no descuenta existencias.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import date
+from decimal import Decimal
+from urllib.parse import urlencode
+
+from django.db import transaction
+from django.db.models import Sum
+from django.utils import timezone
+
+from apps.audit.models import AuditLog
+from apps.audit.services import write_audit_log
+from apps.billing.models import DigitalCertificateRecord, SubscriptionModuleBalance
+from apps.companies.models import Company, CompanyProviderLink
+from apps.inventory.models import StockBalance
+
+from .models import InvoiceFiscalPreparation, NumberingRangeSnapshot, SalesInvoice
+from .money import MoneyError, compute_document
+from .serializers import build_stored_matias_money
+
+DOCUMENT_TYPE_INVOICE = 7
+OPERATION_STANDARD = 1
+RESOLUTION_TYPES = {7}
+TOLERANCE = Decimal("0.011")
+
+
+class FiscalError(ValueError):
+    def __init__(self, message, *, code="fiscal_error", status_code=400):
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+
+
+def _connection_context(company):
+    from apps.dian.matias_service import decrypt_secret, get_connection, is_token_expired
+
+    connection = get_connection(company.environment)
+    if not connection.enabled or not connection.base_url or not connection.encrypted_access_token or is_token_expired(connection):
+        raise FiscalError("La conexión MATIAS no está activa o el token venció.", code="matias_not_configured")
+    link = CompanyProviderLink.objects.filter(
+        company=company,
+        provider=CompanyProviderLink.PROVIDER_MATIAS,
+        environment=company.environment,
+    ).exclude(matias_client_uuid="").first()
+    if not link:
+        raise FiscalError("La empresa no tiene vínculo MATIAS con client_uuid.", code="matias_link_missing")
+    return connection, link, decrypt_secret(connection.encrypted_access_token)
+
+
+def _normalize_resolution(item):
+    def number(value, default=0):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "id": str(item.get("id") or ""),
+        "type_document_id": number(item.get("type_document_id")),
+        "resolution_number": str(item.get("resolution_number") or ""),
+        "prefix": str(item.get("prefix") or ""),
+        "invoice_name": str(item.get("invoice_name") or ""),
+        "range_from": number(item.get("range_from")),
+        "range_up": number(item.get("range_up")),
+        "initial_number": number(item.get("initial_number")),
+        "date_from": str(item.get("date_from") or ""),
+        "date_up": str(item.get("date_up") or ""),
+        "active": bool(number(item.get("active"), 0)),
+    }
+
+
+def _normalize_ranges(payload):
+    try:
+        body = payload["ResponseDian"]["Envelope"]["Body"]["GetNumberingRangeResponse"]["GetNumberingRangeResult"]
+    except (KeyError, TypeError):
+        return []
+    raw = ((body.get("ResponseList") or {}).get("NumberRangeResponse") or [])
+    if isinstance(raw, dict):
+        raw = [raw]
+    ranges = []
+    for item in raw:
+        ranges.append(
+            {
+                "resolution_number": str(item.get("ResolutionNumber") or ""),
+                "resolution_date": str(item.get("ResolutionDate") or ""),
+                "prefix": str(item.get("Prefix") or ""),
+                "from_number": str(item.get("FromNumber") or ""),
+                "to_number": str(item.get("ToNumber") or ""),
+                "valid_from": str(item.get("ValidDateFrom") or ""),
+                "valid_to": str(item.get("ValidDateTo") or ""),
+                "technical_key": str(item.get("TechnicalKey") or ""),
+            }
+        )
+    return ranges
+
+
+def fetch_resolutions(company, *, sync=False):
+    """Consulta resoluciones y, opcionalmente, sincroniza rangos con la DIAN."""
+    from apps.dian.matias_service import matias_request
+
+    warnings = []
+    source = "provider"
+    resolutions = []
+    ranges = []
+    sync_info = None
+    if company.environment == "production" and not sync:
+        warnings.append("La sincronización con la DIAN es explícita; usa actualizar para refrescar rangos.")
+    try:
+        connection, link, token = _connection_context(company)
+        query = urlencode({"active": 1, "limit": 100, "client_uuid": link.matias_client_uuid})
+        response = matias_request(connection, f"/resolutions?{query}", token=token, timeout=10)
+        if response["ok"]:
+            data = response.get("data") or {}
+            records = ((data.get("dataRecords") or {}).get("data") or [])
+            resolutions = [
+                _normalize_resolution(item)
+                for item in records
+                if _normalize_resolution(item)["type_document_id"] in RESOLUTION_TYPES
+            ]
+            NumberingRangeSnapshot.objects.create(
+                company=company,
+                environment=company.environment,
+                document_type=DOCUMENT_TYPE_INVOICE,
+                kind=NumberingRangeSnapshot.KIND_RESOLUTIONS,
+                payload={"resolutions": resolutions},
+                success=True,
+            )
+        else:
+            source = "cache"
+            warnings.append("No se pudieron consultar las resoluciones; se usa la última copia disponible.")
+    except FiscalError as exc:
+        source = "cache"
+        warnings.append(str(exc))
+    except Exception:
+        source = "cache"
+        warnings.append("No se pudieron consultar las resoluciones; se usa la última copia disponible.")
+
+    if source == "cache":
+        snapshot = NumberingRangeSnapshot.objects.filter(
+            company=company,
+            environment=company.environment,
+            document_type=DOCUMENT_TYPE_INVOICE,
+            kind=NumberingRangeSnapshot.KIND_RESOLUTIONS,
+            success=True,
+        ).first()
+        if snapshot:
+            resolutions = (snapshot.payload or {}).get("resolutions", [])
+
+    if sync or not resolutions:
+        try:
+            connection, link, token = _connection_context(company)
+            query = urlencode({"type_id": 1, "sync": 1 if sync else 0, "client_uuid": link.matias_client_uuid})
+            response = matias_request(connection, f"/numbering-range?{query}", token=token, timeout=15)
+            if response["ok"]:
+                ranges = _normalize_ranges(response.get("data") or {})
+                sync_info = (response.get("data") or {}).get("sync")
+                NumberingRangeSnapshot.objects.create(
+                    company=company,
+                    environment=company.environment,
+                    document_type=DOCUMENT_TYPE_INVOICE,
+                    kind=NumberingRangeSnapshot.KIND_DIAN_RANGES,
+                    payload={"ranges": ranges, "sync": sync_info},
+                    success=True,
+                )
+            else:
+                warnings.append("MATIAS no pudo consultar los rangos de numeración.")
+        except Exception:
+            warnings.append("Los rangos DIAN no pudieron verificarse en este momento.")
+
+    return {
+        "resolutions": resolutions,
+        "ranges": ranges,
+        "sync": sync_info,
+        "source": source,
+        "warnings": warnings,
+        "environment": company.environment,
+        "document_type": DOCUMENT_TYPE_INVOICE,
+    }
+
+
+def _check(checks, key, label, status, detail=""):
+    checks.append({"key": key, "label": label, "status": status, "detail": detail})
+
+
+def _is_consumer_final(invoice):
+    snapshot = invoice.customer_snapshot or {}
+    return bool(snapshot.get("consumer_final")) or (
+        str(invoice.customer_dni) == "222222222222" and str(invoice.customer_name).strip().lower() == "consumidor final"
+    )
+
+
+def _certificate_status(company):
+    certificate = DigitalCertificateRecord.objects.filter(
+        tenant_id=company.tenant_id, nit_snapshot=company.nit, is_current=True
+    ).first()
+    if not certificate:
+        return ("warning" if company.environment != "production" else "error", "No hay certificado registrado localmente.")
+    if not certificate.is_valid_for_transmission:
+        return "error", "El certificado registrado no está vigente."
+    return "ok", f"Certificado vigente hasta {certificate.expires_at:%Y-%m-%d}." if certificate.expires_at else "Certificado vigente."
+
+
+def _quota_status(company):
+    now = timezone.now()
+    balance = SubscriptionModuleBalance.objects.filter(
+        company=company,
+        tenant_id=company.tenant_id,
+        module=SubscriptionModuleBalance.Module.INVOICING,
+        status=SubscriptionModuleBalance.Status.ACTIVE,
+        period_starts_at__lte=now,
+        period_ends_at__gt=now,
+    ).order_by("period_ends_at").first()
+    if not balance:
+        return ("warning" if company.environment != "production" else "error", "No hay cupo de facturación vigente.")
+    if balance.remaining_documents < 1:
+        return "error", "El cupo de documentos está agotado."
+    return "ok", f"Documentos disponibles: {balance.remaining_documents}."
+
+
+def _resolution_from_snapshot(company, resolution_id):
+    snapshot = NumberingRangeSnapshot.objects.filter(
+        company=company,
+        environment=company.environment,
+        document_type=DOCUMENT_TYPE_INVOICE,
+        kind=NumberingRangeSnapshot.KIND_RESOLUTIONS,
+        success=True,
+    ).first()
+    if not snapshot:
+        return None
+    for item in (snapshot.payload or {}).get("resolutions", []):
+        if str(item.get("id")) == str(resolution_id) or item.get("resolution_number") == str(resolution_id):
+            return item
+    return None
+
+
+def _parse_date(value):
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
+
+def validate_resolution(company, resolution_id):
+    resolution = _resolution_from_snapshot(company, resolution_id)
+    if not resolution:
+        return None, "Selecciona una resolución vigente de esta empresa."
+    if resolution.get("type_document_id") != DOCUMENT_TYPE_INVOICE:
+        return resolution, "La resolución no corresponde a factura electrónica de venta."
+    if not resolution.get("active"):
+        return resolution, "La resolución está inactiva."
+    today = timezone.localdate()
+    start = _parse_date(resolution.get("date_from"))
+    end = _parse_date(resolution.get("date_up"))
+    if start and today < start:
+        return resolution, "La resolución aún no está vigente."
+    if end and today > end:
+        return resolution, "La resolución está vencida."
+    if resolution.get("range_up") and resolution.get("initial_number", 0) > resolution["range_up"]:
+        return resolution, "El rango autorizado está agotado."
+    if not resolution.get("resolution_number"):
+        return resolution, "La resolución no tiene número."
+    return resolution, ""
+
+
+def _validate_totals(invoice):
+    inputs = []
+    for line in invoice.lines.all():
+        taxes = [
+            {
+                "tax_id": tax.tax_id,
+                "code": tax.code,
+                "name": tax.name,
+                "rate": tax.rate,
+                "fixed_amount": (tax.amount / line.quantity) if tax.kind == "fixed" and line.quantity else Decimal("0"),
+            }
+            for tax in line.taxes.all()
+        ]
+        discount_type = "percent" if line.discount_percent > 0 else "amount" if line.discount_amount > 0 else ""
+        inputs.append(
+            {
+                "quantity": line.quantity,
+                "unit_price": line.unit_price,
+                "price_includes_tax": line.price_includes_tax,
+                "taxes": taxes,
+                "discount_type": discount_type,
+                "discount_value": line.discount_percent if discount_type == "percent" else line.discount_amount,
+                "tax_behavior": line.tax_behavior,
+            }
+        )
+    result = compute_document(
+        inputs,
+        {
+            "type": invoice.global_discount_type,
+            "value": invoice.global_discount_value,
+        },
+    )
+    stored = (invoice.subtotal_net, invoice.tax_total, invoice.total)
+    computed = (result["subtotal_net"], result["tax_total"], result["total"])
+    return all(abs(a - b) <= TOLERANCE for a, b in zip(stored, computed)), result
+
+
+def _stock_check(invoice):
+    if not invoice.location_id:
+        return []
+    requested = {}
+    for line in invoice.lines.all():
+        if line.variant_id:
+            requested[line.variant_id] = requested.get(line.variant_id, Decimal("0")) + line.quantity
+    balances = {
+        row["variant_id"]: row["total"]
+        for row in StockBalance.objects.filter(
+            company=invoice.company, location=invoice.location, variant_id__in=requested.keys()
+        )
+        .values("variant_id")
+        .annotate(total=Sum("quantity"))
+    }
+    problems = []
+    for variant_id, quantity in requested.items():
+        available = balances.get(variant_id, Decimal("0"))
+        if quantity > available:
+            problems.append(f"Stock insuficiente en la variante {variant_id}: disponible {available}.")
+    return problems
+
+
+def _build_customer(invoice):
+    snapshot = invoice.customer_snapshot or {}
+    customer = {
+        "company_name": invoice.customer_name,
+        "dni": invoice.customer_dni,
+        "email": snapshot.get("email", ""),
+        "identity_document_id": str(snapshot.get("identity_document_id") or ""),
+        "type_organization_id": snapshot.get("type_organization_id") or 2,
+        "tax_regime_id": snapshot.get("tax_regime_id") or "2",
+        "tax_level_id": str(snapshot.get("tax_level_id") or "5"),
+        "country_id": str(snapshot.get("country_id") or "45"),
+        "city_id": str(snapshot.get("city_id") or ""),
+        "address": snapshot.get("address", ""),
+        "postal_code": snapshot.get("postal_code") or "000000",
+        "mobile": snapshot.get("mobile", ""),
+    }
+    return {key: value for key, value in customer.items() if value not in (None, "")}
+
+
+def build_payload(invoice, resolution, *, document_uuid, graphic_representation=True, send_email=False):
+    matias_money = build_stored_matias_money(invoice)
+    payload = {
+        "uuid": str(document_uuid),
+        "resolution_number": resolution["resolution_number"],
+        "type_document_id": DOCUMENT_TYPE_INVOICE,
+        "operation_type_id": OPERATION_STANDARD,
+        "lines": matias_money["lines"],
+        "payments": [
+            {
+                "payment_method_id": payment.payment_method_id,
+                "means_payment_id": payment.means_payment_id,
+                "value_paid": f"{payment.value_paid:.2f}",
+                **({"payment_due_date": payment.due_date.isoformat()} if payment.due_date else {}),
+                **({"duration_measure": str(payment.duration_days)} if payment.duration_days else {}),
+            }
+            for payment in invoice.payments.all()
+        ],
+        "legal_monetary_totals": matias_money["legal_monetary_totals"],
+        "tax_totals": matias_money["tax_totals"],
+        "graphic_representation": 1 if graphic_representation else 0,
+        "send_email": 1 if send_email else 0,
+    }
+    if resolution.get("prefix"):
+        payload["prefix"] = resolution["prefix"]
+    if not _is_consumer_final(invoice):
+        payload["customer"] = _build_customer(invoice)
+    if invoice.notes:
+        payload["notes"] = invoice.notes
+    return payload
+
+
+def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send_email=False, user=None, request=None):
+    if invoice.status != SalesInvoice.STATUS_DRAFT:
+        raise FiscalError("Solo se preparan borradores.", code="not_draft")
+    company = invoice.company
+    invoice = (
+        SalesInvoice.objects.select_related("company", "warehouse", "location")
+        .prefetch_related("lines__taxes", "payments")
+        .get(pk=invoice.pk)
+    )
+    checks = []
+    blocking = []
+    warnings = []
+
+    def fail(key, label, message):
+        _check(checks, key, label, "error", message)
+        blocking.append(message)
+
+    def warn(key, label, message):
+        _check(checks, key, label, "warning", message)
+        warnings.append(message)
+
+    # Empresa y ambiente
+    if company.local_status == Company.LOCAL_ACTIVE and not company.archived_at:
+        _check(checks, "company", "Empresa habilitada", "ok", company.legal_name)
+    else:
+        fail("company", "Empresa habilitada", "La empresa está inactiva o archivada.")
+    if company.onboarding_status == Company.ONBOARDING_READY_TO_INVOICE:
+        _check(checks, "onboarding", "Alistamiento DIAN", "ok", "Empresa lista para facturar.")
+    else:
+        fail("onboarding", "Alistamiento DIAN", "La empresa no ha completado el alistamiento para facturar.")
+    _check(checks, "environment", "Ambiente", "ok", f"{company.environment}. La emisión real está deshabilitada en esta fase.")
+
+    # Conexión
+    try:
+        _connection_context(company)
+        _check(checks, "connection", "Conexión MATIAS", "ok", "Conexión y token vigentes.")
+    except FiscalError as exc:
+        fail("connection", "Conexión MATIAS", str(exc))
+
+    # Certificado
+    cert_status, cert_detail = _certificate_status(company)
+    if cert_status == "ok":
+        _check(checks, "certificate", "Certificado digital", "ok", cert_detail)
+    elif cert_status == "error":
+        fail("certificate", "Certificado digital", cert_detail)
+    else:
+        warn("certificate", "Certificado digital", cert_detail)
+
+    # Cupo
+    quota_status, quota_detail = _quota_status(company)
+    if quota_status == "ok":
+        _check(checks, "quota", "Cupo de documentos", "ok", quota_detail)
+    elif quota_status == "error":
+        fail("quota", "Cupo de documentos", quota_detail)
+    else:
+        warn("quota", "Cupo de documentos", quota_detail)
+
+    # Resolución
+    resolution, resolution_error = validate_resolution(company, resolution_id)
+    if resolution and not resolution_error:
+        _check(
+            checks,
+            "resolution",
+            "Resolución de numeración",
+            "ok",
+            f"{resolution['resolution_number']} · prefijo {resolution.get('prefix') or '(sin prefijo)'} · "
+            f"{resolution.get('date_from')} a {resolution.get('date_up')}",
+        )
+    else:
+        fail("resolution", "Resolución de numeración", resolution_error or "Resolución inválida.")
+
+    # Cliente
+    snapshot = invoice.customer_snapshot or {}
+    if _is_consumer_final(invoice):
+        _check(checks, "customer", "Adquiriente", "ok", "Consumidor final: se omite el objeto customer.")
+    elif invoice.customer_name and invoice.customer_dni and snapshot.get("identity_document_id"):
+        _check(checks, "customer", "Adquiriente", "ok", f"{invoice.customer_name} · {invoice.customer_dni}")
+        if not snapshot.get("email"):
+            warn("customer_email", "Correo del adquiriente", "El cliente no tiene correo registrado; no se enviará por email.")
+        if str(snapshot.get("country_id") or "45") == "45" and not snapshot.get("city_id"):
+            fail("customer_city", "Municipio del adquiriente", "Falta el municipio del adquiriente para Colombia.")
+    else:
+        fail("customer", "Adquiriente", "Faltan datos fiscales del adquiriente.")
+
+    # Productos, unidades y totales
+    lines = list(invoice.lines.all())
+    if not lines:
+        fail("lines", "Productos", "La factura no tiene productos.")
+    else:
+        missing_units = [line.product_name for line in lines if not line.unit_code]
+        if missing_units:
+            fail("units", "Unidades de medida", f"Productos sin unidad MATIAS: {', '.join(missing_units[:3])}.")
+        else:
+            _check(checks, "units", "Unidades de medida", "ok", f"{len(lines)} referencias con unidad fiscal.")
+    try:
+        totals_ok, recalculated = _validate_totals(invoice)
+    except MoneyError as exc:
+        totals_ok = False
+        recalculated = None
+        fail("totals_calc", "Totales", str(exc))
+    if totals_ok:
+        _check(checks, "totals", "Impuestos y descuentos", "ok", f"Total recalculado {recalculated['total']} COP.")
+    elif recalculated is not None:
+        fail("totals", "Impuestos y descuentos", "Los totales guardados no coinciden con el recálculo del backend.")
+    if invoice.total <= 0:
+        fail("total_positive", "Total", "El total debe ser mayor que cero.")
+
+    # Existencias
+    stock_problems = _stock_check(invoice)
+    if stock_problems:
+        fail("stock", "Existencias", stock_problems[0])
+    elif invoice.location_id:
+        _check(checks, "stock", "Existencias", "ok", "Disponibilidad verificada por ubicación.")
+    else:
+        warn("stock", "Existencias", "La factura no tiene ubicación de salida; no se pudo verificar stock.")
+
+    # Pagos
+    payments = list(invoice.payments.all())
+    if not payments:
+        warn("payments", "Medios de pago", "Sin medios de pago registrados.")
+    else:
+        paid = sum((payment.value_paid for payment in payments), Decimal("0.00"))
+        invalid_credit = [p for p in payments if p.payment_method_id == 2 and not p.due_date]
+        if invalid_credit:
+            fail("payments_credit", "Medios de pago", "Un pago a crédito no tiene fecha de vencimiento.")
+        elif paid > invoice.total:
+            fail("payments_total", "Medios de pago", "Los pagos superan el total de la factura.")
+        else:
+            _check(checks, "payments", "Medios de pago", "ok", f"Pagado {paid} de {invoice.total} COP.")
+
+    # Gate de esquema: informativo, no bloquea preparación local.
+    from django.conf import settings
+
+    if getattr(settings, "MATIAS_SANDBOX_DOCUMENT_SCHEMA_VERIFIED", False):
+        _check(checks, "schema", "Esquema MATIAS", "ok", "Esquema verificado por configuración.")
+    else:
+        warn("schema", "Esquema MATIAS", "El esquema UBL/endpoint de emisión no está verificado; la preparación es local y la emisión sigue bloqueada.")
+
+    if send_email and not (snapshot.get("email") or "").strip():
+        warn("send_email", "Envío por correo", "No hay correo válido; se prepara sin envío.")
+        send_email = False
+
+    totals = {
+        "subtotal_gross": str(invoice.subtotal_gross),
+        "line_discount_total": str(invoice.line_discount_total),
+        "global_discount_total": str(invoice.global_discount_total),
+        "subtotal_net": str(invoice.subtotal_net),
+        "tax_total": str(invoice.tax_total),
+        "total": str(invoice.total),
+        "currency": invoice.currency,
+    }
+
+    if blocking or not resolution:
+        write_audit_log(
+            request=request,
+            actor=user,
+            tenant=company.tenant,
+            action="preparacion_fiscal_factura",
+            entity="SalesInvoice",
+            entity_id=None,
+            status=AuditLog.STATUS_WARNING,
+            message="Preparación fiscal bloqueada.",
+            metadata={"invoice": str(invoice.pk), "version": invoice.version, "blocking": len(blocking)},
+        )
+        return {
+            "prepared": False,
+            "checks": checks,
+            "blocking": blocking,
+            "warnings": warnings,
+            "totals": totals,
+            "resolution": resolution,
+        }
+
+    document_uuid = invoice.document_uuid
+    if not document_uuid:
+        import uuid as uuid_module
+
+        document_uuid = uuid_module.uuid4()
+    payload = build_payload(
+        invoice,
+        resolution,
+        document_uuid=document_uuid,
+        graphic_representation=graphic_representation,
+        send_email=send_email,
+    )
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    payload_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    with transaction.atomic():
+        locked = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
+        if locked.version != invoice.version:
+            raise FiscalError("La factura cambió durante la preparación. Recarga e intenta de nuevo.", code="version_conflict", status_code=409)
+        locked.preparations.filter(status=InvoiceFiscalPreparation.STATUS_PREPARED).update(
+            status=InvoiceFiscalPreparation.STATUS_INVALIDATED, invalidated_at=timezone.now()
+        )
+        if not locked.document_uuid:
+            locked.document_uuid = document_uuid
+            locked.save(update_fields=["document_uuid", "updated_at"])
+        preparation = InvoiceFiscalPreparation.objects.create(
+            invoice=locked,
+            company=company,
+            environment=company.environment,
+            invoice_version=locked.version,
+            document_uuid=document_uuid,
+            resolution_id=str(resolution.get("id") or ""),
+            resolution_number=resolution["resolution_number"],
+            prefix=resolution.get("prefix") or "",
+            payload_hash=payload_hash,
+            payload=payload,
+            checks=checks,
+            blocking=[],
+            warnings=warnings,
+            totals=totals,
+            graphic_representation=bool(graphic_representation),
+            send_email=bool(send_email),
+            created_by=user,
+        )
+
+    write_audit_log(
+        request=request,
+        actor=user,
+        tenant=company.tenant,
+        action="preparacion_fiscal_factura",
+        entity="SalesInvoice",
+        entity_id=None,
+        status=AuditLog.STATUS_SUCCESS,
+        message="Preparación fiscal generada.",
+        metadata={
+            "invoice": str(invoice.pk),
+            "preparation": str(preparation.pk),
+            "version": invoice.version,
+            "resolution": resolution["resolution_number"],
+            "hash": payload_hash[:16],
+        },
+    )
+    return {
+        "prepared": True,
+        "preparation_id": str(preparation.pk),
+        "document_uuid": str(document_uuid),
+        "payload_hash": payload_hash,
+        "invoice_version": invoice.version,
+        "checks": checks,
+        "blocking": [],
+        "warnings": warnings,
+        "totals": totals,
+        "resolution": resolution,
+        "payload": payload,
+    }
+
+
+def latest_preparation(invoice):
+    return invoice.preparations.filter(status=InvoiceFiscalPreparation.STATUS_PREPARED).first()
