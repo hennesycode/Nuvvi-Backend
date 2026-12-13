@@ -9,6 +9,13 @@ Estas instrucciones complementan el `AGENTS.md` del workspace Nuvvi. Aplican a t
 - Fuentes oficiales vigentes: documentación <https://docs.matias-api.com/docs/intro/>, Swagger <https://api-v2.matias-api.com/api/docs>, Postman <https://documenter.getpostman.com/view/8699065/2s9YyvBLby> y OpenAPI <https://docs.matias-api.com/openapi.json>. Verifica en ellas rutas, campos y respuestas antes de implementarlos.
 - La app utiliza Django/DRF. No apliques ejemplos Node.js/TypeScript literalmente: adapta la integración a Python y a la arquitectura existente.
 
+## Obligación permanente (desde la Fase 04.2)
+
+- Toda funcionalidad de facturación (impuestos, descuentos, medios de pago, numeración, notas, estructuras monetarias, validación DIAN, PDF/XML/CUFE) exige consultar la skill y contrastar el contrato oficial antes de escribir código.
+- Verifica en la documentación vigente `allowance_charges`, `tax_totals`, `legal_monetary_totals` y `payments`; no asumas equivalencias no documentadas (por ejemplo, `tax_exclusive_amount` no siempre es la suma de líneas).
+- El motor monetario vive en `apps/invoicing/money.py`, usa `Decimal` y redondeo HALF_UP; el frontend replica el cálculo, pero el backend recalcula todo antes de persistir.
+- No inventes catálogos ni identificadores fiscales: resuélvelos desde MATIAS o desde los catálogos sincronizados.
+
 ## Reglas de implementación
 
 - Mantén las llamadas a MATIAS en el backend y reutiliza `apps/dian` y sus servicios, modelos, serializers, vistas y permisos existentes. No dupliques clientes HTTP ni lógica de proveedores.

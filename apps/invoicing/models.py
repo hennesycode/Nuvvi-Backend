@@ -1,10 +1,11 @@
 import uuid
+from decimal import Decimal
 
 from django.db import models
 
 
 class SalesInvoice(models.Model):
-    """Documento local de facturación. En 04.1 solo se expone lectura y resumen."""
+    """Borrador de factura de venta. No emite, no numera y no mueve inventario."""
 
     STATUS_DRAFT = "draft"
     STATUS_PREPARED = "prepared"
@@ -21,6 +22,9 @@ class SalesInvoice(models.Model):
         (STATUS_REJECTED, "Rechazada"),
     ]
 
+    PAYMENT_CASH = "cash"
+    PAYMENT_CREDIT = "credit"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="sales_invoices")
     customer = models.ForeignKey(
@@ -28,12 +32,42 @@ class SalesInvoice(models.Model):
     )
     customer_name = models.CharField(max_length=255)
     customer_dni = models.CharField(max_length=30)
+    customer_snapshot = models.JSONField(default=dict, blank=True)
+    environment = models.CharField(max_length=20, default="sandbox")
     status = models.CharField(max_length=20, choices=STATUSES, default=STATUS_DRAFT)
+    warehouse = models.ForeignKey(
+        "inventory.Warehouse", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    location = models.ForeignKey(
+        "inventory.StorageLocation", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    notes = models.TextField(blank=True, default="")
+    payment_terms = models.CharField(
+        max_length=10,
+        choices=[(PAYMENT_CASH, "Contado"), (PAYMENT_CREDIT, "Crédito")],
+        default=PAYMENT_CASH,
+    )
+    credit_due_date = models.DateField(null=True, blank=True)
+    credit_days = models.PositiveIntegerField(null=True, blank=True)
+    global_discount_type = models.CharField(
+        max_length=10,
+        choices=[("percent", "Porcentaje"), ("amount", "Valor")],
+        blank=True,
+        default="",
+    )
+    global_discount_value = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    global_discount_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    subtotal_gross = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    line_discount_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    subtotal_net = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    tax_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    currency = models.CharField(max_length=3, default="COP")
     prefix = models.CharField(max_length=20, null=True, blank=True)
     number = models.CharField(max_length=40, null=True, blank=True)
     document_uuid = models.UUIDField(null=True, blank=True)
-    currency = models.CharField(max_length=3, default="COP")
-    total = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True)
+    client_uuid = models.UUIDField(null=True, blank=True)
+    version = models.PositiveIntegerField(default=1)
     issued_at = models.DateTimeField(null=True, blank=True)
     created_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
     created_at = models.DateTimeField(auto_now_add=True)
@@ -45,11 +79,11 @@ class SalesInvoice(models.Model):
         indexes = [
             models.Index(fields=["company", "status", "created_at"], name="invoices_company_status_idx"),
             models.Index(fields=["company", "issued_at"], name="invoices_company_issued_idx"),
+            models.Index(fields=["company", "updated_at"], name="invoices_company_updated_idx"),
         ]
         constraints = [
-            models.UniqueConstraint(
-                fields=["company", "prefix", "number"], name="invoices_company_number_unique"
-            ),
+            models.UniqueConstraint(fields=["company", "prefix", "number"], name="invoices_company_number_unique"),
+            models.UniqueConstraint(fields=["company", "client_uuid"], name="invoices_company_client_uuid_unique"),
         ]
 
     def __str__(self):
@@ -60,3 +94,77 @@ class SalesInvoice(models.Model):
         if self.prefix or self.number:
             return f"{self.prefix or ''}{self.number or ''}"
         return "Borrador"
+
+
+class SalesInvoiceLine(models.Model):
+    """Snapshot comercial de la línea; los importes son recalculados por el backend."""
+
+    invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, related_name="lines")
+    product = models.ForeignKey("inventory.Product", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    variant = models.ForeignKey(
+        "inventory.ProductVariant", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    product_name = models.CharField(max_length=200)
+    variant_sku = models.CharField(max_length=60, blank=True, default="")
+    variant_label = models.CharField(max_length=255, blank=True, default="")
+    description = models.CharField(max_length=255, blank=True, default="")
+    unit_code = models.CharField(max_length=50, blank=True, default="")
+    unit_name = models.CharField(max_length=80, blank=True, default="")
+    tax_behavior = models.CharField(max_length=20, default="taxed")
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    unit_price = models.DecimalField(max_digits=18, decimal_places=4)
+    net_unit_price = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    price_includes_tax = models.BooleanField(default=False)
+    gross_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    discount_percent = models.DecimalField(max_digits=9, decimal_places=4, default=Decimal("0.0000"))
+    discount_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    global_discount_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    net_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    tax_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    taxes_snapshot = models.JSONField(default=list, blank=True)
+    position = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "invoicing_sales_invoice_line"
+        ordering = ["position", "id"]
+
+    def __str__(self):
+        return f"{self.product_name} x {self.quantity}"
+
+
+class SalesInvoiceLineTax(models.Model):
+    line = models.ForeignKey(SalesInvoiceLine, on_delete=models.CASCADE, related_name="taxes")
+    tax_id = models.CharField(max_length=50)
+    code = models.CharField(max_length=20, blank=True, default="")
+    name = models.CharField(max_length=120)
+    rate = models.DecimalField(max_digits=9, decimal_places=4, default=Decimal("0.0000"))
+    kind = models.CharField(max_length=10, default="percent")
+    taxable_base = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    position = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        db_table = "invoicing_sales_invoice_line_tax"
+        ordering = ["position", "id"]
+
+
+class SalesInvoicePayment(models.Model):
+    METHOD_CASH = 1
+    METHOD_CREDIT = 2
+
+    invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, related_name="payments")
+    payment_method_id = models.PositiveSmallIntegerField(default=METHOD_CASH)
+    means_payment_id = models.PositiveIntegerField(default=10)
+    means_payment_name = models.CharField(max_length=120, blank=True, default="")
+    value_paid = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    reference = models.CharField(max_length=120, blank=True, default="")
+    due_date = models.DateField(null=True, blank=True)
+    duration_days = models.PositiveIntegerField(null=True, blank=True)
+    position = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "invoicing_sales_invoice_payment"
+        ordering = ["position", "id"]

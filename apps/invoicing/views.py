@@ -5,8 +5,8 @@ from django.core.cache import cache
 from django.db.models import Q, Sum
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, OpenApiTypes, extend_schema
-from rest_framework import viewsets
-from rest_framework.exceptions import Throttled, ValidationError
+from rest_framework import status, viewsets
+from rest_framework.exceptions import PermissionDenied, Throttled, ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -17,7 +17,7 @@ from apps.tenants.models import TenantUser
 from apps.tenants.portal_access import resolve_portal_company
 
 from .models import SalesInvoice
-from .serializers import SalesInvoiceSerializer
+from .serializers import InvoiceDraftInputSerializer, SalesInvoiceSerializer, save_draft
 
 INVOICE_WRITE_ROLES = {
     TenantUser.Role.OWNER,
@@ -40,19 +40,25 @@ class InvoicePortalMixin:
         return resolve_portal_company(self.request, require_explicit=True)
 
 
-class SalesInvoiceViewSet(InvoicePortalMixin, viewsets.ReadOnlyModelViewSet):
+class SalesInvoiceViewSet(InvoicePortalMixin, viewsets.ModelViewSet):
     serializer_class = SalesInvoiceSerializer
     pagination_class = InvoicePagination
+    http_method_names = ["get", "post", "put", "delete", "head", "options"]
 
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
             return SalesInvoice.objects.none()
-        qs = SalesInvoice.objects.filter(company=self.portal()[0])
+        qs = SalesInvoice.objects.filter(company=self.portal()[0]).prefetch_related("lines__taxes", "payments")
         status_value = (self.request.query_params.get("status") or "").strip()
+        status_group = (self.request.query_params.get("status_group") or "").strip()
         if status_value:
             if status_value not in dict(SalesInvoice.STATUSES):
                 raise ValidationError({"status": "Estado inválido."})
             qs = qs.filter(status=status_value)
+        elif status_group == "drafts":
+            qs = qs.filter(status=SalesInvoice.STATUS_DRAFT)
+        elif status_group == "sales":
+            qs = qs.exclude(status=SalesInvoice.STATUS_DRAFT)
         search = (self.request.query_params.get("search") or "").strip()
         if search:
             qs = qs.filter(
@@ -70,6 +76,49 @@ class SalesInvoiceViewSet(InvoicePortalMixin, viewsets.ReadOnlyModelViewSet):
                     raise ValidationError({param: "Fecha inválida; usa AAAA-MM-DD."})
                 qs = qs.filter(**{lookup: parsed})
         return qs
+
+    def _write_context(self):
+        company, _, role = resolve_portal_company(
+            self.request,
+            allowed_roles=INVOICE_WRITE_ROLES,
+            require_explicit=True,
+            denied_message="Tu rol no puede preparar facturas.",
+        )
+        return {"request": self.request, "company": company, "role_label": role}
+
+    @extend_schema(request=InvoiceDraftInputSerializer, responses={201: SalesInvoiceSerializer})
+    def create(self, request, *args, **kwargs):
+        serializer = InvoiceDraftInputSerializer(data=request.data, context=self._write_context())
+        serializer.is_valid(raise_exception=True)
+        invoice, created = save_draft(serializer, actor=request.user)
+        output = SalesInvoiceSerializer(invoice)
+        return Response(output.data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+    @extend_schema(request=InvoiceDraftInputSerializer, responses={200: SalesInvoiceSerializer})
+    def update(self, request, *args, **kwargs):
+        invoice = self.get_object()
+        serializer = InvoiceDraftInputSerializer(data=request.data, context=self._write_context())
+        serializer.is_valid(raise_exception=True)
+        invoice, _ = save_draft(serializer, instance=invoice, actor=request.user)
+        return Response(SalesInvoiceSerializer(invoice).data)
+
+    def partial_update(self, request, *args, **kwargs):
+        raise ValidationError({"detail": "Usa PUT para guardar el borrador completo."})
+
+    def destroy(self, request, *args, **kwargs):
+        invoice = self.get_object()
+        if invoice.status != SalesInvoice.STATUS_DRAFT:
+            raise ValidationError({"detail": "Solo se pueden eliminar borradores."})
+        company, _, role = resolve_portal_company(
+            request,
+            allowed_roles=INVOICE_WRITE_ROLES,
+            require_explicit=True,
+            denied_message="Tu rol no puede eliminar borradores.",
+        )
+        if invoice.company_id != company.id:
+            raise PermissionDenied("No autorizado.")
+        invoice.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class InvoiceSummaryView(InvoicePortalMixin, APIView):
@@ -143,7 +192,6 @@ class AcquirerLookupView(InvoicePortalMixin, APIView):
         except Throttled:
             raise
         except Exception:
-            # La consulta no debe caer porque el backend de caché esté intermitente.
             pass
         result = lookup_acquirer(
             company=company,

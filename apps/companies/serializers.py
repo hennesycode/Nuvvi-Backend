@@ -289,7 +289,7 @@ class MatiasCatalogSerializer(serializers.Serializer):
 def fetch_catalogs(environment):
     connection = get_connection(environment)
     catalogs = {}
-    for key, endpoint in (("countries", "/countries"), ("departments", "/departments"), ("cities", "/cities"), ("identity_documents", "/identity-documents"), ("organization_types", "/organization-type"), ("accounting_regimes", "/accounting-regime"), ("fiscal_regimes", "/fiscal-regime")):
+    for key, endpoint in (("countries", "/countries"), ("departments", "/departments"), ("cities", "/cities"), ("identity_documents", "/identity-documents"), ("organization_types", "/organization-type"), ("accounting_regimes", "/accounting-regime"), ("fiscal_regimes", "/fiscal-regime"), ("payment_means", "/payment-means")):
         sync = connection.catalog_syncs.filter(endpoint=endpoint).first()
         if sync and sync.catalog_data:
             catalogs[key] = sync.catalog_data

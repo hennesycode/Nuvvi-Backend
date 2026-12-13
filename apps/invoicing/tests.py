@@ -12,9 +12,18 @@ from apps.companies.models import Company, CompanyProviderLink
 from apps.dian.acquirer import lookup_acquirer
 from apps.dian.matias_service import encrypt_secret
 from apps.dian.models import MatiasCatalogSync, MatiasConnection
+from apps.inventory.models import (
+    InventoryUnit,
+    Product,
+    ProductTax,
+    ProductVariant,
+    StockBalance,
+    StorageLocation,
+    Warehouse,
+)
 from apps.tenants.models import Tenant, TenantUser
 
-from .models import SalesInvoice
+from .models import SalesInvoice, SalesInvoiceLine
 
 
 def make_company(*, name="Empresa", environment="production", owner=None):
@@ -256,3 +265,219 @@ class InvoiceApiTests(TestCase):
         response = self.client.get("/api/invoicing/acquirer/", {"company_id": self.company.pk})
         self.assertEqual(response.status_code, 400)
         self.assertIn("identity_document_id", response.data)
+
+def make_catalog(company):
+    unit = InventoryUnit.objects.create(
+        company=company, matias_unit_id="1093", code="94", name="Unidad", alias="Unidad", quantity_precision=3, is_default=True
+    )
+    product = Product.objects.create(
+        company=company, name="Camiseta negra", product_type=Product.TYPE_SIMPLE, tax_behavior=Product.TAX_TAXED, unit=unit
+    )
+    ProductTax.objects.create(company=company, product=product, tax_id="1", code="01", name="IVA 19%", rate=Decimal("19.0000"))
+    variant = ProductVariant.objects.create(
+        company=company, product=product, sku="CAM-N", is_default=True,
+        base_price=Decimal("50000.0000"), final_price=Decimal("50000.0000"),
+    )
+    warehouse = Warehouse.objects.create(company=company, code="WH1", name="Principal", is_default=True)
+    location = StorageLocation.objects.create(company=company, warehouse=warehouse, code="L1", name="Piso 1", is_default=True)
+    StockBalance.objects.create(company=company, variant=variant, location=location, quantity=Decimal("5.000"))
+    return {"unit": unit, "product": product, "variant": variant, "warehouse": warehouse, "location": location}
+
+
+class InvoiceDraftApiTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(email="draft@invoice.test", password="x", full_name="Draft")
+        self.company = make_company(name="Borradores", owner=self.user)
+        TenantUser.objects.create(tenant=self.company.tenant, user=self.user, role=TenantUser.Role.OWNER)
+        self.catalog = make_catalog(self.company)
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+
+    def payload(self, **overrides):
+        data = {
+            "customer": {"company_name": "Cliente SAS", "dni": "900123456", "email": "cliente@example.com"},
+            "warehouse_id": self.catalog["warehouse"].id,
+            "location_id": self.catalog["location"].id,
+            "payment_terms": "cash",
+            "lines": [
+                {
+                    "variant_id": self.catalog["variant"].id,
+                    "quantity": "2",
+                    "discount_type": "percent",
+                    "discount_value": "10",
+                }
+            ],
+            "payments": [{"payment_method_id": 1, "means_payment_id": 10, "value_paid": "107100.00"}],
+        }
+        data.update(overrides)
+        return data
+
+    def create(self, **overrides):
+        return self.client.post(
+            "/api/invoicing/invoices/", self.payload(**overrides), format="json", HTTP_X_COMPANY_ID=str(self.company.pk)
+        )
+
+    def test_create_draft_recalculates_and_keeps_stock(self):
+        response = self.create()
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["subtotal_net"], "90000.00")
+        self.assertEqual(response.data["tax_total"], "17100.00")
+        self.assertEqual(response.data["total"], "107100.00")
+        self.assertEqual(response.data["version"], 1)
+        self.assertEqual(response.data["status"], "draft")
+        self.assertEqual(response.data["lines"][0]["net_amount"], "90000.00")
+        self.assertEqual(response.data["lines"][0]["taxes"][0]["taxable_base"], "90000.00")
+        self.assertEqual(
+            StockBalance.objects.get(variant=self.catalog["variant"]).quantity, Decimal("5.000")
+        )
+
+    def test_client_totals_are_ignored(self):
+        response = self.create(total="1.00", subtotal_net="1.00", subtotal_gross="1.00", tax_total="1.00")
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["total"], "107100.00")
+
+    def test_seller_cannot_override_price(self):
+        seller = User.objects.create_user(email="seller@invoice.test", password="x", full_name="Seller")
+        TenantUser.objects.create(tenant=self.company.tenant, user=seller, role=TenantUser.Role.SELLER)
+        client = APIClient()
+        client.force_authenticate(seller)
+        data = self.payload()
+        data["lines"][0]["unit_price"] = "100"
+        response = client.post(
+            "/api/invoicing/invoices/", data, format="json", HTTP_X_COMPANY_ID=str(self.company.pk)
+        )
+        self.assertEqual(response.status_code, 400, response.data)
+
+    def test_owner_can_override_price(self):
+        data = self.payload()
+        data["lines"][0]["unit_price"] = "1000"
+        data["payments"] = [{"payment_method_id": 1, "means_payment_id": 10, "value_paid": "2142.00"}]
+        response = self.client.post(
+            "/api/invoicing/invoices/", data, format="json", HTTP_X_COMPANY_ID=str(self.company.pk)
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["subtotal_gross"], "2000.00")
+
+    def test_idempotent_client_uuid(self):
+        import uuid
+
+        client_uuid = str(uuid.uuid4())
+        first = self.create(client_uuid=client_uuid)
+        second = self.create(client_uuid=client_uuid)
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(first.data["id"], second.data["id"])
+        self.assertEqual(SalesInvoice.objects.filter(company=self.company).count(), 1)
+
+    def test_version_conflict_returns_409(self):
+        created = self.create()
+        invoice_id = created.data["id"]
+        data = self.payload(version=1)
+        first = self.client.put(
+            f"/api/invoicing/invoices/{invoice_id}/", data, format="json", HTTP_X_COMPANY_ID=str(self.company.pk)
+        )
+        self.assertEqual(first.status_code, 200, first.data)
+        stale = self.client.put(
+            f"/api/invoicing/invoices/{invoice_id}/", data, format="json", HTTP_X_COMPANY_ID=str(self.company.pk)
+        )
+        self.assertEqual(stale.status_code, 409, stale.data)
+
+    def test_stock_is_validated_without_moving_it(self):
+        data = self.payload()
+        data["lines"][0]["quantity"] = "6"
+        response = self.client.post(
+            "/api/invoicing/invoices/", data, format="json", HTTP_X_COMPANY_ID=str(self.company.pk)
+        )
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("Stock insuficiente", str(response.data))
+        self.assertEqual(StockBalance.objects.get(variant=self.catalog["variant"]).quantity, Decimal("5.000"))
+
+    def test_company_isolation(self):
+        other = make_company(name="Otra")
+        make_catalog(other)
+        other_user = User.objects.create_user(email="other@invoice.test", password="x", full_name="Other")
+        TenantUser.objects.create(tenant=other.tenant, user=other_user, role=TenantUser.Role.OWNER)
+        created = self.create()
+        client = APIClient()
+        client.force_authenticate(other_user)
+        response = client.get(
+            f"/api/invoicing/invoices/{created.data['id']}/", HTTP_X_COMPANY_ID=str(other.pk)
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_delete_only_drafts(self):
+        created = self.create()
+        invoice = SalesInvoice.objects.get(pk=created.data["id"])
+        response = self.client.delete(
+            f"/api/invoicing/invoices/{invoice.pk}/", HTTP_X_COMPANY_ID=str(self.company.pk)
+        )
+        self.assertEqual(response.status_code, 204)
+        invoice = SalesInvoice.objects.create(
+            company=self.company, customer_name="X", customer_dni="1", status="validated"
+        )
+        response = self.client.delete(
+            f"/api/invoicing/invoices/{invoice.pk}/", HTTP_X_COMPANY_ID=str(self.company.pk)
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_credit_requires_due_date(self):
+        data = self.payload()
+        data["payments"] = [{"payment_method_id": 2, "means_payment_id": 30, "value_paid": "107100.00"}]
+        response = self.client.post(
+            "/api/invoicing/invoices/", data, format="json", HTTP_X_COMPANY_ID=str(self.company.pk)
+        )
+        self.assertEqual(response.status_code, 400, response.data)
+
+    def test_drafts_filter_and_line_snapshot(self):
+        created = self.create()
+        listing = self.client.get(
+            "/api/invoicing/invoices/", {"status_group": "drafts"}, HTTP_X_COMPANY_ID=str(self.company.pk)
+        )
+        self.assertEqual(listing.data["count"], 1)
+        line = SalesInvoiceLine.objects.get(invoice_id=created.data["id"])
+        self.assertEqual(line.unit_code, "1093")
+        self.assertEqual(line.product_name, "Camiseta negra")
+        self.assertEqual(line.variant_sku, "CAM-N")
+
+    def test_customer_id_is_resolved_by_tenant(self):
+        from apps.contacts.models import CommercialContact
+
+        contact = CommercialContact.objects.create(
+            tenant=self.company.tenant,
+            contact_type="customer",
+            company_name="Cliente Registrado",
+            dni="901222333",
+            email="registrado@example.com",
+            identity_document_id="1",
+            identity_document_code="13",
+        )
+        data = self.payload()
+        data.pop("customer")
+        data["customer_id"] = str(contact.id)
+        response = self.client.post(
+            "/api/invoicing/invoices/", data, format="json", HTTP_X_COMPANY_ID=str(self.company.pk)
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["customer_name"], "Cliente Registrado")
+        self.assertEqual(response.data["customer_snapshot"]["email"], "registrado@example.com")
+
+    def test_price_including_tax_is_stored_with_net_unit_price(self):
+        variant = self.catalog["variant"]
+        variant.base_price = Decimal("119000.0000")
+        variant.final_price = Decimal("119000.0000")
+        variant.price_includes_tax = True
+        variant.save(update_fields=["base_price", "final_price", "price_includes_tax"])
+        data = self.payload()
+        data["lines"] = [{"variant_id": variant.id, "quantity": "1"}]
+        data["payments"] = [{"payment_method_id": 1, "means_payment_id": 10, "value_paid": "119000.00"}]
+        response = self.client.post(
+            "/api/invoicing/invoices/", data, format="json", HTTP_X_COMPANY_ID=str(self.company.pk)
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["subtotal_net"], "100000.00")
+        self.assertEqual(response.data["tax_total"], "19000.00")
+        self.assertEqual(response.data["total"], "119000.00")
+        self.assertEqual(response.data["lines"][0]["net_unit_price"], "100000.0000")
+        self.assertEqual(
+            response.data["matias_money"]["lines"][0]["price_amount"], "100000.0000"
+        )
