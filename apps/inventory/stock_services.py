@@ -4,7 +4,7 @@ import json
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import Max, Sum
 from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
 
@@ -220,6 +220,20 @@ def confirm(*, company, tenant, movement_id, actor, audit):
             raise ValidationError({"lines": "El saldo inicial solo se permite antes de cualquier movimiento."})
         direction = -1 if line.direction == StockMovementLine.DIRECTION_OUT else 1
         result = balance.quantity + direction * line.quantity
+        if direction < 0 and result >= 0:
+            from apps.invoicing.models import StockReservation
+
+            reserved = (
+                StockReservation.objects.filter(
+                    company=company,
+                    variant=variant,
+                    location=location,
+                    status=StockReservation.STATUS_ACTIVE,
+                ).aggregate(total=Sum("quantity"))["total"]
+                or Decimal("0")
+            )
+            if result < reserved:
+                raise ValidationError({"lines": "El movimiento afectaría existencias reservadas por facturación."})
         if result < 0:
             raise ValidationError({"lines": "El movimiento dejaría existencias negativas."})
         line.balance_before = balance.quantity

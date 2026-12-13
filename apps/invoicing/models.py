@@ -13,6 +13,7 @@ class SalesInvoice(models.Model):
     STATUS_PENDING = "pending"
     STATUS_VALIDATED = "validated"
     STATUS_REJECTED = "rejected"
+    STATUS_UNCERTAIN = "uncertain"
     STATUSES = [
         (STATUS_DRAFT, "Borrador"),
         (STATUS_PREPARED, "Preparada"),
@@ -20,6 +21,7 @@ class SalesInvoice(models.Model):
         (STATUS_PENDING, "Pendiente DIAN"),
         (STATUS_VALIDATED, "Validada"),
         (STATUS_REJECTED, "Rechazada"),
+        (STATUS_UNCERTAIN, "Estado incierto"),
     ]
 
     PAYMENT_CASH = "cash"
@@ -67,6 +69,16 @@ class SalesInvoice(models.Model):
     number = models.CharField(max_length=40, null=True, blank=True)
     document_uuid = models.UUIDField(null=True, blank=True)
     client_uuid = models.UUIDField(null=True, blank=True)
+    fiscal_number = models.CharField(max_length=60, blank=True, default="")
+    cufe = models.CharField(max_length=160, blank=True, default="")
+    inventory_state = models.CharField(max_length=20, blank=True, default="")
+    quota_state = models.CharField(max_length=20, blank=True, default="")
+    quota_balance = models.ForeignKey("billing.SubscriptionModuleBalance", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    inventory_movement = models.ForeignKey("inventory.StockMovement", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    last_error = models.TextField(blank=True, default="")
+    sent_at = models.DateTimeField(null=True, blank=True)
+    validated_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.TextField(blank=True, default="")
     version = models.PositiveIntegerField(default=1)
     issued_at = models.DateTimeField(null=True, blank=True)
     created_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
@@ -226,3 +238,65 @@ class InvoiceFiscalPreparation(models.Model):
         db_table = "invoicing_fiscal_preparation"
         ordering = ["-created_at"]
         indexes = [models.Index(fields=["invoice", "status"], name="inv_fiscal_prep_invoice_idx")]
+
+class StockReservation(models.Model):
+    """Reserva temporal de stock para una emisión; no es salida física ni Kardex."""
+
+    STATUS_ACTIVE = "active"
+    STATUS_CONSUMED = "consumed"
+    STATUS_RELEASED = "released"
+    STATUSES = [(STATUS_ACTIVE, "Activa"), (STATUS_CONSUMED, "Consumida"), (STATUS_RELEASED, "Liberada")]
+
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="stock_reservations")
+    invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, related_name="stock_reservations")
+    variant = models.ForeignKey("inventory.ProductVariant", on_delete=models.PROTECT, related_name="+")
+    location = models.ForeignKey("inventory.StorageLocation", on_delete=models.PROTECT, related_name="+")
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    status = models.CharField(max_length=12, choices=STATUSES, default=STATUS_ACTIVE)
+    emission_ref = models.UUIDField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    consumed_at = models.DateTimeField(null=True, blank=True)
+    released_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "invoicing_stock_reservation"
+        constraints = [models.UniqueConstraint(fields=["invoice", "variant", "location"], name="inv_reservation_unique_line")]
+        indexes = [models.Index(fields=["company", "status", "location"], name="inv_res_company_status_idx")]
+
+
+class InvoiceEmissionAttempt(models.Model):
+    STATUS_QUEUED = "queued"
+    STATUS_SENDING = "sending"
+    STATUS_VALIDATED = "validated"
+    STATUS_REJECTED = "rejected"
+    STATUS_UNCERTAIN = "uncertain"
+    STATUS_FAILED = "failed"
+    STATUSES = [
+        (STATUS_QUEUED, "En cola"), (STATUS_SENDING, "Enviando"), (STATUS_VALIDATED, "Validado"),
+        (STATUS_REJECTED, "Rechazado"), (STATUS_UNCERTAIN, "Incierto"), (STATUS_FAILED, "Fallido"),
+    ]
+
+    invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, related_name="emission_attempts")
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="+")
+    environment = models.CharField(max_length=20, default="sandbox")
+    preparation = models.ForeignKey(InvoiceFiscalPreparation, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    document_uuid = models.UUIDField()
+    matias_uuid = models.CharField(max_length=120, blank=True, default="")
+    fiscal_number = models.CharField(max_length=60, blank=True, default="")
+    status = models.CharField(max_length=16, choices=STATUSES, default=STATUS_QUEUED)
+    attempt_number = models.PositiveIntegerField(default=1)
+    http_status = models.PositiveIntegerField(null=True, blank=True)
+    provider_code = models.CharField(max_length=80, blank=True, default="")
+    is_valid = models.BooleanField(null=True, blank=True)
+    dian_status_code = models.CharField(max_length=10, blank=True, default="")
+    message = models.TextField(blank=True, default="")
+    response_summary = models.JSONField(default=dict, blank=True)
+    created_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "invoicing_emission_attempt"
+        ordering = ["-created_at"]
+        constraints = [models.UniqueConstraint(fields=["invoice", "attempt_number"], name="inv_attempt_unique_number")]
+        indexes = [models.Index(fields=["company", "status", "created_at"], name="inv_attempt_company_status_idx")]

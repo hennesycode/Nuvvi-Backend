@@ -1,6 +1,7 @@
 from datetime import date
 from decimal import Decimal
 
+from django.conf import settings
 from django.core.cache import cache
 from django.db.models import Q, Sum
 from django.shortcuts import get_object_or_404
@@ -25,6 +26,7 @@ from .serializers import (
     save_draft,
 )
 from .fiscal import FiscalError, fetch_resolutions, latest_preparation, prepare_invoice
+from .emission import EmissionError, confirm_inventory, process_attempt, reconcile_attempt, start_emission
 
 INVOICE_WRITE_ROLES = {
     TenantUser.Role.OWNER,
@@ -270,3 +272,108 @@ class InvoicePreparationView(InvoicePortalMixin, APIView):
                 "stale": preparation.invoice_version != invoice.version,
             }
         )
+
+class InvoiceIssueView(InvoicePortalMixin, APIView):
+    @extend_schema(request=None, responses={202: OpenApiTypes.OBJECT})
+    def post(self, request, invoice_id):
+        company, _, _ = resolve_portal_company(
+            request,
+            allowed_roles=INVOICE_WRITE_ROLES,
+            require_explicit=True,
+            denied_message="Tu rol no puede emitir facturas.",
+        )
+        invoice = get_object_or_404(SalesInvoice, company=company, pk=invoice_id)
+        preparation = latest_preparation(invoice)
+        if not preparation:
+            raise ValidationError({"detail": "Prepara la factura antes de emitir."})
+        try:
+            attempt = start_emission(invoice, preparation, actor=request.user)
+        except EmissionError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+        if invoice.company.environment == "sandbox" and getattr(settings, "INVOICE_EMISSION_INLINE", True):
+            attempt = process_attempt(attempt.pk, actor=request.user)
+            invoice.refresh_from_db()
+        return Response(
+            {
+                "attempt_id": str(attempt.pk),
+                "status": attempt.status,
+                "attempt_number": attempt.attempt_number,
+                "invoice_status": SalesInvoice.objects.get(pk=invoice.pk).status,
+            },
+            status=202,
+        )
+
+
+class InvoiceEmissionView(InvoicePortalMixin, APIView):
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def get(self, request, invoice_id):
+        company = self.portal()[0]
+        invoice = get_object_or_404(SalesInvoice, company=company, pk=invoice_id)
+        attempt = invoice.emission_attempts.order_by("-attempt_number").first()
+        return Response(
+            {
+                "invoice_status": invoice.status,
+                "fiscal_number": invoice.fiscal_number,
+                "cufe": invoice.cufe,
+                "inventory_state": invoice.inventory_state,
+                "quota_state": invoice.quota_state,
+                "last_error": invoice.last_error,
+                "rejection_reason": invoice.rejection_reason,
+                "validated_at": invoice.validated_at,
+                "attempt": {
+                    "id": str(attempt.pk),
+                    "status": attempt.status,
+                    "attempt_number": attempt.attempt_number,
+                    "http_status": attempt.http_status,
+                    "provider_code": attempt.provider_code,
+                    "is_valid": attempt.is_valid,
+                    "dian_status_code": attempt.dian_status_code,
+                    "message": attempt.message,
+                    "matias_uuid": attempt.matias_uuid,
+                    "fiscal_number": attempt.fiscal_number,
+                } if attempt else None,
+            }
+        )
+
+
+class InvoiceReconcileView(InvoicePortalMixin, APIView):
+    @extend_schema(request=None, responses={200: OpenApiTypes.OBJECT})
+    def post(self, request, invoice_id):
+        company, _, _ = resolve_portal_company(
+            request,
+            allowed_roles=INVOICE_WRITE_ROLES,
+            require_explicit=True,
+            denied_message="Tu rol no puede conciliar facturas.",
+        )
+        invoice = get_object_or_404(SalesInvoice, company=company, pk=invoice_id)
+        attempt = invoice.emission_attempts.order_by("-attempt_number").first()
+        if not attempt:
+            raise ValidationError({"detail": "No hay un intento de emisión para conciliar."})
+        try:
+            attempt = reconcile_attempt(attempt.pk, actor=request.user)
+        except EmissionError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+        invoice.refresh_from_db()
+        return Response({"attempt_status": attempt.status, "invoice_status": invoice.status, "last_error": invoice.last_error})
+
+
+class InvoiceInventoryReconfirmView(InvoicePortalMixin, APIView):
+    @extend_schema(request=None, responses={200: OpenApiTypes.OBJECT})
+    def post(self, request, invoice_id):
+        company, _, _ = resolve_portal_company(
+            request,
+            allowed_roles=INVOICE_WRITE_ROLES,
+            require_explicit=True,
+            denied_message="Tu rol no puede confirmar inventario.",
+        )
+        invoice = get_object_or_404(SalesInvoice, company=company, pk=invoice_id)
+        if invoice.status != SalesInvoice.STATUS_VALIDATED:
+            raise ValidationError({"detail": "Solo se confirma inventario de facturas validadas."})
+        try:
+            invoice = confirm_inventory(invoice, actor=request.user)
+        except Exception as exc:
+            SalesInvoice.objects.filter(pk=invoice.pk).update(
+                inventory_state="pending", last_error=f"Inventario pendiente: {exc}", updated_at=timezone.now()
+            )
+            return Response({"detail": "No se pudo confirmar el inventario.", "error": str(exc)[:300]}, status=409)
+        return Response({"inventory_state": invoice.inventory_state, "movement": invoice.inventory_movement_id})

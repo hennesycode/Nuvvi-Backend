@@ -1,0 +1,398 @@
+"""Emisión de facturas: reservas, intento persistido, MATIAS y confirmación fiscal."""
+from __future__ import annotations
+
+import re
+import uuid
+from decimal import Decimal
+from urllib.parse import urlencode
+
+from django.db import transaction
+from django.db.models import Max, Sum
+from django.utils import timezone
+
+from apps.billing.models import SubscriptionModuleBalance
+from apps.companies.models import CompanyProviderLink
+from apps.dian.matias_service import decrypt_secret, get_connection, is_token_expired, matias_request
+from apps.inventory import stock_services
+from apps.inventory.models import StockBalance, StockMovement
+from apps.invoicing.models import (
+    InvoiceEmissionAttempt,
+    InvoiceFiscalPreparation,
+    SalesInvoice,
+    StockReservation,
+)
+from .fiscal import FiscalError
+
+
+class EmissionError(FiscalError):
+    pass
+
+
+def _connection(company):
+    connection = get_connection(company.environment)
+    if not connection.enabled or not connection.base_url or not connection.encrypted_access_token or is_token_expired(connection):
+        raise EmissionError("La conexión MATIAS no está activa o el token venció.", code="matias_not_configured")
+    link = CompanyProviderLink.objects.filter(
+        company=company,
+        provider=CompanyProviderLink.PROVIDER_MATIAS,
+        environment=company.environment,
+    ).exclude(matias_client_uuid="").first()
+    if not link:
+        raise EmissionError("La empresa no tiene vínculo MATIAS con client_uuid.", code="matias_link_missing")
+    return connection, link
+
+
+def _active_balance(company):
+    now = timezone.now()
+    return (
+        SubscriptionModuleBalance.objects.select_for_update()
+        .filter(
+            company=company,
+            tenant_id=company.tenant_id,
+            module=SubscriptionModuleBalance.Module.INVOICING,
+            status=SubscriptionModuleBalance.Status.ACTIVE,
+            period_starts_at__lte=now,
+            period_ends_at__gt=now,
+        )
+        .order_by("period_ends_at")
+        .first()
+    )
+
+
+def reserve_resources(invoice):
+    """Reserva stock y cupo antes de transmitir. Idempotente por factura."""
+    with transaction.atomic():
+        invoice = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
+        if invoice.status in (SalesInvoice.STATUS_VALIDATED, SalesInvoice.STATUS_REJECTED):
+            raise EmissionError("La factura ya está en un estado final.", code="invoice_final")
+        if invoice.inventory_state != "confirmed" and invoice.inventory_state != "reserved":
+            if not invoice.location_id:
+                raise EmissionError("La factura no tiene ubicación de salida.", code="location_required")
+            quantities: dict[int, Decimal] = {}
+            for line in invoice.lines.all():
+                if not line.variant_id:
+                    raise EmissionError("Una línea no tiene variante válida.", code="variant_missing")
+                quantities[line.variant_id] = quantities.get(line.variant_id, Decimal("0")) + line.quantity
+            for variant_id, quantity in sorted(quantities.items()):
+                balance = (
+                    StockBalance.objects.select_for_update()
+                    .filter(company=invoice.company, variant_id=variant_id, location_id=invoice.location_id)
+                    .first()
+                )
+                if not balance:
+                    raise EmissionError("No hay existencias para una de las variantes.", code="stock_missing")
+                reserved_others = (
+                    StockReservation.objects.filter(
+                        company=invoice.company,
+                        variant_id=variant_id,
+                        location_id=invoice.location_id,
+                        status=StockReservation.STATUS_ACTIVE,
+                    )
+                    .exclude(invoice=invoice)
+                    .aggregate(total=Sum("quantity"))["total"]
+                    or Decimal("0")
+                )
+                available = balance.quantity - reserved_others
+                if quantity > available:
+                    raise EmissionError(
+                        f"Stock insuficiente para la variante {variant_id}: disponible {available}.",
+                        code="stock_insufficient",
+                    )
+                StockReservation.objects.update_or_create(
+                    invoice=invoice,
+                    variant_id=variant_id,
+                    location_id=invoice.location_id,
+                    defaults={
+                        "company": invoice.company,
+                        "quantity": quantity,
+                        "status": StockReservation.STATUS_ACTIVE,
+                        "emission_ref": invoice.document_uuid,
+                    },
+                )
+            invoice.inventory_state = "reserved"
+        if invoice.quota_state not in ("reserved", "consumed"):
+            balance = _active_balance(invoice.company)
+            if not balance:
+                raise EmissionError("No hay cupo de facturación vigente.", code="quota_missing")
+            if balance.remaining_documents - balance.committed_documents < 1:
+                raise EmissionError("El cupo de documentos está agotado.", code="quota_exhausted")
+            balance.committed_documents += 1
+            balance.save(update_fields=["committed_documents", "updated_at"])
+            invoice.quota_balance = balance
+            invoice.quota_state = "reserved"
+        invoice.save(update_fields=["inventory_state", "quota_state", "quota_balance", "updated_at"])
+        return invoice
+
+
+def release_resources(invoice):
+    with transaction.atomic():
+        invoice = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
+        if invoice.inventory_state == "confirmed":
+            return
+        invoice.stock_reservations.filter(status=StockReservation.STATUS_ACTIVE).update(
+            status=StockReservation.STATUS_RELEASED, released_at=timezone.now()
+        )
+        if invoice.quota_state == "reserved" and invoice.quota_balance_id:
+            balance = SubscriptionModuleBalance.objects.select_for_update().get(pk=invoice.quota_balance_id)
+            balance.committed_documents = max(balance.committed_documents - 1, 0)
+            balance.save(update_fields=["committed_documents", "updated_at"])
+        if invoice.inventory_state == "reserved":
+            invoice.inventory_state = "released"
+        if invoice.quota_state == "reserved":
+            invoice.quota_state = "released"
+        invoice.save(update_fields=["inventory_state", "quota_state", "updated_at"])
+
+
+def _consume_quota(invoice):
+    if invoice.quota_state == "consumed" or not invoice.quota_balance_id:
+        return
+    with transaction.atomic():
+        balance = SubscriptionModuleBalance.objects.select_for_update().get(pk=invoice.quota_balance_id)
+        if invoice.quota_state == "reserved":
+            balance.committed_documents = max(balance.committed_documents - 1, 0)
+        if balance.consumed_documents + 1 > balance.quota:
+            raise EmissionError("El consumo excedería el cupo contratado.", code="quota_exhausted")
+        balance.consumed_documents += 1
+        balance.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
+        SalesInvoice.objects.filter(pk=invoice.pk).update(quota_state="consumed", updated_at=timezone.now())
+
+
+def confirm_inventory(invoice, actor=None):
+    """Confirma la salida una sola vez. Si falla, la factura sigue validada con inventario pendiente."""
+    invoice = SalesInvoice.objects.get(pk=invoice.pk)
+    if invoice.inventory_state == "confirmed":
+        return invoice
+    key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"invoice-stock:{invoice.id}"))
+    existing = StockMovement.objects.filter(company=invoice.company, idempotency_key=key).first()
+    if existing and existing.status == StockMovement.CONFIRMED:
+        SalesInvoice.objects.filter(pk=invoice.pk).update(
+            inventory_state="confirmed", inventory_movement=existing, updated_at=timezone.now()
+        )
+        return SalesInvoice.objects.get(pk=invoice.pk)
+    with transaction.atomic():
+        locked = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
+        locked.stock_reservations.filter(status=StockReservation.STATUS_ACTIVE).update(
+            status=StockReservation.STATUS_CONSUMED, consumed_at=timezone.now()
+        )
+        movement = stock_services.create_draft(
+            company=invoice.company,
+            actor=actor or invoice.created_by,
+            data={
+                "movement_type": StockMovement.OUT,
+                "reason": "Factura electrónica",
+                "reference": invoice.fiscal_number or str(invoice.id),
+                "observations": f"Salida por factura {invoice.id}",
+                "idempotency_key": key,
+                "lines": [
+                    {"variant": line.variant_id, "location": invoice.location_id, "quantity": line.quantity}
+                    for line in invoice.lines.all()
+                ],
+            },
+        )
+        if movement.status == StockMovement.DRAFT:
+            stock_services.confirm(
+                company=invoice.company,
+                tenant=invoice.company.tenant,
+                movement_id=movement.pk,
+                actor=actor or invoice.created_by,
+                audit=lambda _movement: None,
+            )
+        locked.inventory_state = "confirmed"
+        locked.inventory_movement = movement
+        locked.last_error = ""
+        locked.save(update_fields=["inventory_state", "inventory_movement", "last_error", "updated_at"])
+    return SalesInvoice.objects.get(pk=invoice.pk)
+
+
+def _extract_fiscal_number(data):
+    for container in (data, data.get("data") if isinstance(data.get("data"), dict) else {}):
+        for key in ("document_number", "number", "fiscal_number"):
+            if isinstance(container, dict) and container.get(key):
+                return str(container[key])
+    message = str((data.get("response") or {}).get("StatusMessage") or "")
+    match = re.search(r"\b([A-Z]{2,6}\d{1,12}|\d{1,20})\b", message.replace(",", " "))
+    return match.group(1) if match else ""
+
+
+def _response_classification(response):
+    data = response.get("data") if isinstance(response.get("data"), dict) else {}
+    fiscal = data.get("response") if isinstance(data.get("response"), dict) else None
+    status = response.get("status_code") or 0
+    code = str(data.get("error_code") or data.get("code") or (fiscal or {}).get("StatusCode") or "")
+    if response.get("error_type") == "TIMEOUT" or status in (0, 409, 500, 502, 503, 504):
+        return "uncertain", code, data
+    if status in (400, 404):
+        return "uncertain", code or "UUID_ALREADY_USED", data
+    if status == 422:
+        return "rejected", code or "VALIDATION_ERROR", data
+    if fiscal and fiscal.get("IsValid") == "true" and str(fiscal.get("StatusCode")) == "00":
+        return "accepted", code or "00", data
+    if fiscal and str(fiscal.get("StatusCode")) == "98":
+        return "uncertain", "98", data
+    if fiscal and fiscal.get("IsValid") == "false":
+        return "rejected", code or "DIAN_REJECTED", data
+    if not response.get("ok"):
+        return "uncertain", code, data
+    return "uncertain", code or "UNCONFIRMED", data
+
+
+def _apply_accepted(invoice, attempt, data, actor=None):
+    fiscal = data.get("response") or {}
+    cufe = str(data.get("XmlDocumentKey") or fiscal.get("XmlDocumentKey") or "")
+    number = _extract_fiscal_number(data)
+    with transaction.atomic():
+        locked = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
+        locked.status = SalesInvoice.STATUS_VALIDATED
+        locked.fiscal_number = number or locked.fiscal_number
+        locked.cufe = cufe or locked.cufe
+        locked.validated_at = timezone.now()
+        locked.rejection_reason = ""
+        locked.last_error = ""
+        locked.save(update_fields=["status", "fiscal_number", "cufe", "validated_at", "rejection_reason", "last_error", "updated_at"])
+    InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+        status=InvoiceEmissionAttempt.STATUS_VALIDATED,
+        is_valid=True,
+        dian_status_code=str(fiscal.get("StatusCode") or ""),
+        fiscal_number=number,
+        message=str(fiscal.get("StatusMessage") or ""),
+        response_summary={
+            "StatusCode": fiscal.get("StatusCode"),
+            "StatusMessage": fiscal.get("StatusMessage"),
+            "IsValid": fiscal.get("IsValid"),
+            "XmlDocumentKey": cufe,
+        },
+        updated_at=timezone.now(),
+    )
+    try:
+        confirm_inventory(invoice, actor=actor)
+    except Exception as exc:
+        SalesInvoice.objects.filter(pk=invoice.pk).update(
+            inventory_state="pending", last_error=f"Inventario pendiente: {exc}", updated_at=timezone.now()
+        )
+    try:
+        _consume_quota(SalesInvoice.objects.get(pk=invoice.pk))
+    except Exception as exc:
+        SalesInvoice.objects.filter(pk=invoice.pk).update(
+            last_error=f"Cupo pendiente: {exc}", updated_at=timezone.now()
+        )
+    return SalesInvoice.objects.get(pk=invoice.pk)
+
+
+def process_attempt(attempt_id, actor=None):
+    attempt = InvoiceEmissionAttempt.objects.select_related("invoice", "company", "preparation").get(pk=attempt_id)
+    invoice = attempt.invoice
+    if attempt.status in (InvoiceEmissionAttempt.STATUS_VALIDATED, InvoiceEmissionAttempt.STATUS_REJECTED):
+        return attempt
+    if attempt.status == InvoiceEmissionAttempt.STATUS_SENDING:
+        return attempt
+    if invoice.status == SalesInvoice.STATUS_VALIDATED:
+        return attempt
+    preparation = attempt.preparation
+    if not preparation or preparation.status != InvoiceFiscalPreparation.STATUS_PREPARED or preparation.invoice_version != invoice.version:
+        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+            status=InvoiceEmissionAttempt.STATUS_FAILED,
+            message="La preparación fiscal no corresponde a la versión vigente.",
+            updated_at=timezone.now(),
+        )
+        return attempt
+    connection, link = _connection(attempt.company)
+    token = decrypt_secret(connection.encrypted_access_token)
+    InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+        status=InvoiceEmissionAttempt.STATUS_SENDING, updated_at=timezone.now()
+    )
+    SalesInvoice.objects.filter(pk=invoice.pk).update(status=SalesInvoice.STATUS_SENDING, sent_at=timezone.now(), updated_at=timezone.now())
+    query = urlencode({"client_uuid": link.matias_client_uuid})
+    response = matias_request(
+        connection,
+        f"/auto-increment/invoices?{query}",
+        method="POST",
+        token=token,
+        payload=preparation.payload,
+        timeout=25,
+    )
+    classification, code, data = _response_classification(response)
+    fiscal = data.get("response") if isinstance(data.get("response"), dict) else {}
+    InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+        http_status=response.get("status_code"),
+        provider_code=code,
+        matias_uuid=str(data.get("uuid") or ""),
+        dian_status_code=str(fiscal.get("StatusCode") or ""),
+        message=str(data.get("message") or fiscal.get("StatusMessage") or response.get("error") or "")[:2000],
+        response_summary={
+            "success": data.get("success"),
+            "StatusCode": fiscal.get("StatusCode"),
+            "StatusMessage": fiscal.get("StatusMessage"),
+            "IsValid": fiscal.get("IsValid"),
+            "uuid": data.get("uuid"),
+            "warning_codes": [w.get("code") for w in data.get("warnings", []) if isinstance(w, dict)],
+        },
+        updated_at=timezone.now(),
+    )
+    if classification == "accepted":
+        _apply_accepted(invoice, attempt, data, actor=actor)
+    elif classification == "rejected":
+        SalesInvoice.objects.filter(pk=invoice.pk).update(
+            status=SalesInvoice.STATUS_REJECTED,
+            rejection_reason=str(fiscal.get("StatusMessage") or data.get("message") or "Rechazo fiscal.")[:2000],
+            updated_at=timezone.now(),
+        )
+        release_resources(invoice)
+        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+            status=InvoiceEmissionAttempt.STATUS_REJECTED, is_valid=False, updated_at=timezone.now()
+        )
+    else:
+        SalesInvoice.objects.filter(pk=invoice.pk).update(
+            status=SalesInvoice.STATUS_UNCERTAIN,
+            last_error=str(data.get("message") or response.get("error") or "Resultado fiscal incierto.")[:2000],
+            updated_at=timezone.now(),
+        )
+        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+            status=InvoiceEmissionAttempt.STATUS_UNCERTAIN, updated_at=timezone.now()
+        )
+    return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
+
+
+def start_emission(invoice, preparation, *, actor=None):
+    if invoice.status not in (SalesInvoice.STATUS_DRAFT, SalesInvoice.STATUS_PREPARED, SalesInvoice.STATUS_REJECTED):
+        raise EmissionError("La factura no está en un estado emisible.", code="invalid_state")
+    if preparation.status != InvoiceFiscalPreparation.STATUS_PREPARED or preparation.invoice_version != invoice.version:
+        raise EmissionError("La preparación fiscal está desactualizada.", code="stale_preparation")
+    if not preparation.payload or preparation.payload.get("document_number"):
+        raise EmissionError("El payload no es válido para numeración automática.", code="invalid_payload")
+    reserve_resources(invoice)
+    with transaction.atomic():
+        last = invoice.emission_attempts.aggregate(value=Max("attempt_number"))["value"] or 0
+        attempt = InvoiceEmissionAttempt.objects.create(
+            invoice=invoice,
+            company=invoice.company,
+            environment=invoice.company.environment,
+            preparation=preparation,
+            document_uuid=preparation.document_uuid,
+            attempt_number=last + 1,
+            created_by=actor,
+        )
+        SalesInvoice.objects.filter(pk=invoice.pk).update(
+            status=SalesInvoice.STATUS_PREPARED, updated_at=timezone.now()
+        )
+    return attempt
+
+
+def reconcile_attempt(attempt_id, actor=None):
+    attempt = InvoiceEmissionAttempt.objects.select_related("invoice", "company").get(pk=attempt_id)
+    invoice = attempt.invoice
+    if invoice.status == SalesInvoice.STATUS_VALIDATED:
+        return attempt
+    connection, link = _connection(attempt.company)
+    token = decrypt_secret(connection.encrypted_access_token)
+    lookup = attempt.matias_uuid or str(attempt.document_uuid)
+    query = urlencode({"client_uuid": link.matias_client_uuid})
+    response = matias_request(connection, f"/documents/{lookup}?{query}", token=token, timeout=20)
+    classification, code, data = _response_classification(response)
+    if classification == "accepted":
+        _apply_accepted(invoice, attempt, data, actor=actor)
+        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(status=InvoiceEmissionAttempt.STATUS_VALIDATED, updated_at=timezone.now())
+    elif classification == "rejected":
+        release_resources(invoice)
+        SalesInvoice.objects.filter(pk=invoice.pk).update(status=SalesInvoice.STATUS_REJECTED, updated_at=timezone.now())
+        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(status=InvoiceEmissionAttempt.STATUS_REJECTED, updated_at=timezone.now())
+    return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)

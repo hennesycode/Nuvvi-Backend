@@ -3,8 +3,12 @@ from rest_framework.routers import DefaultRouter
 
 from .views import (
     AcquirerLookupView,
+    InvoiceEmissionView,
+    InvoiceInventoryReconfirmView,
     InvoicePreparationView,
     InvoicePrepareView,
+    InvoiceIssueView,
+    InvoiceReconcileView,
     InvoiceSummaryView,
     NumberingRangeView,
     SalesInvoiceViewSet,
@@ -19,4 +23,8 @@ urlpatterns = [
     path("numbering-ranges/", NumberingRangeView.as_view(), name="numbering-ranges"),
     path("invoices/<uuid:invoice_id>/prepare/", InvoicePrepareView.as_view(), name="invoice-prepare"),
     path("invoices/<uuid:invoice_id>/preparation/", InvoicePreparationView.as_view(), name="invoice-preparation"),
+    path("invoices/<uuid:invoice_id>/issue/", InvoiceIssueView.as_view(), name="invoice-issue"),
+    path("invoices/<uuid:invoice_id>/emission/", InvoiceEmissionView.as_view(), name="invoice-emission"),
+    path("invoices/<uuid:invoice_id>/reconcile/", InvoiceReconcileView.as_view(), name="invoice-reconcile"),
+    path("invoices/<uuid:invoice_id>/reconfirm-inventory/", InvoiceInventoryReconfirmView.as_view(), name="invoice-reconfirm-inventory"),
 ] + router.urls
