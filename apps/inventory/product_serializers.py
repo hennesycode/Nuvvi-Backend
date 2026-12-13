@@ -62,7 +62,7 @@ class ProductImageSerializer(serializers.ModelSerializer):
         model = ProductImage
         fields = ["id", "alt_text", "is_primary", "position", "width", "height", "variants", "urls"]
 
-    def get_variants(self, obj):
+    def get_variants(self, obj) -> dict:
         if not obj.asset_id:
             return {}
         return {
@@ -74,7 +74,7 @@ class ProductImageSerializer(serializers.ModelSerializer):
             for name, data in (obj.asset.variants or {}).items()
         }
 
-    def get_urls(self, obj):
+    def get_urls(self, obj) -> dict:
         if not obj.asset_id:
             return {}
         return media_services.signed_variant_urls(obj.asset)
@@ -120,22 +120,22 @@ class VariantSerializer(serializers.ModelSerializer):
     def _show_costs(self):
         return bool(self.context.get("show_costs", True))
 
-    def get_cost(self, obj):
+    def get_cost(self, obj) -> str | None:
         return _money(obj.cost) if self._show_costs else None
 
-    def get_base_price(self, obj):
+    def get_base_price(self, obj) -> str | None:
         return _money(obj.base_price)
 
-    def get_final_price(self, obj):
+    def get_final_price(self, obj) -> str | None:
         return _money(obj.final_price)
 
-    def get_tax_amount(self, obj):
+    def get_tax_amount(self, obj) -> str | None:
         return _money(obj.tax_amount)
 
-    def get_margin_percent(self, obj):
+    def get_margin_percent(self, obj) -> str | None:
         return _money(obj.margin_percent) if self._show_costs else None
 
-    def get_markup_percent(self, obj):
+    def get_markup_percent(self, obj) -> str | None:
         return _money(obj.markup_percent) if self._show_costs else None
 
 
@@ -146,7 +146,7 @@ class ProductAttributeUsageReadSerializer(serializers.Serializer):
     attribute_type = serializers.CharField(source="attribute.attribute_type")
     values = serializers.SerializerMethodField()
 
-    def get_values(self, obj):
+    def get_values(self, obj) -> list[dict]:
         return [
             {
                 "id": value.id,
@@ -195,39 +195,39 @@ class ProductListSerializer(serializers.ModelSerializer):
     def _show_costs(self):
         return bool(self.context.get("show_costs", True))
 
-    def get_sku(self, obj):
+    def get_sku(self, obj) -> str:
         variant = self._primary_variant(obj)
         return variant.sku if variant else ""
 
-    def get_unit_name(self, obj):
+    def get_unit_name(self, obj) -> str:
         if not obj.unit_id:
             return ""
         return obj.unit.alias or obj.unit.name
 
-    def get_has_variants(self, obj):
+    def get_has_variants(self, obj) -> bool:
         return obj.product_type == Product.TYPE_VARIANT
 
-    def get_variant_count(self, obj):
+    def get_variant_count(self, obj) -> int:
         annotated = getattr(obj, "variant_count_annotated", None)
         return annotated if annotated is not None else len(self._variants(obj))
 
-    def get_cost(self, obj):
+    def get_cost(self, obj) -> str | None:
         variant = self._primary_variant(obj)
         return _money(variant.cost) if variant and self._show_costs else None
 
-    def get_base_price(self, obj):
+    def get_base_price(self, obj) -> str | None:
         variant = self._primary_variant(obj)
         return _money(variant.base_price) if variant else None
 
-    def get_final_price(self, obj):
+    def get_final_price(self, obj) -> str | None:
         variant = self._primary_variant(obj)
         return _money(variant.final_price) if variant else None
 
-    def get_margin_percent(self, obj):
+    def get_margin_percent(self, obj) -> str | None:
         variant = self._primary_variant(obj)
         return _money(variant.margin_percent) if variant and self._show_costs else None
 
-    def get_primary_image_id(self, obj):
+    def get_primary_image_id(self, obj) -> int | None:
         annotated = getattr(obj, "primary_image_annotated", None)
         if annotated is not None:
             return annotated
@@ -239,7 +239,7 @@ class ProductListSerializer(serializers.ModelSerializer):
             return None
         return obj.images.filter(is_primary=True).values_list("pk", flat=True).first()
 
-    def get_primary_image_urls(self, obj):
+    def get_primary_image_urls(self, obj) -> dict:
         prefetched = getattr(obj, "_primary_images", None)
         image = (
             prefetched[0]
@@ -277,31 +277,31 @@ class ProductDetailSerializer(serializers.ModelSerializer):
             "primary_image_id", "price_summary", "created_at", "updated_at",
         ]
 
-    def get_unit_name(self, obj):
+    def get_unit_name(self, obj) -> str:
         if not obj.unit_id:
             return ""
         return obj.unit.alias or obj.unit.name
 
-    def get_sku(self, obj):
+    def get_sku(self, obj) -> str:
         variants = list(obj.variants.all())
         for variant in variants:
             if variant.is_default:
                 return variant.sku
         return variants[0].sku if variants else ""
 
-    def get_variant_count(self, obj):
+    def get_variant_count(self, obj) -> int:
         return len(list(obj.variants.all()))
 
-    def get_has_variants(self, obj):
+    def get_has_variants(self, obj) -> bool:
         return obj.product_type == Product.TYPE_VARIANT
 
-    def get_primary_image_id(self, obj):
+    def get_primary_image_id(self, obj) -> int | None:
         for image in obj.images.all():
             if image.is_primary:
                 return image.pk
         return None
 
-    def get_price_summary(self, obj):
+    def get_price_summary(self, obj) -> dict:
         summary = product_services.ProductQ.price_summary(obj)
         return {
             "variant_count": summary["variant_count"],
@@ -337,13 +337,13 @@ class PriceHistorySerializer(serializers.ModelSerializer):
     def _show_costs(self):
         return bool(self.context.get("show_costs", True))
 
-    def get_cost(self, obj):
+    def get_cost(self, obj) -> str | None:
         return _money(obj.cost) if self._show_costs else None
 
-    def get_margin_percent(self, obj):
+    def get_margin_percent(self, obj) -> str | None:
         return _money(obj.margin_percent) if self._show_costs else None
 
-    def get_markup_percent(self, obj):
+    def get_markup_percent(self, obj) -> str | None:
         return _money(obj.markup_percent) if self._show_costs else None
 
 
@@ -464,10 +464,10 @@ class ProductWriteSerializer(serializers.Serializer):
         max_length=50, required=False, allow_blank=True, default=""
     )
     product_type = serializers.ChoiceField(
-        choices=[choice[0] for choice in Product.TYPE_CHOICES], default=Product.TYPE_SIMPLE
+        choices=Product.TYPE_CHOICES, default=Product.TYPE_SIMPLE
     )
     tax_behavior = serializers.ChoiceField(
-        choices=[choice[0] for choice in Product.TAX_BEHAVIOR_CHOICES], default=Product.TAX_TAXED
+        choices=Product.TAX_BEHAVIOR_CHOICES, default=Product.TAX_TAXED
     )
     attributes = AttributeEntrySerializer(many=True, required=False)
     taxes = TaxEntrySerializer(many=True, required=False)

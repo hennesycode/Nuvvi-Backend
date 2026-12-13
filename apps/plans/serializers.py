@@ -2,6 +2,7 @@ import re
 
 from django.db import transaction
 from django.db.models import Max
+from drf_spectacular.utils import extend_schema_field, inline_serializer
 from rest_framework import serializers
 from .models import Capability, Plan, PlanBundle, PlanCategory
 
@@ -61,6 +62,9 @@ class PlanSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("El slug debe usar minúsculas, números, guiones o guiones bajos.")
         return value
 
+    @extend_schema_field(inline_serializer(name="ValidatedPlanCapability", fields={
+        "code": serializers.CharField(), "name": serializers.CharField(), "level": serializers.CharField(),
+    }, many=True))
     def get_validated_capabilities(self, obj):
         return [
             {"code": assignment.capability.code, "name": assignment.capability.name, "level": assignment.scope_level}
@@ -70,6 +74,15 @@ class PlanSerializer(serializers.ModelSerializer):
             )
         ]
 
+    @extend_schema_field(inline_serializer(name="PlanCapabilityAssignment", fields={
+        "id": serializers.IntegerField(),
+        "scope_level": serializers.CharField(),
+        "included_in_proposal": serializers.BooleanField(),
+        "capability": inline_serializer(name="PlanCapabilityDetail", fields={
+            "code": serializers.CharField(), "name": serializers.CharField(),
+            "validation_status": serializers.CharField(),
+        }),
+    }, many=True))
     def get_plan_capabilities(self, obj):
         return [{
             "id": assignment.id,

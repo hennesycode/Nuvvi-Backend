@@ -8,6 +8,7 @@ from django.conf import settings
 from django.core.mail import send_mail
 from django.utils import timezone
 from django.utils.html import escape
+from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny, BasePermission, IsAuthenticated
@@ -16,7 +17,11 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.token_blacklist.models import OutstandingToken, BlacklistedToken
 
 from .models import User
-from .serializers import AdminUserSerializer, PasswordChangeSerializer, PasswordSetupSerializer, ProfileUpdateSerializer, UserSerializer
+from .serializers import (
+    AdminUserSerializer, ColombiaLocationsSerializer, DetailResponseSerializer,
+    PasswordChangeSerializer, PasswordSetupInfoSerializer, PasswordSetupSerializer,
+    PortalContextSerializer, ProfileUpdateSerializer, UserSerializer,
+)
 from apps.audit.models import AuditLog
 from apps.audit.services import write_audit_log
 
@@ -79,6 +84,7 @@ class IsSuperAdmin(BasePermission):
 class MeView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(responses=UserSerializer)
     def get(self, request):
         serializer = UserSerializer(request.user)
         return Response(serializer.data)
@@ -87,6 +93,7 @@ class MeView(APIView):
 class ProfileView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(request=ProfileUpdateSerializer, responses=UserSerializer)
     def put(self, request):
         serializer = ProfileUpdateSerializer(request.user, data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -102,6 +109,7 @@ class ProfileView(APIView):
         )
         return Response(UserSerializer(user).data)
 
+    @extend_schema(request=ProfileUpdateSerializer, responses=UserSerializer)
     def patch(self, request):
         serializer = ProfileUpdateSerializer(request.user, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
@@ -121,6 +129,7 @@ class ProfileView(APIView):
 class PasswordChangeView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(request=PasswordChangeSerializer, responses=DetailResponseSerializer)
     def post(self, request):
         serializer = PasswordChangeSerializer(data=request.data, context={"request": request})
         serializer.is_valid(raise_exception=True)
@@ -145,6 +154,7 @@ class PasswordChangeView(APIView):
 class ColombiaLocationsView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(responses=ColombiaLocationsSerializer)
     def get(self, request):
         return Response(_load_colombia_locations())
 
@@ -198,6 +208,7 @@ class AdminUserViewSet(viewsets.ModelViewSet):
             metadata=metadata,
         )
 
+    @extend_schema(request=None, responses=AdminUserSerializer)
     @action(detail=True, methods=["post"], url_path="resend-invitation")
     def resend_invitation(self, request, pk=None):
         user = self.get_object()
@@ -249,12 +260,14 @@ class PasswordSetupView(APIView):
             is_staff=True,
         ).first()
 
+    @extend_schema(responses={200: PasswordSetupInfoSerializer, 404: DetailResponseSerializer})
     def get(self, request, token):
         user = self.get_user(token)
         if not user:
             return Response({"detail": "El enlace no es válido o expiró."}, status=status.HTTP_404_NOT_FOUND)
         return Response({"full_name": user.full_name, "email": user.email})
 
+    @extend_schema(request=PasswordSetupSerializer, responses={200: DetailResponseSerializer, 404: DetailResponseSerializer})
     def post(self, request, token):
         user = self.get_user(token)
         if not user:
@@ -282,6 +295,10 @@ class PasswordSetupView(APIView):
 class PortalContextView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(
+        parameters=[OpenApiParameter("company_id", str, description="Identificador de una empresa autorizada.")],
+        responses={200: PortalContextSerializer, 403: DetailResponseSerializer},
+    )
     def get(self, request):
         from django.db.models import Q
         from apps.companies.models import Company

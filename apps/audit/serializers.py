@@ -20,7 +20,7 @@ class AuditLogSerializer(serializers.ModelSerializer):
             "actor", "actor_name", "actor_email", "actor_username", "actor_identification",
         ]
 
-    def get_created_at_colombia(self, obj):
+    def get_created_at_colombia(self, obj) -> str:
         return timezone.localtime(obj.created_at).strftime("%d/%m/%Y %I:%M:%S %p")
 
 
@@ -47,5 +47,5 @@ class PortalAuditLogSerializer(serializers.ModelSerializer):
             "actor_email",
         ]
 
-    def get_created_at_colombia(self, obj):
+    def get_created_at_colombia(self, obj) -> str:
         return timezone.localtime(obj.created_at).strftime("%d/%m/%Y %I:%M:%S %p")

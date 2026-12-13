@@ -1,5 +1,6 @@
 import logging
 from django.utils import timezone
+from drf_spectacular.utils import extend_schema
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -8,7 +9,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import User
 from .rate_limiter import LoginRateLimiter
-from .serializers import UserSerializer
+from .serializers import DetailResponseSerializer, LoginRateLimitResponseSerializer, LoginRequestSerializer, LoginResponseSerializer, UserSerializer
 from apps.audit.models import AuditLog
 from apps.audit.services import write_audit_log
 
@@ -26,6 +27,7 @@ class LoginView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
 
+    @extend_schema(request=LoginRequestSerializer, responses={200: LoginResponseSerializer, 400: DetailResponseSerializer, 401: DetailResponseSerializer, 429: LoginRateLimitResponseSerializer})
     def post(self, request):
         credential = (request.data.get("email") or "").strip()
         password = request.data.get("password") or ""

@@ -3,13 +3,20 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from drf_spectacular.utils import OpenApiParameter, OpenApiTypes, extend_schema
 
 from apps.audit.models import AuditLog
 from apps.audit.services import write_audit_log
 
 from .matias_service import CATALOG_ENDPOINTS, generate_pat, get_connection, is_token_expired, prepare_document_operation, query_document_operation, revoke_current_pat, run_connection_test, store_validated_pat, sync_catalogs
 from .models import MatiasConnection, MatiasDocumentOperation
-from .serializers import MatiasConnectionSerializer, MatiasDocumentOperationSerializer, MatiasDocumentPreparationSerializer, MatiasGeneratePatSerializer, MatiasTokenSerializer
+from .serializers import MatiasConnectionSerializer, MatiasDocumentOperationSerializer, MatiasDocumentPreparationSerializer, MatiasGeneratePatSerializer, MatiasTokenSerializer, MatiasEnvironmentRequestSerializer, MatiasTokenRequestSchema, MatiasGeneratePatRequestSchema, MatiasPreparationResponseSerializer, MatiasQueryResponseSerializer
+
+
+ENVIRONMENT_PARAMETER = OpenApiParameter(
+    "environment", str, OpenApiParameter.QUERY, required=False,
+    description="Ambiente de la conexión; si no es válido se usa Sandbox.",
+)
 
 
 def safe_errors(serializer):
@@ -53,9 +60,11 @@ class IsSuperAdmin(BasePermission):
 class MatiasConnectionView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(parameters=[ENVIRONMENT_PARAMETER], responses=MatiasConnectionSerializer)
     def get(self, request):
         return Response(MatiasConnectionSerializer(get_connection(request_environment(request))).data)
 
+    @extend_schema(parameters=[ENVIRONMENT_PARAMETER], request=MatiasConnectionSerializer(partial=True), responses=MatiasConnectionSerializer)
     def put(self, request):
         connection = get_connection(request_environment(request))
         previous_environment = connection.environment
@@ -90,6 +99,7 @@ class MatiasConnectionView(APIView):
 class MatiasTokenView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(parameters=[ENVIRONMENT_PARAMETER], request=MatiasTokenRequestSchema, responses={200: MatiasConnectionSerializer})
     def post(self, request):
         connection = get_connection(request_environment(request))
         serializer = MatiasTokenSerializer(data=request.data)
@@ -125,6 +135,7 @@ class MatiasTokenView(APIView):
 class MatiasGeneratePatView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(parameters=[ENVIRONMENT_PARAMETER], request=MatiasGeneratePatRequestSchema, responses={200: MatiasConnectionSerializer})
     def post(self, request):
         connection = get_connection(request_environment(request))
         serializer = MatiasGeneratePatSerializer(data=request.data)
@@ -150,6 +161,7 @@ class MatiasGeneratePatView(APIView):
 class MatiasTestView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(parameters=[ENVIRONMENT_PARAMETER], request=MatiasEnvironmentRequestSerializer, responses={200: MatiasConnectionSerializer})
     def post(self, request):
         connection = run_connection_test(get_connection(request_environment(request)), request=request)
         return Response(MatiasConnectionSerializer(connection).data)
@@ -158,6 +170,7 @@ class MatiasTestView(APIView):
 class MatiasSyncCatalogsView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(parameters=[ENVIRONMENT_PARAMETER], request=MatiasEnvironmentRequestSerializer, responses={200: MatiasConnectionSerializer})
     def post(self, request):
         connection = sync_catalogs(get_connection(request_environment(request)), request=request)
         return Response(MatiasConnectionSerializer(connection).data)
@@ -166,6 +179,10 @@ class MatiasSyncCatalogsView(APIView):
 class MatiasCatalogDataView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(
+        parameters=[ENVIRONMENT_PARAMETER, OpenApiParameter("catalog", str, OpenApiParameter.QUERY)],
+        responses={200: OpenApiTypes.OBJECT},
+    )
     def get(self, request):
         connection = get_connection(request_environment(request))
         catalog_key = request.query_params.get("catalog")
@@ -199,6 +216,7 @@ class MatiasCatalogDataView(APIView):
 class MatiasRevokeTokenView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(parameters=[ENVIRONMENT_PARAMETER], request=MatiasEnvironmentRequestSerializer, responses={200: MatiasConnectionSerializer})
     def post(self, request):
         try:
             connection = revoke_current_pat(get_connection(request_environment(request)), request=request)
@@ -211,6 +229,7 @@ class MatiasDocumentPreparationView(APIView):
     """Validate and persist a request intent only; no MATIAS emission call is made."""
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(request=MatiasDocumentPreparationSerializer, responses={200: MatiasPreparationResponseSerializer, 201: MatiasPreparationResponseSerializer})
     def post(self, request):
         serializer = MatiasDocumentPreparationSerializer(data=request.data)
         if not serializer.is_valid():
@@ -231,6 +250,10 @@ class MatiasDocumentQueryView(APIView):
     """Explicitly Sandbox-only status lookup for a previously prepared operation."""
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(
+        parameters=[OpenApiParameter("client_uuid", str, OpenApiParameter.QUERY, required=True)],
+        responses={200: MatiasQueryResponseSerializer},
+    )
     def get(self, request, operation_id):
         operation = MatiasDocumentOperation.objects.select_related("provider_link", "balance").filter(pk=operation_id).first()
         if not operation:

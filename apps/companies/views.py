@@ -3,7 +3,9 @@ from urllib.parse import urlencode
 
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
+from drf_spectacular.utils import extend_schema, inline_serializer
 from rest_framework import status
+from rest_framework import serializers
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -40,10 +42,12 @@ def sanitize_provider_data(value):
 class CompanyListCreateView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(operation_id="admin_companies_list", responses=CompanySerializer(many=True))
     def get(self, request):
         queryset = search_companies(Company.objects.filter(archived_at__isnull=True).prefetch_related("provider_links", "sync_attempts"), request.query_params)
         return Response(CompanySerializer(queryset, many=True, context={"environment": environment_from_request(request)}).data)
 
+    @extend_schema(request=CompanyCreateSerializer, responses={201: CompanySerializer})
     def post(self, request):
         serializer = CompanyCreateSerializer(data=request.data)
         if not serializer.is_valid():
@@ -64,9 +68,11 @@ class CompanyDetailView(APIView):
     def get_object(self, pk):
         return get_object_or_404(Company.objects.prefetch_related("provider_links", "sync_attempts"), pk=pk)
 
+    @extend_schema(operation_id="admin_companies_retrieve", responses=CompanySerializer)
     def get(self, request, pk):
         return Response(CompanySerializer(self.get_object(pk), context={"environment": environment_from_request(request)}).data)
 
+    @extend_schema(request=CompanyUpdateSerializer, responses=CompanySerializer)
     def patch(self, request, pk):
         serializer = CompanyUpdateSerializer(data=request.data, partial=True)
         if not serializer.is_valid():
@@ -82,6 +88,7 @@ class CompanyDetailView(APIView):
 class CompanySyncView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(request={"application/json": {"type": "object", "properties": {"environment": {"type": "string"}}}}, responses=CompanySerializer)
     def post(self, request, pk):
         try:
             service = CompanyApplicationService(user=request.user, request=request, environment=environment_from_request(request))
@@ -94,6 +101,7 @@ class CompanySyncView(APIView):
 class CompanyEnableProviderView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(request={"application/json": {"type": "object", "properties": {"environment": {"type": "string"}}}}, responses=CompanySerializer)
     def post(self, request, pk):
         try:
             company = CompanyApplicationService(user=request.user, request=request, environment=environment_from_request(request)).provider_action(get_object_or_404(Company, pk=pk), action="ENABLE")
@@ -105,6 +113,7 @@ class CompanyEnableProviderView(APIView):
 class CompanyDisableProviderView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(request={"application/json": {"type": "object", "properties": {"environment": {"type": "string"}}}}, responses=CompanySerializer)
     def post(self, request, pk):
         try:
             company = CompanyApplicationService(user=request.user, request=request, environment=environment_from_request(request)).provider_action(get_object_or_404(Company, pk=pk), action="DISABLE")
@@ -116,6 +125,7 @@ class CompanyDisableProviderView(APIView):
 class CompanyArchiveView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(request={"application/json": {"type": "object", "properties": {"environment": {"type": "string"}}}}, responses=CompanySerializer)
     def post(self, request, pk):
         try:
             company = CompanyApplicationService(user=request.user, request=request, environment=environment_from_request(request)).archive_company(get_object_or_404(Company, pk=pk))
@@ -127,6 +137,7 @@ class CompanyArchiveView(APIView):
 class CompanyStatsView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(responses={200: {}})
     def get(self, request, pk):
         try:
             data = CompanyApplicationService(user=request.user, request=request, environment=environment_from_request(request)).stats(get_object_or_404(Company, pk=pk))
@@ -138,6 +149,7 @@ class CompanyStatsView(APIView):
 class CompanySettingsView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(responses={200: {}})
     def get(self, request, pk):
         try:
             data = CompanyApplicationService(user=request.user, request=request, environment=environment_from_request(request)).settings(get_object_or_404(Company, pk=pk))
@@ -145,6 +157,7 @@ class CompanySettingsView(APIView):
             return validation_error_response(exc)
         return Response(data)
 
+    @extend_schema(request=CompanySettingSerializer, responses={200: {}})
     def put(self, request, pk):
         serializer = CompanySettingSerializer(data=request.data)
         if not serializer.is_valid():
@@ -218,16 +231,20 @@ class CompanyDianConfigurationView(APIView):
             return Response({"detail": response.get("error") or "MATIAS rechazó la solicitud.", "provider": sanitize_provider_data(response.get("data", {}))}, status=response.get("status_code") or 502)
         return Response(sanitize_provider_data(response.get("data", {})), status=response.get("status_code") or 200)
 
+    @extend_schema(responses={200: {}})
     def get(self, request, pk):
         resource = request.query_params.get("resource", "")
         return self.dispatch_matias(request, get_object_or_404(Company, pk=pk), resource)
 
+    @extend_schema(request={"application/json": {"type": "object", "additionalProperties": True}}, responses={200: {}})
     def post(self, request, pk):
         return self.dispatch_matias(request, get_object_or_404(Company, pk=pk), str(request.data.get("resource", "")))
 
+    @extend_schema(request={"application/json": {"type": "object", "additionalProperties": True}}, responses={200: {}})
     def put(self, request, pk):
         return self.dispatch_matias(request, get_object_or_404(Company, pk=pk), str(request.data.get("resource", "")))
 
+    @extend_schema(responses={200: {}})
     def delete(self, request, pk):
         return self.dispatch_matias(request, get_object_or_404(Company, pk=pk), request.query_params.get("resource", ""))
 
@@ -235,6 +252,11 @@ class CompanyDianConfigurationView(APIView):
 class CompanyProviderSyncStatusView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(responses=inline_serializer(name="CompanyProviderSyncStatus", fields={
+        "environment": serializers.CharField(), "connection_status": serializers.CharField(),
+        "operational_status": serializers.CharField(), "linked_companies_count": serializers.IntegerField(),
+        "ready": serializers.BooleanField(),
+    }))
     def get(self, request):
         connection = MatiasConnection.objects.filter(environment=environment_from_request(request)).first()
         return Response({
@@ -249,6 +271,10 @@ class CompanyProviderSyncStatusView(APIView):
 class CompanyIdentityCheckView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(responses=inline_serializer(name="CompanyIdentityCheck", fields={
+        "nit_exists": serializers.BooleanField(), "email_exists": serializers.BooleanField(),
+        "email_domain_valid": serializers.BooleanField(),
+    }))
     def get(self, request):
         environment = environment_from_request(request)
         nit = normalize_nit(request.query_params.get("nit"))
@@ -280,6 +306,11 @@ class CompanyIdentityCheckView(APIView):
 class CompanyReconcileView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(request={"application/json": {"type": "object", "properties": {"environment": {"type": "string"}}}},
+                   responses=inline_serializer(name="CompanyReconcileResult", fields={
+                       "remote_count": serializers.IntegerField(), "imported": serializers.IntegerField(),
+                       "updated": serializers.IntegerField(), "skipped": serializers.IntegerField(),
+                   }))
     def post(self, request):
         service = CompanyApplicationService(user=request.user, request=request, environment=environment_from_request(request))
         try:
@@ -293,5 +324,6 @@ class CompanyReconcileView(APIView):
 class CompanyCatalogsView(APIView):
     permission_classes = [IsSuperAdmin]
 
+    @extend_schema(responses={200: {"type": "object", "additionalProperties": {"type": "array", "items": {}}}})
     def get(self, request):
         return Response(fetch_catalogs(environment_from_request(request)))

@@ -3,6 +3,8 @@ import logging
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Min, OuterRef, Prefetch, Q, Subquery
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import extend_schema, extend_schema_view
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import APIException, MethodNotAllowed, NotFound, ValidationError
@@ -65,6 +67,8 @@ class PortalMixin:
         return product_domain.allowed_roles_can_view_costs(self.current_role())
 
     def get_serializer_context(self):
+        if getattr(self, "swagger_fake_view", False):
+            return {"request": self.request}
         context = self.context()
         context["show_costs"] = self.show_costs()
         return context
@@ -109,6 +113,8 @@ class InventoryViewSet(PortalMixin, viewsets.ModelViewSet):
     pagination_class = InventoryPagination
 
     def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return self.serializer_class.Meta.model.objects.none()
         company, _, _ = self.portal()
         qs = self.serializer_class.Meta.model.objects.filter(company=company)
         active = self.request.query_params.get("is_active")
@@ -203,11 +209,13 @@ class UnitViewSet(InventoryViewSet):
 
 
 class SettingsView(PortalMixin, APIView):
+    @extend_schema(responses=SettingsSerializer)
     def get(self, request):
         company, _, _ = self.portal()
         obj = InventorySettings.objects.filter(company=company).first() or InventorySettings(company=company)
         return Response(SettingsSerializer(obj, context=self.context()).data)
 
+    @extend_schema(request=SettingsSerializer, responses=SettingsSerializer)
     def patch(self, request):
         company, tenant, _ = self.portal()
         with transaction.atomic():
@@ -230,6 +238,7 @@ class SettingsView(PortalMixin, APIView):
 
 
 class InitializeView(PortalMixin, APIView):
+    @extend_schema(request=None, responses=OpenApiTypes.OBJECT)
     def post(self, request):
         company, tenant, _ = self.portal()
         result, obj = services.initialize_inventory(
@@ -243,6 +252,7 @@ class InitializeView(PortalMixin, APIView):
 
 
 class CatalogsView(PortalMixin, APIView):
+    @extend_schema(responses=OpenApiTypes.OBJECT)
     def get(self, request):
         company, _, _ = self.portal()
         return Response(catalogs.fetch_inventory_catalogs(company.environment))
@@ -251,6 +261,7 @@ class CatalogsView(PortalMixin, APIView):
 class ValidationView(PortalMixin, APIView):
     """Disponibilidad en tiempo real de nombres/códigos dentro de la empresa activa."""
 
+    @extend_schema(responses=OpenApiTypes.OBJECT)
     def get(self, request):
         company, _, _ = self.portal()
         resource = (request.query_params.get("resource") or "").strip()
@@ -293,6 +304,9 @@ class ValidationView(PortalMixin, APIView):
         return Response(result)
 
 
+@extend_schema_view(
+    partial_update=extend_schema(request=ProductWriteSerializer, responses=ProductDetailSerializer),
+)
 class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
     """Productos, variantes, precios, imágenes y política de stock (Fase 03.3.2)."""
 
@@ -351,6 +365,8 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
         )
 
     def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return Product.objects.none()
         queryset = self._base_queryset()
         action = getattr(self, "action", None)
         if action not in (None, "list"):
@@ -446,6 +462,7 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
         return product
 
     # ------------------------------------------------------------------ CRUD
+    @extend_schema(request=ProductWriteSerializer, responses={201: ProductDetailSerializer})
     def create(self, request, *args, **kwargs):
         def change():
             serializer = ProductWriteSerializer(
@@ -469,6 +486,7 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
 
         return self._write(change)
 
+    @extend_schema(request=ProductWriteSerializer, responses=ProductDetailSerializer)
     def update(self, request, *args, **kwargs):
         def change():
             product = self.get_object()

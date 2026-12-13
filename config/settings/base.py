@@ -50,6 +50,7 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    "apps.core.middleware.HeadRequestMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "corsheaders.middleware.CorsMiddleware",
@@ -271,6 +272,11 @@ SPECTACULAR_SETTINGS = {
     "DESCRIPTION": "API de Nuvvi by Hennesy — SaaS de facturación electrónica, inventario y ventas.",
     "VERSION": "1.0.0",
     "SERVE_INCLUDE_SCHEMA": False,
+    "ENUM_NAME_OVERRIDES": {
+        "AuditLogStatusEnum": "apps.audit.models.AuditLog.STATUS_CHOICES",
+        "MediaModuleEnum": "apps.core.openapi.media_module_choices",
+        "MediaVisibilityEnum": "apps.core.openapi.media_visibility_choices",
+    },
 }
 
 # Default superuser

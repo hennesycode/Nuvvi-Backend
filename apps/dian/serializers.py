@@ -3,6 +3,7 @@ from uuid import UUID
 from urllib.parse import urlparse
 
 from rest_framework import serializers
+from drf_spectacular.utils import extend_schema_field
 
 from .matias_service import get_default_token_endpoint, get_default_url, normalize_base_url
 from .models import MatiasConnection, MatiasDocumentOperation
@@ -47,10 +48,12 @@ class MatiasConnectionSerializer(serializers.ModelSerializer):
             "catalogs_synced_count", "catalogs_total_count", "catalogs_last_attempt_at", "catalogs_last_synced_at", "catalogs_detail", "created_at", "updated_at",
         ]
 
+    @extend_schema_field(serializers.CharField())
     def get_token_preview(self, obj):
         # Never return PAT material, including a partially masked token.
         return "Configurado" if obj.encrypted_access_token else "Sin configurar"
 
+    @extend_schema_field(serializers.CharField(allow_blank=True))
     def get_default_base_url(self, obj):
         return get_default_url(obj.environment)
 
@@ -160,3 +163,27 @@ class MatiasDocumentOperationSerializer(serializers.ModelSerializer):
             "dian_document_key", "status", "dian_status", "request_payload", "response_payload",
             "last_error_code", "last_error_message", "created_at", "updated_at",
         ]
+
+
+# These serializers describe the local API envelopes; they are not provider contracts.
+class MatiasEnvironmentRequestSerializer(serializers.Serializer):
+    environment = serializers.CharField(required=False)
+
+
+class MatiasTokenRequestSchema(MatiasTokenSerializer):
+    environment = serializers.CharField(required=False)
+
+
+class MatiasGeneratePatRequestSchema(MatiasGeneratePatSerializer):
+    environment = serializers.CharField(required=False)
+
+
+class MatiasPreparationResponseSerializer(serializers.Serializer):
+    created = serializers.BooleanField()
+    transmitted = serializers.BooleanField()
+    operation = MatiasDocumentOperationSerializer()
+
+
+class MatiasQueryResponseSerializer(serializers.Serializer):
+    operation = MatiasDocumentOperationSerializer()
+    provider = serializers.JSONField()

@@ -55,7 +55,7 @@ class CategorySerializer(TenantScopedSerializer):
             self.context["_category_map"] = cache
         return cache
 
-    def get_path(self, obj):
+    def get_path(self, obj) -> str:
         mapping, names, seen, current = self._map(), [], set(), obj.id
         while current in mapping and current not in seen:
             seen.add(current)
@@ -63,7 +63,7 @@ class CategorySerializer(TenantScopedSerializer):
             current = mapping[current]["parent_id"]
         return " › ".join(reversed(names))
 
-    def get_children_count(self, obj):
+    def get_children_count(self, obj) -> int:
         return sum(1 for c in self._map().values() if c["parent_id"] == obj.id)
 
     def validate_name(self, value):
@@ -115,7 +115,7 @@ class WarehouseSerializer(TenantScopedSerializer):
         read_only_fields = ["id", "is_default", "is_active", "created_at", "updated_at"]
         extra_kwargs = {"code": {"required": False, "allow_blank": True}}
 
-    def get_locations_count(self, obj):
+    def get_locations_count(self, obj) -> int:
         return obj.locations.filter(is_active=True).count()
 
     def validate_name(self, value):
@@ -175,7 +175,7 @@ class LocationSerializer(TenantScopedSerializer):
         # el validador automático de DRF responde con un texto genérico.
         validators = []
 
-    def get_path(self, obj):
+    def get_path(self, obj) -> str:
         parts = [obj.name] + [a.name for a in services.ancestors_of(obj)]
         return f"{obj.warehouse.name} › " + " › ".join(reversed(parts))
 
@@ -360,7 +360,7 @@ class SettingsSerializer(TenantScopedSerializer):
                   "initialized_at", "updated_at"]
         read_only_fields = ["costing_method", "sku_next_number", "initialized_at", "updated_at", "default_identification_standard_name"]
 
-    def get_default_unit_name(self, obj):
+    def get_default_unit_name(self, obj) -> str:
         return (obj.default_unit.alias or obj.default_unit.name) if obj.default_unit_id else ""
 
     def validate_sku_prefix(self, value):

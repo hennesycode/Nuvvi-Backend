@@ -55,10 +55,10 @@ class CommercialContactSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "tenant", "created_at", "updated_at", "type_organization_label", "matias_customer_preview"]
 
-    def get_type_organization_label(self, obj):
+    def get_type_organization_label(self, obj) -> str:
         return "Persona Jurídica" if obj.type_organization_id == 1 else "Persona Natural"
 
-    def get_matias_customer_preview(self, obj):
+    def get_matias_customer_preview(self, obj) -> dict:
         return obj.to_matias_customer_payload()
 
     def validate_dni(self, value):

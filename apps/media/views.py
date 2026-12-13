@@ -3,6 +3,7 @@ import logging
 
 from django.conf import settings
 from django.http import HttpResponse
+from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, OpenApiTypes, extend_schema
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -13,7 +14,7 @@ from apps.audit.services import write_audit_log
 
 from .models import MediaAsset
 from .permissions import get_authorized_asset, resolve_media_company
-from .serializers import MediaAssetSerializer
+from .serializers import MediaAssetSerializer, MediaSignedUrlSchema, MediaUploadSchema
 from .services import MediaStorageUnavailable, delete_asset, open_variant, signed_url, upload_image
 
 logger = logging.getLogger("django")
@@ -21,6 +22,27 @@ logger = logging.getLogger("django")
 PROFILE_BY_MODULE = {
     MediaAsset.Module.LOGOS: "logo",
     MediaAsset.Module.AVATARS: "avatar",
+}
+
+COMPANY_PARAMETERS = [
+    OpenApiParameter("company_id", OpenApiTypes.UUID, OpenApiParameter.QUERY, description="Empresa autorizada; requerida si hay varias empresas activas."),
+    OpenApiParameter("X-Company-ID", OpenApiTypes.UUID, OpenApiParameter.HEADER, description="Alternativa a company_id; la consulta tiene prioridad."),
+]
+VARIANT_PARAMETER = OpenApiParameter(
+    "variant", OpenApiTypes.STR, OpenApiParameter.QUERY,
+    description="Nombre de variante. Si no existe, se usa full cuando está disponible.",
+)
+ACCESS_DESCRIPTION = (
+    "Requiere autenticación y acceso a la empresa activa. "
+    "Si hay varias empresas, indica company_id o X-Company-ID. "
+    "Los activos de otra empresa responden 404."
+)
+MANAGE_DESCRIPTION = ACCESS_DESCRIPTION + " La escritura requiere rol owner, admin o warehouse."
+ERROR_RESPONSES = {
+    400: OpenApiResponse(description="Solicitud inválida o empresa ambigua."),
+    401: OpenApiResponse(description="No autenticado."),
+    403: OpenApiResponse(description="Empresa o rol no autorizado."),
+    404: OpenApiResponse(description="Activo o archivo no encontrado."),
 }
 
 
@@ -48,6 +70,14 @@ def _audit(request, tenant, action, asset, message):
 class MediaUploadView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(
+        description=MANAGE_DESCRIPTION + " La visibilidad pública solo se permite para logos y cuando está habilitada.",
+        parameters=COMPANY_PARAMETERS,
+        request={"multipart/form-data": MediaUploadSchema},
+        responses={201: MediaAssetSerializer, **{k: v for k, v in ERROR_RESPONSES.items() if k != 404},
+                   413: OpenApiResponse(description="Archivo demasiado grande."),
+                   503: OpenApiResponse(description="Almacenamiento no disponible.")},
+    )
     def post(self, request):
         company, tenant, _role = resolve_media_company(request, write=True)
         upload = request.FILES.get("image")
@@ -83,10 +113,14 @@ class MediaUploadView(APIView):
 class MediaDetailView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(description=ACCESS_DESCRIPTION, parameters=COMPANY_PARAMETERS,
+                   responses={200: MediaAssetSerializer, **ERROR_RESPONSES})
     def get(self, request, asset_id):
         _company, _tenant, _role, asset = get_authorized_asset(request, asset_id)
         return Response(MediaAssetSerializer(asset).data)
 
+    @extend_schema(description=MANAGE_DESCRIPTION, parameters=COMPANY_PARAMETERS,
+                   responses={204: OpenApiResponse(description="Activo eliminado."), **ERROR_RESPONSES})
     def delete(self, request, asset_id):
         _company, tenant, _role, asset = get_authorized_asset(request, asset_id, write=True)
         company_id = str(asset.company_id)
@@ -111,6 +145,11 @@ class MediaDetailView(APIView):
 class MediaFileView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(
+        description=ACCESS_DESCRIPTION + " La variante predeterminada es full; se entrega el binario con su tipo de contenido.",
+        parameters=[*COMPANY_PARAMETERS, VARIANT_PARAMETER],
+        responses={(200, "image/webp"): OpenApiTypes.BINARY, **ERROR_RESPONSES},
+    )
     def get(self, request, asset_id):
         _company, _tenant, _role, asset = get_authorized_asset(request, asset_id)
         variant = str(request.query_params.get("variant") or "full")
@@ -128,6 +167,11 @@ class MediaFileView(APIView):
 class MediaUrlView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(
+        description=ACCESS_DESCRIPTION + " La variante predeterminada es medium. Si no hay URL firmada disponible, enabled es false y los demás campos se omiten.",
+        parameters=[*COMPANY_PARAMETERS, VARIANT_PARAMETER],
+        responses={200: MediaSignedUrlSchema, **ERROR_RESPONSES},
+    )
     def get(self, request, asset_id):
         _company, _tenant, _role, asset = get_authorized_asset(request, asset_id)
         variant = str(request.query_params.get("variant") or "medium")

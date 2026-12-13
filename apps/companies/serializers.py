@@ -1,4 +1,5 @@
 from django.db import models
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from apps.dian.matias_service import get_connection, get_records, matias_request
@@ -23,6 +24,17 @@ class CompanySyncAttemptSerializer(serializers.ModelSerializer):
         fields = ["id", "operation", "request_identifier", "http_method", "endpoint", "http_status", "successful", "error_code", "error_message", "response_time_ms", "created_at"]
 
 
+class CompanyAccessUserSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    email = serializers.EmailField()
+    username = serializers.CharField(allow_blank=True)
+    first_name = serializers.CharField(allow_blank=True)
+    last_name = serializers.CharField(allow_blank=True)
+    full_name = serializers.CharField(allow_blank=True)
+    is_active = serializers.BooleanField()
+    last_login = serializers.DateTimeField(allow_null=True)
+
+
 class CompanySerializer(serializers.ModelSerializer):
     provider_link = serializers.SerializerMethodField()
     recent_attempts = serializers.SerializerMethodField()
@@ -35,6 +47,7 @@ class CompanySerializer(serializers.ModelSerializer):
         fields = ["id", "tenant", "environment", "legal_name", "trade_name", "nit", "email", "owner_first_name", "owner_last_name", "owner_user", "access_user", "identity_document_id", "identity_document_code", "identity_document_name", "verification_digit", "organization_type_id", "organization_type_code", "organization_type_name", "accounting_regime_id", "accounting_regime_code", "accounting_regime_name", "fiscal_regime_id", "fiscal_regime_code", "fiscal_regime_name", "country_id", "department_id", "city_id", "address", "mobile", "phone", "notes", "assigned_executive", "local_status", "local_status_label", "onboarding_status", "onboarding_status_label", "created_by", "created_at", "updated_at", "archived_at", "provider_link", "recent_attempts"]
         read_only_fields = ["id", "tenant", "created_by", "created_at", "updated_at", "archived_at", "provider_link", "recent_attempts", "access_user", "local_status_label", "onboarding_status_label"]
 
+    @extend_schema_field(CompanyAccessUserSerializer(allow_null=True))
     def get_access_user(self, obj):
         user = obj.owner_user
         if not user:
@@ -50,11 +63,13 @@ class CompanySerializer(serializers.ModelSerializer):
             "last_login": user.last_login.isoformat() if user.last_login else None,
         }
 
+    @extend_schema_field(CompanyProviderLinkSerializer(allow_null=True))
     def get_provider_link(self, obj):
         environment = self.context.get("environment") or MatiasConnection.ENVIRONMENT_SANDBOX
         link = obj.provider_links.filter(provider=CompanyProviderLink.PROVIDER_MATIAS, environment=environment).first()
         return CompanyProviderLinkSerializer(link).data if link else None
 
+    @extend_schema_field(CompanySyncAttemptSerializer(many=True))
     def get_recent_attempts(self, obj):
         return CompanySyncAttemptSerializer(obj.sync_attempts.all()[:8], many=True).data
 

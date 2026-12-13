@@ -37,7 +37,7 @@ class UserSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
 
-    def get_admin_role_label(self, obj):
+    def get_admin_role_label(self, obj) -> str:
         if obj.admin_role:
             return obj.get_admin_role_display()
         if obj.is_staff or obj.is_superuser:
@@ -58,7 +58,7 @@ class AdminUserSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "full_name", "is_superuser", "is_staff", "last_login", "invitation_sent_at", "created_at", "updated_at"]
 
-    def get_admin_role_label(self, obj):
+    def get_admin_role_label(self, obj) -> str:
         if obj.admin_role:
             return obj.get_admin_role_display()
         if obj.is_staff or obj.is_superuser:
@@ -206,4 +206,93 @@ class PasswordChangeSerializer(serializers.Serializer):
 class LoginResponseSerializer(serializers.Serializer):
     access = serializers.CharField()
     refresh = serializers.CharField()
-    user = UserSerializer(source="*", read_only=True)
+    user = UserSerializer(read_only=True)
+
+
+class LoginRequestSerializer(serializers.Serializer):
+    """Credenciales de acceso: correo, usuario o identificación."""
+
+    email = serializers.CharField(help_text="Correo, usuario o número de identificación.")
+    password = serializers.CharField(write_only=True, trim_whitespace=False)
+
+
+class DetailResponseSerializer(serializers.Serializer):
+    detail = serializers.CharField()
+
+
+class LoginRateLimitResponseSerializer(DetailResponseSerializer):
+    retry_after_seconds = serializers.IntegerField()
+
+
+class PasswordSetupInfoSerializer(serializers.Serializer):
+    full_name = serializers.CharField()
+    email = serializers.EmailField()
+
+
+class ColombiaDepartmentSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    name = serializers.CharField()
+    cities = serializers.ListField(child=serializers.CharField())
+
+
+class ColombiaLocationsSerializer(serializers.Serializer):
+    country = serializers.CharField()
+    country_code = serializers.CharField()
+    phone_prefix = serializers.CharField()
+    departments = ColombiaDepartmentSerializer(many=True)
+
+
+class PortalCompanySerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    tenant_id = serializers.IntegerField(allow_null=True)
+    legal_name = serializers.CharField()
+    trade_name = serializers.CharField(allow_blank=True)
+    nit = serializers.CharField()
+    verification_digit = serializers.CharField(allow_blank=True)
+    email = serializers.EmailField()
+    environment = serializers.CharField()
+    local_status = serializers.CharField()
+    onboarding_status = serializers.CharField()
+    onboarding_status_label = serializers.CharField()
+    role_label = serializers.CharField()
+
+
+class PortalQuotaSerializer(serializers.Serializer):
+    assigned_documents = serializers.IntegerField()
+    consumed_documents = serializers.IntegerField()
+    available_documents = serializers.IntegerField()
+    consumption_percent = serializers.FloatField()
+    rollover_documents = serializers.IntegerField()
+    sync_status = serializers.CharField(allow_null=True, allow_blank=True)
+
+
+class PortalPaymentSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    amount = serializers.CharField()
+    status = serializers.CharField()
+    payment_kind = serializers.CharField()
+    payment_method = serializers.CharField()
+    plan_name_snapshot = serializers.CharField(allow_blank=True, allow_null=True)
+    paid_at = serializers.DateTimeField(allow_null=True)
+    created_at = serializers.DateTimeField()
+
+
+class PortalSubscriptionSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    status = serializers.CharField()
+    plan_name = serializers.CharField()
+    billing_cycle = serializers.CharField()
+    current_period_start = serializers.DateTimeField()
+    current_period_end = serializers.DateTimeField()
+    price_snapshot = serializers.CharField()
+    auto_renew = serializers.BooleanField()
+    effective_permissions = serializers.DictField()
+    effective_limits = serializers.DictField()
+    quota = PortalQuotaSerializer()
+    payments = PortalPaymentSerializer(many=True)
+
+
+class PortalContextSerializer(serializers.Serializer):
+    companies = PortalCompanySerializer(many=True)
+    active_company = PortalCompanySerializer(allow_null=True)
+    subscription = PortalSubscriptionSerializer(allow_null=True)

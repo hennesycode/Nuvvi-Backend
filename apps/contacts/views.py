@@ -1,4 +1,5 @@
 from django.db.models import Q
+from drf_spectacular.utils import OpenApiTypes, extend_schema
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -46,6 +47,8 @@ class CommercialContactViewSet(viewsets.ModelViewSet):
     http_method_names = ["get", "post", "patch", "head", "options"]
 
     def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return CommercialContact.objects.none()
         user = self.request.user
         authorized_companies = (
             Company.objects.filter(archived_at__isnull=True, tenant__isnull=False)
@@ -87,6 +90,8 @@ class CommercialContactViewSet(viewsets.ModelViewSet):
 
     def get_serializer_context(self):
         ctx = super().get_serializer_context()
+        if getattr(self, "swagger_fake_view", False):
+            return ctx
         if self.request.method in ("POST", "PATCH", "PUT"):
             company, tenant = _resolve_authorized_company_and_tenant(self.request, require_write=True)
             ctx["tenant"] = tenant
@@ -147,6 +152,7 @@ class PortalCatalogsView(APIView):
 
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
     def get(self, request):
         company, _tenant = _resolve_authorized_company_and_tenant(request, require_write=False)
         return Response(fetch_catalogs(company.environment))

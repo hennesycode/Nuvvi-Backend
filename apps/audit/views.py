@@ -1,5 +1,6 @@
 from django.db.models import Q
 from django.utils.dateparse import parse_datetime
+from drf_spectacular.utils import OpenApiParameter, OpenApiTypes, extend_schema
 from rest_framework import status as http_status
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import BasePermission, IsAuthenticated
@@ -8,6 +9,7 @@ from rest_framework.views import APIView
 
 from .models import AuditLog
 from .serializers import AuditLogSerializer, PortalAuditLogSerializer
+from apps.core.openapi import paginated_response
 
 
 class IsAdministrativeUser(BasePermission):
@@ -25,6 +27,15 @@ class AuditLogPagination(PageNumberPagination):
 class AuditLogListView(APIView):
     permission_classes = [IsAdministrativeUser]
 
+    @extend_schema(
+        parameters=[
+            OpenApiParameter("search", str), OpenApiParameter("status", str),
+            OpenApiParameter("action", str), OpenApiParameter("start_date", OpenApiTypes.DATETIME),
+            OpenApiParameter("end_date", OpenApiTypes.DATETIME),
+            OpenApiParameter("page", int), OpenApiParameter("page_size", int),
+        ],
+        responses={200: paginated_response("AuditLogPage", AuditLogSerializer)},
+    )
     def get(self, request):
         queryset = AuditLog.objects.select_related("actor").all()
 
@@ -75,6 +86,15 @@ class PortalActivityListView(APIView):
 
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(
+        parameters=[
+            OpenApiParameter("company_id", OpenApiTypes.UUID),
+            OpenApiParameter("search", str), OpenApiParameter("status", str),
+            OpenApiParameter("action", str), OpenApiParameter("page", int),
+            OpenApiParameter("page_size", int),
+        ],
+        responses={200: paginated_response("PortalAuditLogPage", PortalAuditLogSerializer)},
+    )
     def get(self, request):
         from apps.companies.models import Company
         from apps.tenants.models import TenantUser

@@ -1,4 +1,5 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from apps.plans.models import Plan, PlanBundle
@@ -33,7 +34,7 @@ class SubscriptionPaymentSerializer(serializers.ModelSerializer):
         fields = "__all__"
         read_only_fields = ("id", "created_at", "status", "externally_verified_at", "verified_by", "paid_at", "external_evidence")
 
-    def get_subscription_detail(self, obj):
+    def get_subscription_detail(self, obj) -> dict:
         sub = obj.subscription
         return {
             "id": sub.pk,
@@ -99,7 +100,7 @@ class SubscriptionSerializer(serializers.ModelSerializer):
                             "pending_plan", "pending_bundle", "pending_billing_cycle", "pending_price", "pending_plan_snapshot",
                             "created_at", "updated_at", "status")
 
-    def get_tenant_detail(self, obj):
+    def get_tenant_detail(self, obj) -> dict:
         return {
             "id": obj.tenant_id,
             "name": obj.tenant.name,
@@ -108,13 +109,13 @@ class SubscriptionSerializer(serializers.ModelSerializer):
             "phone": obj.tenant.phone,
         }
 
-    def get_permissions(self, obj):
+    def get_permissions(self, obj) -> dict:
         return obj.effective_permissions
 
-    def get_effective_limits(self, obj):
+    def get_effective_limits(self, obj) -> dict:
         return obj.effective_limits
 
-    def get_pricing_breakdown(self, obj):
+    def get_pricing_breakdown(self, obj) -> dict:
         from .services import subscription_period_amount
         addons = []
         for addon in obj.addons.all():
@@ -127,6 +128,7 @@ class SubscriptionSerializer(serializers.ModelSerializer):
                 "catalog_discount_percent": (obj.plan_snapshot or {}).get("catalog_discount_percent"),
                 "addons": addons, "amount_due": str(subscription_period_amount(obj)), "currency": obj.currency}
 
+    @extend_schema_field(serializers.DictField(allow_null=True))
     def get_pending_plan_change(self, obj):
         if not obj.pending_plan_id and not obj.pending_bundle_id:
             return None
@@ -138,7 +140,7 @@ class SubscriptionSerializer(serializers.ModelSerializer):
             "plan_name": (obj.pending_plan_snapshot or {}).get("name") or (obj.pending_bundle.name if obj.pending_bundle_id else obj.pending_plan.name),
         }
 
-    def get_matias_quota(self, obj):
+    def get_matias_quota(self, obj) -> dict:
         from .matias_quota_service import compute_base_quota
 
         assigned = int(obj.matias_assigned_documents or 0)
@@ -161,6 +163,7 @@ class SubscriptionSerializer(serializers.ModelSerializer):
             "sync_error": obj.matias_sync_error,
         }
 
+    @extend_schema_field(serializers.ListField(child=serializers.DictField()))
     def get_usage(self, obj):
         try:
             from apps.billing.models import SubscriptionModuleBalance
