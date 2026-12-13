@@ -12,6 +12,7 @@ from apps.audit.services import write_audit_log
 from apps.companies.models import Company
 from apps.companies.serializers import fetch_catalogs
 from apps.tenants.models import TenantUser
+from apps.tenants.portal_access import resolve_portal_company
 from .models import CommercialContact
 from .serializers import CommercialContactSerializer
 
@@ -30,42 +31,12 @@ class ContactPagination(PageNumberPagination):
 
 
 def _resolve_authorized_company_and_tenant(request, *, require_write=False):
-    user = request.user
-    authorized_companies = (
-        Company.objects.select_related("tenant")
-        .filter(archived_at__isnull=True, tenant__isnull=False)
-        .filter(
-            Q(owner_user=user)
-            | Q(tenant__users__user=user, tenant__users__is_active=True)
-        )
-        .distinct()
-        .order_by("legal_name")
+    company, tenant, _role = resolve_portal_company(
+        request,
+        allowed_roles=WRITE_ALLOWED_ROLES if require_write else None,
+        denied_message="Tu rol empresarial es de solo lectura para gestionar clientes comerciales.",
     )
-
-    company_id = (
-        request.query_params.get("company_id")
-        or (request.data.get("company_id") if isinstance(request.data, dict) else None)
-        or request.META.get("HTTP_X_COMPANY_ID")
-        or ""
-    ).strip()
-
-    if company_id:
-        company = authorized_companies.filter(pk=company_id).first()
-        if not company:
-            raise PermissionDenied("No tienes autorización para operar sobre esta empresa.")
-    else:
-        company = authorized_companies.first()
-        if not company:
-            raise PermissionDenied("No tienes una empresa activa asociada.")
-
-    if require_write:
-        is_owner = company.owner_user_id == user.id
-        if not is_owner:
-            membership = TenantUser.objects.filter(tenant=company.tenant, user=user, is_active=True).first()
-            if not membership or membership.role not in WRITE_ALLOWED_ROLES:
-                raise PermissionDenied("Tu rol empresarial es de solo lectura para gestionar clientes comerciales.")
-
-    return company, company.tenant
+    return company, tenant
 
 
 class CommercialContactViewSet(viewsets.ModelViewSet):
