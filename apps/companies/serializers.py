@@ -26,13 +26,29 @@ class CompanySyncAttemptSerializer(serializers.ModelSerializer):
 class CompanySerializer(serializers.ModelSerializer):
     provider_link = serializers.SerializerMethodField()
     recent_attempts = serializers.SerializerMethodField()
+    access_user = serializers.SerializerMethodField()
     local_status_label = serializers.CharField(source="get_local_status_display", read_only=True)
     onboarding_status_label = serializers.CharField(source="get_onboarding_status_display", read_only=True)
 
     class Meta:
         model = Company
-        fields = ["id", "tenant", "environment", "legal_name", "trade_name", "nit", "email", "owner_first_name", "owner_last_name", "owner_user", "identity_document_id", "identity_document_code", "identity_document_name", "verification_digit", "organization_type_id", "organization_type_code", "organization_type_name", "accounting_regime_id", "accounting_regime_code", "accounting_regime_name", "fiscal_regime_id", "fiscal_regime_code", "fiscal_regime_name", "country_id", "department_id", "city_id", "address", "mobile", "phone", "notes", "assigned_executive", "local_status", "local_status_label", "onboarding_status", "onboarding_status_label", "created_by", "created_at", "updated_at", "archived_at", "provider_link", "recent_attempts"]
-        read_only_fields = ["id", "tenant", "created_by", "created_at", "updated_at", "archived_at", "provider_link", "recent_attempts", "local_status_label", "onboarding_status_label"]
+        fields = ["id", "tenant", "environment", "legal_name", "trade_name", "nit", "email", "owner_first_name", "owner_last_name", "owner_user", "access_user", "identity_document_id", "identity_document_code", "identity_document_name", "verification_digit", "organization_type_id", "organization_type_code", "organization_type_name", "accounting_regime_id", "accounting_regime_code", "accounting_regime_name", "fiscal_regime_id", "fiscal_regime_code", "fiscal_regime_name", "country_id", "department_id", "city_id", "address", "mobile", "phone", "notes", "assigned_executive", "local_status", "local_status_label", "onboarding_status", "onboarding_status_label", "created_by", "created_at", "updated_at", "archived_at", "provider_link", "recent_attempts"]
+        read_only_fields = ["id", "tenant", "created_by", "created_at", "updated_at", "archived_at", "provider_link", "recent_attempts", "access_user", "local_status_label", "onboarding_status_label"]
+
+    def get_access_user(self, obj):
+        user = obj.owner_user
+        if not user:
+            return None
+        return {
+            "id": user.pk,
+            "email": user.email,
+            "username": user.username or "",
+            "first_name": user.first_name or "",
+            "last_name": user.last_name or "",
+            "full_name": user.full_name or "",
+            "is_active": user.is_active,
+            "last_login": user.last_login.isoformat() if user.last_login else None,
+        }
 
     def get_provider_link(self, obj):
         environment = self.context.get("environment") or MatiasConnection.ENVIRONMENT_SANDBOX
@@ -201,6 +217,11 @@ class CompanyUpdateSerializer(serializers.Serializer):
     phone = serializers.CharField(max_length=50, required=False, allow_blank=True)
     notes = serializers.CharField(required=False, allow_blank=True)
     assigned_executive = serializers.CharField(max_length=120, required=False, allow_blank=True)
+    access_email = serializers.EmailField(required=False, allow_blank=True)
+    access_username = serializers.CharField(max_length=150, required=False, allow_blank=True)
+    access_is_active = serializers.BooleanField(required=False)
+    access_password = serializers.CharField(min_length=8, required=False, allow_blank=True, write_only=True, trim_whitespace=False)
+    access_password_confirmation = serializers.CharField(required=False, allow_blank=True, write_only=True, trim_whitespace=False)
     environment = serializers.ChoiceField(choices=MatiasConnection.ENVIRONMENT_CHOICES, default=MatiasConnection.ENVIRONMENT_SANDBOX)
 
     def validate_nit(self, value):
@@ -209,10 +230,35 @@ class CompanyUpdateSerializer(serializers.Serializer):
     def validate_email(self, value):
         return normalize_email(value)
 
+    def validate_access_email(self, value):
+        return normalize_email(value) if value else ""
+
+    def validate_access_username(self, value):
+        cleaned = (value or "").strip().lower()
+        if not cleaned:
+            return ""
+        if len(cleaned) < 3 or not all(ch.isalnum() or ch in "._-" for ch in cleaned):
+            raise serializers.ValidationError("El usuario debe tener mínimo 3 caracteres (letras, números, ., _, -).")
+        return cleaned
+
     def validate_verification_digit(self, value):
         if value and (not value.isdigit() or len(value) > 1):
             raise serializers.ValidationError("El dígito de verificación debe ser un número de un dígito.")
         return value
+
+    def validate(self, attrs):
+        pwd = attrs.get("access_password") or ""
+        pwd_confirm = attrs.get("access_password_confirmation") or ""
+        if pwd or pwd_confirm:
+            if pwd != pwd_confirm:
+                raise serializers.ValidationError({"access_password_confirmation": "Las contraseñas de acceso no coinciden."})
+            from django.contrib.auth.password_validation import validate_password
+            from django.core.exceptions import ValidationError as DjangoValidationError
+            try:
+                validate_password(pwd)
+            except DjangoValidationError as exc:
+                raise serializers.ValidationError({"access_password": exc.messages[0]})
+        return attrs
 
 
 class CompanySettingSerializer(serializers.Serializer):

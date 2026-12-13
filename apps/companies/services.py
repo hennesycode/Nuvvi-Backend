@@ -847,8 +847,99 @@ class CompanyApplicationService:
             detail = self.client.get_company(client_uuid=link.matias_client_uuid)
             remote = extract_remote_company(detail["data"]) if detail["ok"] else {"id": link.matias_company_id, "client_uuid": link.matias_client_uuid, "name": company.legal_name, "nit": company.nit, "email": company.email, "enabled": link.enabled_in_provider, "raw": {}}
             self.update_link_from_remote(link, remote)
+
+        access_fields_present = any(
+            key in data
+            for key in ("access_email", "access_username", "access_is_active", "access_password")
+        )
+        if access_fields_present:
+            self._update_company_access_user(company, data)
+
         write_audit_log(request=self.request, action="empresa_actualizada_proveedor" if provider_fields_changed else "empresa_actualizada_localmente", entity="Company", entity_id=company.id, status=AuditLog.STATUS_SUCCESS, message="Empresa actualizada en NUVVI y el proveedor." if provider_fields_changed else "Información complementaria de la empresa actualizada en NUVVI.", metadata={"previous": previous, "current": payload, "provider_sync": provider_fields_changed})
         return company
+
+    def _update_company_access_user(self, company, data):
+        owner = company.owner_user
+        access_email = normalize_email(data.get("access_email") or (owner.email if owner else company.email))
+        access_username = (data.get("access_username") or "").strip().lower()
+        access_password = data.get("access_password") or ""
+        access_is_active = data.get("access_is_active")
+
+        if not access_email:
+            raise CompanyValidationError("El correo de acceso del cliente es obligatorio.")
+
+        if owner is None:
+            if User.objects.filter(email__iexact=access_email).exists():
+                raise CompanyValidationError("Ya existe un usuario registrado con este correo de acceso.")
+            if access_username and User.objects.filter(username__iexact=access_username).exists():
+                raise CompanyValidationError("Este nombre de usuario ya está en uso.")
+            if not access_password:
+                raise CompanyValidationError("Ingresa una contraseña para crear el acceso del cliente.")
+            full_name = f"{company.owner_first_name} {company.owner_last_name}".strip() or company.legal_name
+            owner = User.objects.create_user(
+                email=access_email,
+                password=access_password,
+                username=access_username or None,
+                first_name=company.owner_first_name,
+                last_name=company.owner_last_name,
+                full_name=full_name,
+                is_active=True if access_is_active is None else bool(access_is_active),
+                is_staff=False,
+            )
+            company.owner_user = owner
+            company.save(update_fields=["owner_user", "updated_at"])
+            if company.tenant_id:
+                TenantUser.objects.update_or_create(
+                    tenant=company.tenant,
+                    user=owner,
+                    defaults={"role": TenantUser.Role.OWNER, "is_active": owner.is_active},
+                )
+            write_audit_log(
+                request=self.request,
+                action="usuario_acceso_cliente_creado",
+                entity="accounts.User",
+                entity_id=owner.id,
+                status=AuditLog.STATUS_SUCCESS,
+                message="Acceso al portal creado para el cliente.",
+                metadata={"company_id": str(company.id), "email": owner.email, "username": owner.username or ""},
+            )
+            return
+
+        if User.objects.filter(email__iexact=access_email).exclude(pk=owner.pk).exists():
+            raise CompanyValidationError("Ya existe otro usuario con este correo de acceso.")
+        if access_username and User.objects.filter(username__iexact=access_username).exclude(pk=owner.pk).exists():
+            raise CompanyValidationError("Este nombre de usuario ya está en uso.")
+
+        owner.email = access_email
+        if "access_username" in data:
+            owner.username = access_username or None
+        owner.first_name = company.owner_first_name
+        owner.last_name = company.owner_last_name
+        owner.full_name = f"{company.owner_first_name} {company.owner_last_name}".strip() or company.legal_name
+        if access_is_active is not None:
+            owner.is_active = bool(access_is_active)
+        password_changed = False
+        if access_password:
+            owner.set_password(access_password)
+            password_changed = True
+        owner.save()
+        if company.tenant_id and access_is_active is not None:
+            TenantUser.objects.filter(tenant=company.tenant, user=owner).update(is_active=owner.is_active)
+        write_audit_log(
+            request=self.request,
+            action="usuario_acceso_cliente_actualizado",
+            entity="accounts.User",
+            entity_id=owner.id,
+            status=AuditLog.STATUS_SUCCESS,
+            message="Datos de acceso del cliente actualizados.",
+            metadata={
+                "company_id": str(company.id),
+                "email": owner.email,
+                "username": owner.username or "",
+                "is_active": owner.is_active,
+                "password_changed": password_changed,
+            },
+        )
 
     def archive_company(self, company):
         link = company.provider_links.filter(provider=CompanyProviderLink.PROVIDER_MATIAS, environment=self.connection.environment).first()
