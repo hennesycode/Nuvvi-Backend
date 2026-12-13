@@ -1,7 +1,40 @@
+name: nuvvi
+
 services:
+  mysql:
+    image: mysql:8.4.13
+    container_name: nuvvi-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-nuvvi_dev}
+      MYSQL_USER: ${MYSQL_USER:-nuvvi}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nuvvi_password}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-nuvvi_root_password}
+    volumes:
+      - nuvvi_mysql_data:/var/lib/mysql
+    ports:
+      - "3311:3306"
+    networks:
+      - nuvvi
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$${MYSQL_ROOT_PASSWORD} --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    container_name: nuvvi-redis
+    restart: unless-stopped
+    volumes:
+      - nuvvi_redis_data:/data
+    networks:
+      - nuvvi
+
   backend:
-    build: .
-    container_name: nuvvi-backend-local
+    build:
+      context: .
+    container_name: nuvvi-backend
     restart: unless-stopped
     env_file:
       - .env
@@ -9,54 +42,52 @@ services:
       - "8003:8000"
     volumes:
       - .:/app
-      - static_volume:/app/staticfiles
-      - media_volume:/app/media
+      - nuvvi_static_volume:/app/staticfiles
+      - nuvvi_media_volume:/app/media
     depends_on:
       mysql:
         condition: service_healthy
       redis:
         condition: service_started
     networks:
-      - nuvvi-network
+      - nuvvi
 
-  mysql:
-    image: mysql:8.4
-    container_name: nuvvi-mysql-local
+  frontend:
+    image: node:20-alpine
+    container_name: nuvvi-frontend
     restart: unless-stopped
-    env_file:
-      - .env
+    working_dir: /app
     environment:
-      MYSQL_DATABASE: ${MYSQL_DATABASE:-nuvvi_db}
-      MYSQL_USER: ${MYSQL_USER:-nuvvi}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nuvvi_password}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-nuvvi_root_password}
-    volumes:
-      - mysql_data:/var/lib/mysql
-    healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$${MYSQL_ROOT_PASSWORD} --silent"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-    networks:
-      - nuvvi-network
-
-  redis:
-    image: redis:7-alpine
-    container_name: nuvvi-redis-local
-    restart: unless-stopped
+      VITE_API_BASE_URL: http://localhost:8003
+      VITE_API_PREFIX: /api
+      VITE_APP_ENV: development
+    command: sh -c "corepack enable && corepack prepare pnpm@9.15.9 --activate && pnpm install --frozen-lockfile && pnpm dev --host 0.0.0.0 --port 5173"
     ports:
-      - "6379:6379"
+      - "8002:5173"
     volumes:
-      - redis_data:/data
+      - ../Nuvvi FRONTEND:/app
+      - nuvvi_frontend_modules:/app/node_modules
+    depends_on:
+      - backend
     networks:
-      - nuvvi-network
+      - nuvvi
 
 volumes:
-  mysql_data:
-  redis_data:
-  static_volume:
-  media_volume:
+  nuvvi_mysql_data:
+    name: nuvvi0333_mysql_data
+    external: true
+  nuvvi_static_volume:
+    name: nuvvi0333_static_volume
+    external: true
+  nuvvi_media_volume:
+    name: nuvvi0333_media_volume
+    external: true
+  nuvvi_redis_data:
+    name: nuvvi0333_redis_data
+    external: true
+  nuvvi_frontend_modules:
 
 networks:
-  nuvvi-network:
+  nuvvi:
+    name: nuvvi-network
     driver: bridge

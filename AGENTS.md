@@ -33,3 +33,16 @@ Estas instrucciones complementan el `AGENTS.md` del workspace Nuvvi. Aplican a t
 - Añade pruebas aisladas con respuestas mockeadas; no llames a Producción.
 - Cubre aislamiento por tenant/ambiente, permisos, cabeceras, UUID/idempotencia y errores/reintentos pertinentes.
 - Ejecuta las pruebas focalizadas de `apps/dian` y las áreas afectadas, y revisa el diff antes de finalizar. Conserva cambios locales preexistentes.
+
+## Estándares permanentes de NUVVI
+
+Además de las reglas MATIAS, aplican las del `AGENTS.md` raíz. Para inventario:
+
+- Un solo motor (`apps/inventory`). Reutiliza `StockBalance`, `StockMovement`, `StockMovementLine` y `stock_services`; no crees tablas ni servicios de existencias paralelos.
+- Toda mutación de stock pasa por servicios transaccionales con bloqueo de tenant, idempotencia, auditoría, secuencia por empresa y validación de empresa/ubicación/estado.
+- Prohibido permitir saldos negativos. Un producto/variante sin disponibilidad no puede consumirse.
+- Movimientos y traslados confirmados son inmutables; se corrigen con reversión auditable.
+- Los traslados conservan el inventario total: solo cambian la distribución entre ubicaciones.
+- Las migraciones locales se aplican sobre MySQL 8.4.13 (`nuvvi_dev`); las pruebas usan bases aisladas dentro del mismo servidor. No uses `--fake` ni edites `django_migrations`.
+- Docker: un único `docker-compose.local.yml` con `nuvvi-backend`, `nuvvi-frontend`, `nuvvi-mysql`, `nuvvi-redis`. No crees contenedores nuevos por fase.
+- Pruebas: durante el desarrollo ejecuta solo el área afectada; al cerrar la fase, una regresión completa.
