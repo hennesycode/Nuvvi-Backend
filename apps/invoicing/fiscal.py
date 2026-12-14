@@ -131,6 +131,10 @@ def fetch_resolutions(company, *, sync=False):
                 payload={"resolutions": resolutions},
                 success=True,
             )
+            if any(item.get("active") for item in resolutions):
+                from apps.companies.services import refresh_company_onboarding_status
+
+                refresh_company_onboarding_status(company, link=link, has_resolutions=True)
         else:
             source = "cache"
             warnings.append("No se pudieron consultar las resoluciones; se usa la última copia disponible.")
@@ -411,7 +415,12 @@ def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send
         _check(checks, "onboarding", "Alistamiento DIAN", "ok", "Empresa lista para facturar.")
     else:
         fail("onboarding", "Alistamiento DIAN", "La empresa no ha completado el alistamiento para facturar.")
-    _check(checks, "environment", "Ambiente", "ok", f"{company.environment}. La emisión real está deshabilitada en esta fase.")
+    from .emission import emission_enabled_for
+
+    if emission_enabled_for(company):
+        _check(checks, "environment", "Ambiente", "ok", f"{company.environment}. Emisión habilitada en {company.environment}.")
+    else:
+        _check(checks, "environment", "Ambiente", "ok", f"{company.environment}. La emisión real está deshabilitada en esta fase.")
 
     # Conexión
     try:

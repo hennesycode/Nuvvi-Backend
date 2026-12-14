@@ -42,6 +42,7 @@ services:
       CELERY_EAGER: "0"
       INVOICE_EMISSION_SIMULATOR: "1"
       MATIAS_INVOICE_EMISSION_ENABLED: "0"
+      MATIAS_SANDBOX_EMISSION_ENABLED: "1"
       INVOICE_DOCUMENT_AUTO_RECOVERY: "1"
     ports:
       - "8003:8000"
@@ -68,6 +69,7 @@ services:
       CELERY_EAGER: "0"
       INVOICE_EMISSION_SIMULATOR: "1"
       MATIAS_INVOICE_EMISSION_ENABLED: "0"
+      MATIAS_SANDBOX_EMISSION_ENABLED: "1"
       INVOICE_DOCUMENT_AUTO_RECOVERY: "1"
     command: ["-c", "celery -A config worker -l info --concurrency=1"]
     entrypoint: ["/bin/sh", "-c"]
@@ -94,6 +96,7 @@ services:
       CELERY_EAGER: "0"
       INVOICE_EMISSION_SIMULATOR: "1"
       MATIAS_INVOICE_EMISSION_ENABLED: "0"
+      MATIAS_SANDBOX_EMISSION_ENABLED: "1"
       INVOICE_DOCUMENT_AUTO_RECOVERY: "1"
     command: ["-c", "celery -A config beat -l info"]
     entrypoint: ["/bin/sh", "-c"]

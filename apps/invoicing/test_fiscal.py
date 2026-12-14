@@ -338,3 +338,41 @@ class FiscalPreparationTests(TestCase):
         response = self.prepare()
         self.assertTrue(response.data["prepared"], response.data)
         self.assertNotIn("prefix", response.data["payload"])
+
+    def test_fetch_resolutions_promotes_ready_to_invoice_when_linked_and_enabled(self):
+        self.company.onboarding_status = Company.ONBOARDING_TAX_INFORMATION_PENDING
+        self.company.save(update_fields=["onboarding_status"])
+        CompanyProviderLink.objects.filter(company=self.company).update(
+            provider_status=CompanyProviderLink.STATUS_REGISTERED,
+            enabled_in_provider=True,
+        )
+        with patch("apps.dian.matias_service.matias_request") as mocked:
+            mocked.return_value = {
+                "ok": True,
+                "status_code": 200,
+                "data": {
+                    "dataRecords": {
+                        "data": [
+                            {
+                                "id": 813,
+                                "type_document_id": 7,
+                                "resolution_number": "18764074347312",
+                                "prefix": "FV",
+                                "range_from": 1,
+                                "range_up": 5000,
+                                "initial_number": 1,
+                                "date_from": timezone.localdate().isoformat(),
+                                "date_up": (timezone.localdate() + timedelta(days=365)).isoformat(),
+                                "active": 1,
+                            }
+                        ]
+                    }
+                },
+            }
+            response = self.client.get(
+                "/api/invoicing/numbering-ranges/",
+                HTTP_X_COMPANY_ID=str(self.company.pk),
+            )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.company.refresh_from_db()
+        self.assertEqual(self.company.onboarding_status, Company.ONBOARDING_READY_TO_INVOICE)

@@ -789,6 +789,7 @@ class CompanyApplicationService:
             link.save()
             return company
         self.update_link_from_remote(link, remote)
+        refresh_company_onboarding_status(company, link=link)
         return company
 
     def update_company(self, company, *, data):
@@ -842,6 +843,11 @@ class CompanyApplicationService:
         ):
             if field in data:
                 setattr(company, field, str(data.get(field) or "").strip())
+        if "onboarding_status" in data:
+            valid_statuses = {choice[0] for choice in Company.ONBOARDING_CHOICES}
+            requested_status = str(data.get("onboarding_status") or "").strip()
+            if requested_status in valid_statuses:
+                company.onboarding_status = requested_status
         company.save()
         if provider_fields_changed:
             detail = self.client.get_company(client_uuid=link.matias_client_uuid)
@@ -1020,6 +1026,8 @@ class CompanyApplicationService:
         link.last_error_message = ""
         link.last_remote_snapshot = sanitized_payload(response.get("data", {}))
         link.save()
+        if action == "ENABLE":
+            refresh_company_onboarding_status(company, link=link)
         return company
 
     def stats(self, company):
@@ -1050,6 +1058,43 @@ class CompanyApplicationService:
         if not response["ok"]:
             raise CompanyValidationError(response.get("error") or "No se pudo actualizar la configuración del proveedor.")
         return sanitized_payload(response["data"])
+
+
+def refresh_company_onboarding_status(company, *, link=None, has_resolutions=None):
+    """Promueve a READY_TO_INVOICE cuando la empresa está activa, vinculada y con resolución vigente."""
+    if (
+        company.onboarding_status == Company.ONBOARDING_READY_TO_INVOICE
+        or company.local_status != Company.LOCAL_ACTIVE
+        or company.archived_at
+    ):
+        return company
+    if link is None:
+        link = company.provider_links.filter(
+            provider=CompanyProviderLink.PROVIDER_MATIAS,
+            environment=company.environment,
+        ).first()
+    if (
+        not link
+        or link.provider_status != CompanyProviderLink.STATUS_REGISTERED
+        or not link.enabled_in_provider
+        or not link.matias_client_uuid
+    ):
+        return company
+    if has_resolutions is None:
+        from apps.invoicing.models import NumberingRangeSnapshot
+
+        snapshot = NumberingRangeSnapshot.objects.filter(
+            company=company,
+            environment=company.environment,
+            kind=NumberingRangeSnapshot.KIND_RESOLUTIONS,
+            success=True,
+        ).first()
+        resolutions = (snapshot.payload or {}).get("resolutions", []) if snapshot else []
+        has_resolutions = any(item.get("active") for item in resolutions)
+    if has_resolutions:
+        company.onboarding_status = Company.ONBOARDING_READY_TO_INVOICE
+        company.save(update_fields=["onboarding_status", "updated_at"])
+    return company
 
 
 def search_companies(queryset, params):
