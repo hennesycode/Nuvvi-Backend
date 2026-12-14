@@ -375,7 +375,7 @@ def build_matias_money(result, sources):
             "price_amount": f"{line['net_unit_price']:.4f}",
             "line_extension_amount": f"{line['net_amount']:.2f}",
             "description": source.get("description") or source.get("product_name") or "",
-            "code": source.get("variant_sku") or "",
+            "code": source.get("variant_sku") or source.get("product_name") or "ITEM",
             "quantity_units_id": source.get("unit_code") or "",
             "type_item_identifications_id": source.get("type_item_identifications_id") or "4",
             "reference_price_id": source.get("reference_price_id") or "1",

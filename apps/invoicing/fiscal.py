@@ -379,22 +379,31 @@ def _build_customer(invoice):
 
 def build_payload(invoice, resolution, *, document_uuid, graphic_representation=True, send_email=False):
     matias_money = build_stored_matias_money(invoice)
+    payments = [
+        {
+            "payment_method_id": payment.payment_method_id,
+            "means_payment_id": payment.means_payment_id,
+            "value_paid": f"{payment.value_paid:.2f}",
+            **({"payment_due_date": payment.due_date.isoformat()} if payment.due_date else {}),
+            **({"duration_measure": str(payment.duration_days)} if payment.duration_days else {}),
+        }
+        for payment in invoice.payments.all()
+    ]
+    if not payments:
+        payments = [
+            {
+                "payment_method_id": 1,
+                "means_payment_id": 10,
+                "value_paid": f"{invoice.total:.2f}",
+            }
+        ]
     payload = {
         "uuid": str(document_uuid),
         "resolution_number": resolution["resolution_number"],
         "type_document_id": DOCUMENT_TYPE_INVOICE,
         "operation_type_id": OPERATION_STANDARD,
         "lines": matias_money["lines"],
-        "payments": [
-            {
-                "payment_method_id": payment.payment_method_id,
-                "means_payment_id": payment.means_payment_id,
-                "value_paid": f"{payment.value_paid:.2f}",
-                **({"payment_due_date": payment.due_date.isoformat()} if payment.due_date else {}),
-                **({"duration_measure": str(payment.duration_days)} if payment.duration_days else {}),
-            }
-            for payment in invoice.payments.all()
-        ],
+        "payments": payments,
         "legal_monetary_totals": matias_money["legal_monetary_totals"],
         "tax_totals": matias_money["tax_totals"],
         "graphic_representation": 1 if graphic_representation else 0,
@@ -410,8 +419,8 @@ def build_payload(invoice, resolution, *, document_uuid, graphic_representation=
 
 
 def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send_email=False, user=None, request=None):
-    if invoice.status != SalesInvoice.STATUS_DRAFT:
-        raise FiscalError("Solo se preparan borradores.", code="not_draft")
+    if invoice.status not in (SalesInvoice.STATUS_DRAFT, SalesInvoice.STATUS_REJECTED):
+        raise FiscalError("Solo se preparan borradores o facturas rechazadas.", code="not_draft")
     company = invoice.company
     invoice = (
         SalesInvoice.objects.select_related("company", "warehouse", "location")

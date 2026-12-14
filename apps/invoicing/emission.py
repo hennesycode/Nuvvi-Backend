@@ -109,8 +109,8 @@ def reserve_resources(invoice):
     """Reserva stock y cupo antes de transmitir. Idempotente por factura."""
     with transaction.atomic():
         invoice = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
-        if invoice.status in (SalesInvoice.STATUS_VALIDATED, SalesInvoice.STATUS_REJECTED):
-            raise EmissionError("La factura ya está en un estado final.", code="invoice_final")
+        if invoice.status == SalesInvoice.STATUS_VALIDATED:
+            raise EmissionError("La factura ya está validada.", code="invoice_final")
         if invoice.inventory_state != "confirmed" and invoice.inventory_state != "reserved":
             if not invoice.location_id:
                 raise EmissionError("La factura no tiene ubicación de salida.", code="location_required")
