@@ -377,6 +377,8 @@ def build_matias_money(result, sources):
             "description": source.get("description") or source.get("product_name") or "",
             "code": source.get("variant_sku") or "",
             "quantity_units_id": source.get("unit_code") or "",
+            "type_item_identifications_id": source.get("type_item_identifications_id") or "4",
+            "reference_price_id": source.get("reference_price_id") or "1",
             "free_of_charge_indicator": False,
         }
         if allowance:
