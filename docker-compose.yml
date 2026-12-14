@@ -15,11 +15,6 @@ services:
     volumes:
       - static_volume:/app/staticfiles
       - media_volume:/app/media
-    depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
-        condition: service_started
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/api/health/"]
       interval: 30s
@@ -42,13 +37,7 @@ services:
       INVOICE_EMISSION_SIMULATOR: "false"
     command: ["celery", "-A", "config", "worker", "-l", "info", "--concurrency=2"]
     volumes:
-      - static_volume:/app/staticfiles
       - media_volume:/app/media
-    depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
-        condition: service_started
     networks:
       - nuvvi-network
 
@@ -64,51 +53,14 @@ services:
       CREATE_DEFAULT_SUPERUSER: "false"
       INVOICE_EMISSION_SIMULATOR: "false"
     command: ["celery", "-A", "config", "beat", "-l", "info"]
-    depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
-        condition: service_started
-    networks:
-      - nuvvi-network
-
-  mysql:
-    image: mysql:8.4.13
-    container_name: nuvvi-mysql
-    restart: unless-stopped
-    env_file:
-      - .env
     volumes:
-      - mysql_volume:/var/lib/mysql
-    healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 30s
-    networks:
-      - nuvvi-network
-
-  redis:
-    image: redis:7-alpine
-    container_name: nuvvi-redis
-    restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
-    volumes:
-      - redis_volume:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
+      - media_volume:/app/media
     networks:
       - nuvvi-network
 
 volumes:
   static_volume:
   media_volume:
-  mysql_volume:
-  redis_volume:
 
 networks:
   nuvvi-network:
