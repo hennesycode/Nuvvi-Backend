@@ -24,6 +24,24 @@ def reconcile_emission_attempt(attempt_id):
     return str(attempt_id)
 
 
+@shared_task(name="invoicing.recover_invoice_documents")
+def recover_invoice_documents_task(invoice_id, regenerate=False):
+    from .documents import recover_invoice_documents
+    from .models import SalesInvoice
+
+    invoice = SalesInvoice.objects.get(pk=invoice_id)
+    recover_invoice_documents(invoice, regenerate=regenerate)
+    return str(invoice_id)
+
+
+@shared_task(name="invoicing.send_invoice_email")
+def send_invoice_email_task(delivery_id):
+    from .notifications import send_delivery
+
+    delivery = send_delivery(str(delivery_id))
+    return {"delivery_id": str(delivery.pk), "status": delivery.status}
+
+
 @shared_task(name="invoicing.recover_emissions")
 def recover_emissions():
     from datetime import timedelta

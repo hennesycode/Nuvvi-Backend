@@ -302,3 +302,204 @@ class InvoiceEmissionAttempt(models.Model):
         ordering = ["-created_at"]
         constraints = [models.UniqueConstraint(fields=["invoice", "attempt_number"], name="inv_attempt_unique_number")]
         indexes = [models.Index(fields=["company", "status", "created_at"], name="inv_attempt_company_status_idx")]
+
+
+class InvoiceDocument(models.Model):
+    """Metadatos de un archivo fiscal conservado (PDF, XML, adjuntos)."""
+
+    TYPE_PDF = "pdf"
+    TYPE_XML = "xml"
+    TYPE_APPLICATION_RESPONSE = "application_response"
+    TYPE_ATTACHED_DOCUMENT = "attached_document"
+    TYPE_ZIP = "zip"
+    TYPE_OTHER = "other"
+    TYPE_CHOICES = [
+        (TYPE_PDF, "PDF"),
+        (TYPE_XML, "XML firmado"),
+        (TYPE_APPLICATION_RESPONSE, "ApplicationResponse"),
+        (TYPE_ATTACHED_DOCUMENT, "AttachedDocument"),
+        (TYPE_ZIP, "ZIP"),
+        (TYPE_OTHER, "Otro"),
+    ]
+
+    SOURCE_MATIAS_SANDBOX = "matias_sandbox"
+    SOURCE_MATIAS_PRODUCTION = "matias_production"
+    SOURCE_SIMULATION = "simulation"
+    SOURCE_LOCAL = "local"
+    SOURCE_CHOICES = [
+        (SOURCE_MATIAS_SANDBOX, "MATIAS Sandbox"),
+        (SOURCE_MATIAS_PRODUCTION, "MATIAS Producción"),
+        (SOURCE_SIMULATION, "Simulación local"),
+        (SOURCE_LOCAL, "Local"),
+    ]
+
+    STATUS_PENDING = "pending"
+    STATUS_AVAILABLE = "available"
+    STATUS_FAILED = "failed"
+    STATUS_MISSING = "missing"
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pendiente"),
+        (STATUS_AVAILABLE, "Disponible"),
+        (STATUS_FAILED, "Fallido"),
+        (STATUS_MISSING, "No disponible"),
+    ]
+
+    INTEGRITY_PENDING = "pending"
+    INTEGRITY_OK = "ok"
+    INTEGRITY_FAILED = "failed"
+    INTEGRITY_CHOICES = [
+        (INTEGRITY_PENDING, "Pendiente"),
+        (INTEGRITY_OK, "Íntegro"),
+        (INTEGRITY_FAILED, "Fallido"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="invoice_documents")
+    environment = models.CharField(max_length=20, default="sandbox")
+    invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, related_name="documents")
+    document_type = models.CharField(max_length=30, choices=TYPE_CHOICES)
+    source = models.CharField(max_length=30, choices=SOURCE_CHOICES, default=SOURCE_MATIAS_SANDBOX)
+    provider_identifier = models.CharField(max_length=160, blank=True, default="")
+    name = models.CharField(max_length=255, blank=True, default="")
+    mime_type = models.CharField(max_length=120, blank=True, default="")
+    size_bytes = models.BigIntegerField(default=0)
+    sha256 = models.CharField(max_length=64, blank=True, default="")
+    storage_key = models.CharField(max_length=500, blank=True, default="")
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_PENDING)
+    version = models.PositiveIntegerField(default=1)
+    template_id = models.CharField(max_length=80, blank=True, default="")
+    integrity_status = models.CharField(max_length=16, choices=INTEGRITY_CHOICES, default=INTEGRITY_PENDING)
+    error = models.TextField(blank=True, default="")
+    retrieved_at = models.DateTimeField(null=True, blank=True)
+    verified_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "invoicing_invoice_document"
+        ordering = ["document_type", "-version", "-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "environment", "invoice", "document_type", "version"],
+                name="inv_document_unique_version",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["company", "environment", "invoice"], name="inv_doc_company_inv_idx"),
+            models.Index(fields=["company", "status", "created_at"], name="inv_doc_company_status_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.invoice_id} · {self.document_type} v{self.version}"
+
+
+class InvoiceEmailDelivery(models.Model):
+    """Historial de envíos de la factura por correo (intención y resultado)."""
+
+    STATUS_PENDING = "pending"
+    STATUS_REQUESTED = "requested"
+    STATUS_SENT = "sent"
+    STATUS_FAILED = "failed"
+    STATUS_BOUNCED = "bounced"
+    STATUS_UNCERTAIN = "uncertain"
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pendiente"),
+        (STATUS_REQUESTED, "Solicitado"),
+        (STATUS_SENT, "Enviado"),
+        (STATUS_FAILED, "Fallido"),
+        (STATUS_BOUNCED, "Rebotado"),
+        (STATUS_UNCERTAIN, "Incierto"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="invoice_email_deliveries")
+    environment = models.CharField(max_length=20, default="sandbox")
+    invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, related_name="email_deliveries")
+    recipients = models.JSONField(default=list, blank=True)
+    attempt = models.PositiveIntegerField(default=1)
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_PENDING)
+    provider_id = models.CharField(max_length=160, blank=True, default="")
+    result = models.TextField(blank=True, default="")
+    error = models.TextField(blank=True, default="")
+    created_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "invoicing_email_delivery"
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["invoice", "attempt"], name="inv_email_unique_attempt")
+        ]
+        indexes = [models.Index(fields=["company", "status", "created_at"], name="inv_email_company_status_idx")]
+
+    def __str__(self):
+        return f"{self.invoice_id} · intento {self.attempt} · {self.status}"
+
+
+class EmailBrandingConfig(models.Model):
+    """Configuración global de marca blanca de NUVVI por ambiente y tipo de correo."""
+
+    ENVIRONMENT_SANDBOX = "sandbox"
+    ENVIRONMENT_PRODUCTION = "production"
+    ENVIRONMENT_CHOICES = [
+        (ENVIRONMENT_SANDBOX, "Sandbox"),
+        (ENVIRONMENT_PRODUCTION, "Producción"),
+    ]
+    TYPE_INVOICE = "INVOICE"
+    TYPE_EVENT = "EVENT"
+    TYPE_CUSTOM = "CUSTOM"
+    TYPE_CHOICES = [
+        (TYPE_INVOICE, "Factura"),
+        (TYPE_EVENT, "Evento"),
+        (TYPE_CUSTOM, "Personalizado"),
+    ]
+
+    environment = models.CharField(max_length=20, choices=ENVIRONMENT_CHOICES, default=ENVIRONMENT_SANDBOX)
+    email_type = models.CharField(max_length=20, choices=TYPE_CHOICES, default=TYPE_INVOICE)
+    configuration = models.JSONField(default=dict, blank=True)
+    logo_asset_id = models.CharField(max_length=80, blank=True, default="")
+    logo_url = models.CharField(max_length=500, blank=True, default="")
+    is_active = models.BooleanField(default=False)
+    last_synced_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.TextField(blank=True, default="")
+    updated_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "invoicing_email_branding"
+        constraints = [
+            models.UniqueConstraint(fields=["environment", "email_type"], name="inv_branding_unique_env_type")
+        ]
+
+    def __str__(self):
+        return f"{self.environment} · {self.email_type}"
+
+
+class InvoiceVisualConfig(models.Model):
+    """Identidad visual aplicable a nuevas representaciones gráficas por empresa."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="invoice_visual_configs")
+    environment = models.CharField(max_length=20, default="sandbox")
+    template_id = models.CharField(max_length=80, blank=True, default="")
+    template_name = models.CharField(max_length=160, blank=True, default="")
+    logo_storage_key = models.CharField(max_length=500, blank=True, default="")
+    logo_url = models.CharField(max_length=500, blank=True, default="")
+    colors = models.JSONField(default=dict, blank=True)
+    template_config = models.JSONField(default=dict, blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.TextField(blank=True, default="")
+    updated_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "invoicing_visual_config"
+        constraints = [
+            models.UniqueConstraint(fields=["company", "environment"], name="inv_visual_unique_company_env")
+        ]
+
+    def __str__(self):
+        return f"{self.company_id} · {self.environment} · {self.template_name or 'sin plantilla'}"

@@ -28,6 +28,21 @@ class EmissionError(FiscalError):
     pass
 
 
+def emission_enabled_for(company) -> bool:
+    """Habilitación fiscal explícita por ambiente; producción es fail-closed."""
+    from django.conf import settings
+
+    if company.environment == "production":
+        return bool(
+            getattr(settings, "MATIAS_INVOICE_EMISSION_ENABLED", False)
+            and getattr(settings, "MATIAS_PRODUCTION_EMISSION_ENABLED", False)
+        )
+    return bool(
+        getattr(settings, "MATIAS_INVOICE_EMISSION_ENABLED", False)
+        or getattr(settings, "MATIAS_SANDBOX_EMISSION_ENABLED", False)
+    )
+
+
 def _connection(company):
     connection = get_connection(company.environment)
     if not connection.enabled or not connection.base_url or not connection.encrypted_access_token or is_token_expired(connection):
@@ -281,7 +296,15 @@ def _apply_accepted(invoice, attempt, data, actor=None):
         SalesInvoice.objects.filter(pk=invoice.pk).update(
             last_error=f"Cupo pendiente: {exc}", updated_at=timezone.now()
         )
-    return SalesInvoice.objects.get(pk=invoice.pk)
+    final_invoice = SalesInvoice.objects.get(pk=invoice.pk)
+    try:
+        from .documents import schedule_document_recovery
+
+        schedule_document_recovery(final_invoice, attempt=attempt)
+    except Exception:
+        # La recuperación documental nunca altera el estado fiscal.
+        pass
+    return final_invoice
 
 
 def _simulated_response(attempt):
@@ -365,7 +388,7 @@ def process_attempt(attempt_id, actor=None):
     else:
         from django.conf import settings
 
-        if not getattr(settings, "MATIAS_INVOICE_EMISSION_ENABLED", False):
+        if not emission_enabled_for(attempt.company):
             InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
                 status=InvoiceEmissionAttempt.STATUS_FAILED,
                 message="Emisión real bloqueada: el gate fiscal/UBL no está verificado.",

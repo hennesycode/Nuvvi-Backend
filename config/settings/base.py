@@ -116,6 +116,13 @@ CELERY_BEAT_SCHEDULE = {
 }
 INVOICE_EMISSION_SIMULATOR_ENABLED = env.bool("INVOICE_EMISSION_SIMULATOR", default=False)
 MATIAS_INVOICE_EMISSION_ENABLED = env.bool("MATIAS_INVOICE_EMISSION_ENABLED", default=False)
+# Habilitación fiscal explícita y separada por ambiente. Producción exige ambos flags.
+MATIAS_SANDBOX_EMISSION_ENABLED = env.bool("MATIAS_SANDBOX_EMISSION_ENABLED", default=False)
+MATIAS_PRODUCTION_EMISSION_ENABLED = env.bool("MATIAS_PRODUCTION_EMISSION_ENABLED", default=False)
+# Recuperación documental automática tras la aceptación fiscal.
+INVOICE_DOCUMENT_AUTO_RECOVERY = env.bool("INVOICE_DOCUMENT_AUTO_RECOVERY", default=False)
+INVOICE_DOCUMENT_URL_TTL = env.int("INVOICE_DOCUMENT_URL_TTL", default=300)
+MATIAS_DOCUMENT_ALLOWED_HOSTS = env("MATIAS_DOCUMENT_ALLOWED_HOSTS", default="")
 
 # Custom User model
 AUTH_USER_MODEL = "accounts.User"
@@ -149,6 +156,8 @@ STATICFILES_DIRS = [BASE_DIR / "static"]
 # Media files
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
+# Documentos fiscales locales (desarrollo): disco persistente compartido con el worker.
+DOCUMENTS_LOCAL_ROOT = env("DOCUMENTS_LOCAL_ROOT", default=str(BASE_DIR / "media" / "fiscal-documents"))
 
 # NUVVI Media Storage (Fase 03.3.2.1) — Cloudflare R2 y procesamiento WebP.
 MEDIA_STORAGE_BACKEND = env(

@@ -322,7 +322,23 @@ class EmissionConfigView(InvoicePortalMixin, APIView):
             {
                 "environment": company.environment,
                 "simulator_enabled": bool(getattr(settings, "INVOICE_EMISSION_SIMULATOR_ENABLED", False) and company.environment == "sandbox"),
-                "real_emission_enabled": bool(getattr(settings, "MATIAS_INVOICE_EMISSION_ENABLED", False)),
+                "real_emission_enabled": bool(
+                    getattr(settings, "MATIAS_INVOICE_EMISSION_ENABLED", False)
+                    and (company.environment != "production" or getattr(settings, "MATIAS_PRODUCTION_EMISSION_ENABLED", False))
+                ),
+                "sandbox_emission_enabled": bool(
+                    company.environment != "production"
+                    and (
+                        getattr(settings, "MATIAS_INVOICE_EMISSION_ENABLED", False)
+                        or getattr(settings, "MATIAS_SANDBOX_EMISSION_ENABLED", False)
+                    )
+                ),
+                "production_emission_enabled": bool(
+                    company.environment == "production"
+                    and getattr(settings, "MATIAS_INVOICE_EMISSION_ENABLED", False)
+                    and getattr(settings, "MATIAS_PRODUCTION_EMISSION_ENABLED", False)
+                ),
+                "document_auto_recovery": bool(getattr(settings, "INVOICE_DOCUMENT_AUTO_RECOVERY", False)),
             }
         )
 
@@ -402,3 +418,423 @@ class InvoiceInventoryReconfirmView(InvoicePortalMixin, APIView):
             )
             return Response({"detail": "No se pudo confirmar el inventario.", "error": str(exc)[:300]}, status=409)
         return Response({"inventory_state": invoice.inventory_state, "movement": invoice.inventory_movement_id})
+
+
+# ---------------------------------------------------------------------------
+# Fase 04.5 — Gestión documental, marca blanca y correo
+# ---------------------------------------------------------------------------
+import hashlib
+import re
+from urllib.parse import urlencode
+
+from django.http import HttpResponse
+from rest_framework.permissions import AllowAny
+
+from .branding import (
+    assign_template,
+    available_templates,
+    customize_template,
+    get_branding,
+    membership_summary,
+    preview_branding,
+    save_branding,
+    serialize_visual_config,
+    upload_branding_logo,
+)
+from .document_storage import get_document_storage
+from .documents import (
+    DocumentError,
+    document_availability,
+    read_document_token,
+    sign_document_token,
+)
+from .models import EmailBrandingConfig, InvoiceDocument, InvoiceVisualConfig
+from .notifications import create_delivery, normalize_recipients, serialize_deliveries, serialize_delivery
+
+
+def _require_staff(request):
+    if not (request.user and request.user.is_authenticated and (request.user.is_staff or request.user.is_superuser)):
+        raise PermissionDenied("Solo administradores de la plataforma pueden realizar esta acción.")
+
+
+def _environment(value):
+    return "production" if value == "production" else "sandbox"
+
+
+def _document_payload(document):
+    token = sign_document_token(document)
+    query = urlencode({"token": token})
+    return {
+        "id": str(document.pk),
+        "document_type": document.document_type,
+        "document_type_label": document.get_document_type_display(),
+        "source": document.source,
+        "name": document.name,
+        "mime_type": document.mime_type,
+        "size_bytes": document.size_bytes,
+        "sha256": document.sha256,
+        "status": document.status,
+        "version": document.version,
+        "integrity_status": document.integrity_status,
+        "retrieved_at": document.retrieved_at,
+        "verified_at": document.verified_at,
+        "signed_path": f"/invoicing/documents/{document.pk}/file/?{query}",
+    }
+
+
+def _invoice_activity(invoice):
+    events = []
+    for attempt in invoice.emission_attempts.all():
+        events.append({
+            "type": "emission",
+            "status": attempt.status,
+            "label": attempt.get_status_display(),
+            "detail": attempt.message,
+            "at": attempt.created_at,
+        })
+    for document in invoice.documents.all():
+        events.append({
+            "type": "document",
+            "status": document.status,
+            "label": f"{document.get_document_type_display()} v{document.version}",
+            "detail": document.error,
+            "at": document.retrieved_at or document.created_at,
+        })
+    for delivery in invoice.email_deliveries.all():
+        events.append({
+            "type": "email",
+            "status": delivery.status,
+            "label": f"Correo intento {delivery.attempt}",
+            "detail": delivery.result or delivery.error,
+            "at": delivery.created_at,
+        })
+    events.sort(key=lambda item: item["at"] or timezone.now(), reverse=True)
+    return events
+
+
+class InvoiceDetailView(InvoicePortalMixin, APIView):
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def get(self, request, invoice_id):
+        company = self.portal()[0]
+        invoice = get_object_or_404(SalesInvoice, company=company, pk=invoice_id)
+        payload = SalesInvoiceSerializer(invoice).data
+        attempt = invoice.emission_attempts.order_by("-attempt_number").first()
+        payload["documents"] = document_availability(invoice)
+        payload["deliveries"] = serialize_deliveries(invoice)
+        payload["activity"] = _invoice_activity(invoice)
+        payload["attempt"] = {
+            "id": str(attempt.pk),
+            "status": attempt.status,
+            "attempt_number": attempt.attempt_number,
+            "simulated": attempt.simulated,
+            "message": attempt.message,
+            "dian_status_code": attempt.dian_status_code,
+        } if attempt else None
+        return Response(payload)
+
+
+class InvoiceDocumentsView(InvoicePortalMixin, APIView):
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def get(self, request, invoice_id):
+        company = self.portal()[0]
+        invoice = get_object_or_404(SalesInvoice, company=company, pk=invoice_id)
+        documents = invoice.documents.order_by("document_type", "-version")
+        return Response({
+            "invoice_id": str(invoice.pk),
+            "status": invoice.status,
+            "environment": invoice.environment,
+            "availability": document_availability(invoice),
+            "documents": [_document_payload(item) for item in documents],
+        })
+
+
+class InvoiceDocumentRecoverView(InvoicePortalMixin, APIView):
+    @extend_schema(request=None, responses={202: OpenApiTypes.OBJECT})
+    def post(self, request, invoice_id):
+        company, _, _ = resolve_portal_company(
+            request,
+            allowed_roles=INVOICE_WRITE_ROLES,
+            require_explicit=True,
+            denied_message="Tu rol no puede recuperar documentos.",
+        )
+        invoice = get_object_or_404(SalesInvoice, company=company, pk=invoice_id)
+        regenerate = str(request.data.get("regenerate") if hasattr(request.data, "get") else "").lower() in ("1", "true", "yes")
+        from .tasks import recover_invoice_documents_task
+
+        transaction.on_commit(lambda: recover_invoice_documents_task.delay(str(invoice.pk), regenerate))
+        return Response({"status": "queued", "regenerate": regenerate, "message": "Recuperación de documentos en curso."}, status=202)
+
+
+class InvoiceDocumentFileView(APIView):
+    permission_classes = [AllowAny]
+
+    @extend_schema(responses={200: OpenApiTypes.BINARY})
+    def get(self, request, document_id):
+        token = request.query_params.get("token")
+        if token:
+            signed_id = read_document_token(token)
+            if str(signed_id) != str(document_id):
+                raise PermissionDenied("El enlace no corresponde al documento solicitado.")
+            document = get_object_or_404(InvoiceDocument, pk=document_id)
+        else:
+            if not (request.user and request.user.is_authenticated):
+                raise PermissionDenied("Se requiere autenticación o un enlace firmado.")
+            document = get_object_or_404(InvoiceDocument, pk=document_id)
+            company = resolve_portal_company(request, require_explicit=True)[0]
+            if document.company_id != company.id:
+                raise PermissionDenied("El documento no pertenece a la empresa activa.")
+        if document.status != InvoiceDocument.STATUS_AVAILABLE or not document.storage_key:
+            raise DocumentError("El documento no está disponible.", code="document_not_available", status_code=404)
+        try:
+            content = get_document_storage().get(document.storage_key)
+        except Exception as exc:  # noqa: BLE001
+            raise DocumentError("No se pudo leer el documento.", code="document_read_failed", status_code=502) from exc
+        if document.sha256 and hashlib.sha256(content).hexdigest() != document.sha256:
+            raise DocumentError("La integridad del documento no coincide.", code="document_integrity_failed", status_code=502)
+        disposition = "inline" if request.query_params.get("inline") in ("1", "true", "yes") else "attachment"
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", document.name or f"documento-{document.pk}.bin")
+        response = HttpResponse(content, content_type=document.mime_type or "application/octet-stream")
+        response["Content-Disposition"] = f'{disposition}; filename="{safe_name}"'
+        response["X-Content-Type-Options"] = "nosniff"
+        response["Cache-Control"] = "private, no-store"
+        return response
+
+
+class InvoiceEmailSendView(InvoicePortalMixin, APIView):
+    @extend_schema(request=None, responses={202: OpenApiTypes.OBJECT})
+    def post(self, request, invoice_id):
+        company, _, _ = resolve_portal_company(
+            request,
+            allowed_roles=INVOICE_WRITE_ROLES,
+            require_explicit=True,
+            denied_message="Tu rol no puede enviar facturas por correo.",
+        )
+        invoice = get_object_or_404(SalesInvoice, company=company, pk=invoice_id)
+        recipients = normalize_recipients(request.data.get("email") or request.data.get("emails"))
+        force = bool(request.data.get("resend"))
+        delivery, created = create_delivery(invoice, recipients, actor=request.user, force=force)
+        if created:
+            from .tasks import send_invoice_email_task
+
+            transaction.on_commit(lambda: send_invoice_email_task.delay(str(delivery.pk)))
+        return Response({"delivery": serialize_delivery(delivery), "created": created}, status=202)
+
+
+class InvoiceDeliveriesView(InvoicePortalMixin, APIView):
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def get(self, request, invoice_id):
+        company = self.portal()[0]
+        invoice = get_object_or_404(SalesInvoice, company=company, pk=invoice_id)
+        return Response({"results": serialize_deliveries(invoice)})
+
+
+class InvoiceMembershipView(InvoicePortalMixin, APIView):
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def get(self, request):
+        company = self.portal()[0]
+        from apps.companies.models import CompanyProviderLink
+
+        link = CompanyProviderLink.objects.filter(
+            company=company,
+            provider=CompanyProviderLink.PROVIDER_MATIAS,
+            environment=company.environment,
+        ).exclude(matias_client_uuid="").first()
+        try:
+            data = membership_summary(company.environment, link.matias_client_uuid if link else "")
+        except DocumentError as exc:
+            return Response({"available": False, "summary": {}, "error": str(exc), "code": exc.code}, status=exc.status_code)
+        return Response({"environment": company.environment, **data})
+
+
+class EmailBrandingView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def get(self, request):
+        _require_staff(request)
+        environment = _environment(request.query_params.get("environment"))
+        email_type = request.query_params.get("type") or EmailBrandingConfig.TYPE_INVOICE
+        try:
+            record, remote = get_branding(environment, email_type)
+        except DocumentError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+        return Response({**serialize_branding_safe(record), "remote_synced": remote})
+
+    @extend_schema(request=None, responses={200: OpenApiTypes.OBJECT})
+    def put(self, request):
+        _require_staff(request)
+        environment = _environment(request.data.get("environment"))
+        email_type = request.data.get("type") or EmailBrandingConfig.TYPE_INVOICE
+        try:
+            record = save_branding(environment, email_type, request.data, actor=request.user)
+        except DocumentError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+        return Response(serialize_branding_safe(record))
+
+
+class EmailBrandingPreviewView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(request=None, responses={200: OpenApiTypes.OBJECT})
+    def post(self, request):
+        _require_staff(request)
+        environment = _environment(request.data.get("environment"))
+        email_type = request.data.get("type") or EmailBrandingConfig.TYPE_INVOICE
+        try:
+            rendered = preview_branding(environment, email_type, request.data)
+        except DocumentError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+        return Response({"preview": rendered})
+
+
+class EmailBrandingLogoView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(request=None, responses={200: OpenApiTypes.OBJECT})
+    def post(self, request):
+        _require_staff(request)
+        environment = _environment(request.data.get("environment"))
+        email_type = request.data.get("type") or EmailBrandingConfig.TYPE_INVOICE
+        uploaded = request.FILES.get("logo")
+        if not uploaded:
+            raise ValidationError({"detail": "Adjunta un archivo de logo."})
+        try:
+            record = upload_branding_logo(
+                environment,
+                email_type,
+                filename=uploaded.name or "logo.png",
+                content=uploaded.read(),
+                content_type=uploaded.content_type or "application/octet-stream",
+                actor=request.user,
+            )
+        except DocumentError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+        return Response(serialize_branding_safe(record))
+
+
+class PlatformTemplatesView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def get(self, request):
+        _require_staff(request)
+        environment = _environment(request.query_params.get("environment"))
+        try:
+            templates = available_templates(environment, request.query_params.get("client_uuid") or "")
+        except DocumentError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+        return Response({"templates": templates})
+
+
+class PlatformTemplateAssignView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(request=None, responses={200: OpenApiTypes.OBJECT})
+    def post(self, request):
+        _require_staff(request)
+        from apps.companies.models import Company
+
+        company = get_object_or_404(Company, pk=request.data.get("company_id"))
+        try:
+            config = assign_template(
+                company,
+                template_uuid=str(request.data.get("template_uuid") or ""),
+                is_default=bool(request.data.get("is_default", True)),
+                custom_config=request.data.get("custom_config"),
+                actor=request.user,
+            )
+        except DocumentError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+        return Response({"template_id": config.template_id, "synced_at": config.synced_at})
+
+
+class CompanyVisualConfigView(InvoicePortalMixin, APIView):
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def get(self, request):
+        company = self.portal()[0]
+        return Response(serialize_visual_config(company))
+
+    @extend_schema(request=None, responses={200: OpenApiTypes.OBJECT})
+    def put(self, request):
+        company, _, _ = resolve_portal_company(
+            request,
+            allowed_roles={TenantUser.Role.OWNER, TenantUser.Role.ADMIN},
+            require_explicit=True,
+            denied_message="Solo propietarios o administradores pueden cambiar la apariencia.",
+        )
+        colors = request.data.get("colors") if isinstance(request.data.get("colors"), dict) else {}
+        clean_colors = {}
+        for key in ("primary_color", "secondary_color", "border_color"):
+            value = str(colors.get(key) or "").strip()
+            if value and not (value.startswith("#") and len(value) in (4, 7)):
+                raise ValidationError({"detail": f"Color inválido: {key}."})
+            if value:
+                clean_colors[key] = value
+        logo_url = str(request.data.get("logo_url") or "").strip()
+        if logo_url and not logo_url.startswith("https://"):
+            raise ValidationError({"detail": "El logo debe usar HTTPS."})
+        config, _ = InvoiceVisualConfig.objects.get_or_create(company=company, environment=company.environment)
+        config.template_name = str(request.data.get("template_name") or config.template_name)[:160]
+        config.colors = clean_colors
+        config.logo_url = logo_url
+        config.updated_by = request.user
+        config.save()
+        return Response(serialize_visual_config(company))
+
+
+def serialize_branding_safe(record):
+    return {
+        "environment": record.environment,
+        "email_type": record.email_type,
+        "configuration": record.configuration,
+        "logo_url": record.logo_url,
+        "logo_asset_id": record.logo_asset_id,
+        "is_active": record.is_active,
+        "last_synced_at": record.last_synced_at,
+        "last_error": record.last_error,
+        "updated_at": record.updated_at,
+    }
+
+
+class CompanyTemplatesView(InvoicePortalMixin, APIView):
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def get(self, request):
+        company, _, _ = resolve_portal_company(
+            request,
+            allowed_roles={TenantUser.Role.OWNER, TenantUser.Role.ADMIN},
+            require_explicit=True,
+            denied_message="Solo propietarios o administradores pueden ver las plantillas.",
+        )
+        from apps.companies.models import CompanyProviderLink
+
+        link = CompanyProviderLink.objects.filter(
+            company=company,
+            provider=CompanyProviderLink.PROVIDER_MATIAS,
+            environment=company.environment,
+        ).exclude(matias_client_uuid="").first()
+        try:
+            templates = available_templates(company.environment, link.matias_client_uuid if link else "")
+        except DocumentError as exc:
+            return Response({"templates": [], "detail": str(exc), "code": exc.code}, status=exc.status_code)
+        return Response({"templates": templates})
+
+
+class CompanyTemplateAssignView(InvoicePortalMixin, APIView):
+    @extend_schema(request=None, responses={200: OpenApiTypes.OBJECT})
+    def post(self, request):
+        company, _, _ = resolve_portal_company(
+            request,
+            allowed_roles={TenantUser.Role.OWNER, TenantUser.Role.ADMIN},
+            require_explicit=True,
+            denied_message="Solo propietarios o administradores pueden asignar plantillas.",
+        )
+        try:
+            config = assign_template(
+                company,
+                template_uuid=str(request.data.get("template_uuid") or ""),
+                is_default=True,
+                actor=request.user,
+            )
+        except DocumentError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+        return Response(serialize_visual_config(company))
