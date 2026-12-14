@@ -36,3 +36,8 @@ db.sqlite3
 # Secrets
 *.pem
 *.key
+
+# Celery beat runtime
+celerybeat-schedule
+celerybeat.pid
+

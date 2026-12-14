@@ -38,12 +38,64 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      CELERY_EAGER: "0"
+      INVOICE_EMISSION_SIMULATOR: "1"
+      MATIAS_INVOICE_EMISSION_ENABLED: "0"
     ports:
       - "8003:8000"
     volumes:
       - .:/app
       - nuvvi_static_volume:/app/staticfiles
       - nuvvi_media_volume:/app/media
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks:
+      - nuvvi
+
+  worker:
+    build:
+      context: .
+    container_name: nuvvi-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      CELERY_EAGER: "0"
+      INVOICE_EMISSION_SIMULATOR: "1"
+      MATIAS_INVOICE_EMISSION_ENABLED: "0"
+    command: ["-c", "celery -A config worker -l info --concurrency=1"]
+    entrypoint: ["/bin/sh", "-c"]
+    volumes:
+      - .:/app
+      - nuvvi_static_volume:/app/staticfiles
+      - nuvvi_media_volume:/app/media
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks:
+      - nuvvi
+
+  beat:
+    build:
+      context: .
+    container_name: nuvvi-beat
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      CELERY_EAGER: "0"
+      INVOICE_EMISSION_SIMULATOR: "1"
+      MATIAS_INVOICE_EMISSION_ENABLED: "0"
+    command: ["-c", "celery -A config beat -l info"]
+    entrypoint: ["/bin/sh", "-c"]
+    volumes:
+      - .:/app
     depends_on:
       mysql:
         condition: service_healthy

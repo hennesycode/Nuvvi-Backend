@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.core.cache import cache
+from django.db import transaction
 from django.db.models import Q, Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -286,21 +287,43 @@ class InvoiceIssueView(InvoicePortalMixin, APIView):
         preparation = latest_preparation(invoice)
         if not preparation:
             raise ValidationError({"detail": "Prepara la factura antes de emitir."})
+        simulate = bool(request.data.get("simulate")) if hasattr(request.data, "get") else False
+        scenario = str(request.data.get("simulation_scenario") or "success") if hasattr(request.data, "get") else "success"
         try:
-            attempt = start_emission(invoice, preparation, actor=request.user)
+            attempt = start_emission(
+                invoice,
+                preparation,
+                actor=request.user,
+                simulate=simulate,
+                simulation_scenario=scenario,
+            )
         except EmissionError as exc:
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
-        if invoice.company.environment == "sandbox" and getattr(settings, "INVOICE_EMISSION_INLINE", True):
-            attempt = process_attempt(attempt.pk, actor=request.user)
-            invoice.refresh_from_db()
+        from .tasks import process_emission_attempt as process_task
+
+        transaction.on_commit(lambda: process_task.delay(str(attempt.pk)))
         return Response(
             {
                 "attempt_id": str(attempt.pk),
-                "status": attempt.status,
+                "status": "queued",
                 "attempt_number": attempt.attempt_number,
                 "invoice_status": SalesInvoice.objects.get(pk=invoice.pk).status,
+                "simulated": attempt.simulated,
             },
             status=202,
+        )
+
+
+class EmissionConfigView(InvoicePortalMixin, APIView):
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def get(self, request):
+        company = self.portal()[0]
+        return Response(
+            {
+                "environment": company.environment,
+                "simulator_enabled": bool(getattr(settings, "INVOICE_EMISSION_SIMULATOR_ENABLED", False) and company.environment == "sandbox"),
+                "real_emission_enabled": bool(getattr(settings, "MATIAS_INVOICE_EMISSION_ENABLED", False)),
+            }
         )
 
 
@@ -331,6 +354,8 @@ class InvoiceEmissionView(InvoicePortalMixin, APIView):
                     "message": attempt.message,
                     "matias_uuid": attempt.matias_uuid,
                     "fiscal_number": attempt.fiscal_number,
+                    "simulated": attempt.simulated,
+                    "simulation_scenario": attempt.simulation_scenario,
                 } if attempt else None,
             }
         )

@@ -144,9 +144,10 @@ def release_resources(invoice):
 
 
 def _consume_quota(invoice):
-    if invoice.quota_state == "consumed" or not invoice.quota_balance_id:
-        return
     with transaction.atomic():
+        invoice = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
+        if invoice.quota_state == "consumed" or not invoice.quota_balance_id:
+            return
         balance = SubscriptionModuleBalance.objects.select_for_update().get(pk=invoice.quota_balance_id)
         if invoice.quota_state == "reserved":
             balance.committed_documents = max(balance.committed_documents - 1, 0)
@@ -244,11 +245,16 @@ def _apply_accepted(invoice, attempt, data, actor=None):
         locked = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
         locked.status = SalesInvoice.STATUS_VALIDATED
         locked.fiscal_number = number or locked.fiscal_number
+        if number:
+            locked.prefix = ""
+            locked.number = number[:40]
         locked.cufe = cufe or locked.cufe
         locked.validated_at = timezone.now()
+        if not locked.issued_at:
+            locked.issued_at = locked.validated_at
         locked.rejection_reason = ""
         locked.last_error = ""
-        locked.save(update_fields=["status", "fiscal_number", "cufe", "validated_at", "rejection_reason", "last_error", "updated_at"])
+        locked.save(update_fields=["status", "fiscal_number", "prefix", "number", "cufe", "validated_at", "issued_at", "rejection_reason", "last_error", "updated_at"])
     InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
         status=InvoiceEmissionAttempt.STATUS_VALIDATED,
         is_valid=True,
@@ -278,15 +284,73 @@ def _apply_accepted(invoice, attempt, data, actor=None):
     return SalesInvoice.objects.get(pk=invoice.pk)
 
 
+def _simulated_response(attempt):
+    if attempt.simulation_scenario == "rejected":
+        return {
+            "ok": True,
+            "status_code": 200,
+            "error_type": None,
+            "data": {
+                "response": {
+                    "IsValid": "false",
+                    "StatusCode": "99",
+                    "StatusMessage": "Documento SIMULADO rechazado: revisa los datos fiscales.",
+                }
+            },
+        }
+    if attempt.simulation_scenario == "uncertain":
+        return {"ok": True, "status_code": 200, "error_type": None, "data": {"success": True, "message": "Simulación: resultado incierto."}}
+    number = f"SIM-{str(attempt.pk)[:8].upper()}"
+    return {
+        "ok": True,
+        "status_code": 200,
+        "error_type": None,
+        "data": {
+            "uuid": f"sim-{attempt.pk}",
+            "XmlDocumentKey": f"SIM-CUFE-{str(attempt.pk)[:8].upper()}",
+            "document_number": number,
+            "response": {
+                "IsValid": "true",
+                "StatusCode": "00",
+                "StatusMessage": f"Documento SIMULADO {number}, aceptado localmente. No es una validación DIAN real.",
+            },
+        },
+    }
+
+
 def process_attempt(attempt_id, actor=None):
     attempt = InvoiceEmissionAttempt.objects.select_related("invoice", "company", "preparation").get(pk=attempt_id)
     invoice = attempt.invoice
     if attempt.status in (InvoiceEmissionAttempt.STATUS_VALIDATED, InvoiceEmissionAttempt.STATUS_REJECTED):
         return attempt
-    if attempt.status == InvoiceEmissionAttempt.STATUS_SENDING:
-        return attempt
     if invoice.status == SalesInvoice.STATUS_VALIDATED:
-        return attempt
+        InvoiceEmissionAttempt.objects.filter(
+            pk=attempt.pk, status=InvoiceEmissionAttempt.STATUS_QUEUED
+        ).update(
+            status=InvoiceEmissionAttempt.STATUS_FAILED,
+            message="La factura ya estaba validada por otro intento; no se reenvía.",
+            updated_at=timezone.now(),
+        )
+        return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
+    claimed = InvoiceEmissionAttempt.objects.filter(
+        pk=attempt.pk, status=InvoiceEmissionAttempt.STATUS_QUEUED
+    ).update(status=InvoiceEmissionAttempt.STATUS_SENDING, updated_at=timezone.now())
+    if not claimed:
+        return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
+    attempt.refresh_from_db()
+    invoice.refresh_from_db()
+    if invoice.status in (
+        SalesInvoice.STATUS_VALIDATED,
+        SalesInvoice.STATUS_REJECTED,
+        SalesInvoice.STATUS_UNCERTAIN,
+    ):
+        # Otro intento ya resolvió (o dejó incierta) la factura: no reenviar el documento.
+        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+            status=InvoiceEmissionAttempt.STATUS_FAILED,
+            message="Operación duplicada: la factura ya fue resuelta o quedó incierta por otro intento.",
+            updated_at=timezone.now(),
+        )
+        return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
     preparation = attempt.preparation
     if not preparation or preparation.status != InvoiceFiscalPreparation.STATUS_PREPARED or preparation.invoice_version != invoice.version:
         InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
@@ -294,22 +358,62 @@ def process_attempt(attempt_id, actor=None):
             message="La preparación fiscal no corresponde a la versión vigente.",
             updated_at=timezone.now(),
         )
-        return attempt
-    connection, link = _connection(attempt.company)
-    token = decrypt_secret(connection.encrypted_access_token)
-    InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
-        status=InvoiceEmissionAttempt.STATUS_SENDING, updated_at=timezone.now()
-    )
-    SalesInvoice.objects.filter(pk=invoice.pk).update(status=SalesInvoice.STATUS_SENDING, sent_at=timezone.now(), updated_at=timezone.now())
-    query = urlencode({"client_uuid": link.matias_client_uuid})
-    response = matias_request(
-        connection,
-        f"/auto-increment/invoices?{query}",
-        method="POST",
-        token=token,
-        payload=preparation.payload,
-        timeout=25,
-    )
+        release_resources(invoice)
+        return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
+    if attempt.simulated:
+        response = _simulated_response(attempt)
+    else:
+        from django.conf import settings
+
+        if not getattr(settings, "MATIAS_INVOICE_EMISSION_ENABLED", False):
+            InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+                status=InvoiceEmissionAttempt.STATUS_FAILED,
+                message="Emisión real bloqueada: el gate fiscal/UBL no está verificado.",
+                updated_at=timezone.now(),
+            )
+            SalesInvoice.objects.filter(pk=invoice.pk).update(
+                status=SalesInvoice.STATUS_PREPARED,
+                last_error="Emisión real bloqueada por el gate fiscal/UBL.",
+                updated_at=timezone.now(),
+            )
+            release_resources(invoice)
+            return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
+        try:
+            connection, link = _connection(attempt.company)
+            token = decrypt_secret(connection.encrypted_access_token)
+        except Exception:
+            InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+                status=InvoiceEmissionAttempt.STATUS_FAILED,
+                message="No se pudo preparar la conexión MATIAS (configuración o token).",
+                updated_at=timezone.now(),
+            )
+            SalesInvoice.objects.filter(pk=invoice.pk).update(
+                status=SalesInvoice.STATUS_PREPARED,
+                last_error="No se pudo preparar la conexión MATIAS.",
+                updated_at=timezone.now(),
+            )
+            release_resources(invoice)
+            return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
+        query = urlencode({"client_uuid": link.matias_client_uuid})
+        SalesInvoice.objects.filter(pk=invoice.pk).update(status=SalesInvoice.STATUS_SENDING, sent_at=timezone.now(), updated_at=timezone.now())
+        try:
+            response = matias_request(
+                connection,
+                f"/auto-increment/invoices?{query}",
+                method="POST",
+                token=token,
+                payload=preparation.payload,
+                timeout=25,
+            )
+        except Exception:
+            # Un fallo de comunicación tras iniciar el envío es incierto: no se reenvía.
+            response = {
+                "ok": False,
+                "status_code": 0,
+                "error_type": "EXCEPTION",
+                "data": {},
+                "error": "Fallo de comunicación con el proveedor.",
+            }
     classification, code, data = _response_classification(response)
     fiscal = data.get("response") if isinstance(data.get("response"), dict) else {}
     InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
@@ -352,7 +456,14 @@ def process_attempt(attempt_id, actor=None):
     return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
 
 
-def start_emission(invoice, preparation, *, actor=None):
+def start_emission(invoice, preparation, *, actor=None, simulate=False, simulation_scenario="success"):
+    if simulate:
+        from django.conf import settings
+
+        if not getattr(settings, "INVOICE_EMISSION_SIMULATOR_ENABLED", False) or invoice.company.environment != "sandbox":
+            raise EmissionError("La simulación local no está habilitada.", code="simulation_disabled")
+        if simulation_scenario not in ("success", "rejected", "uncertain"):
+            raise EmissionError("Escenario de simulación inválido.", code="simulation_invalid")
     if invoice.status not in (SalesInvoice.STATUS_DRAFT, SalesInvoice.STATUS_PREPARED, SalesInvoice.STATUS_REJECTED):
         raise EmissionError("La factura no está en un estado emisible.", code="invalid_state")
     if preparation.status != InvoiceFiscalPreparation.STATUS_PREPARED or preparation.invoice_version != invoice.version:
@@ -361,17 +472,33 @@ def start_emission(invoice, preparation, *, actor=None):
         raise EmissionError("El payload no es válido para numeración automática.", code="invalid_payload")
     reserve_resources(invoice)
     with transaction.atomic():
-        last = invoice.emission_attempts.aggregate(value=Max("attempt_number"))["value"] or 0
+        # Serializa la creación del intento sobre la factura para que dos solicitudes
+        # simultáneas de emisión no generen dos transmisiones fiscales del mismo documento.
+        locked = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
+        if locked.status not in (SalesInvoice.STATUS_DRAFT, SalesInvoice.STATUS_PREPARED, SalesInvoice.STATUS_REJECTED):
+            raise EmissionError("La factura ya no está en un estado emisible.", code="invalid_state")
+        active = (
+            locked.emission_attempts.filter(
+                status__in=[InvoiceEmissionAttempt.STATUS_QUEUED, InvoiceEmissionAttempt.STATUS_SENDING]
+            )
+            .order_by("-attempt_number")
+            .first()
+        )
+        if active:
+            return active
+        last = locked.emission_attempts.aggregate(value=Max("attempt_number"))["value"] or 0
         attempt = InvoiceEmissionAttempt.objects.create(
-            invoice=invoice,
-            company=invoice.company,
-            environment=invoice.company.environment,
+            invoice=locked,
+            company=locked.company,
+            environment=locked.company.environment,
             preparation=preparation,
             document_uuid=preparation.document_uuid,
             attempt_number=last + 1,
+            simulated=simulate,
+            simulation_scenario=simulation_scenario if simulate else "",
             created_by=actor,
         )
-        SalesInvoice.objects.filter(pk=invoice.pk).update(
+        SalesInvoice.objects.filter(pk=locked.pk).update(
             status=SalesInvoice.STATUS_PREPARED, updated_at=timezone.now()
         )
     return attempt
@@ -381,6 +508,9 @@ def reconcile_attempt(attempt_id, actor=None):
     attempt = InvoiceEmissionAttempt.objects.select_related("invoice", "company").get(pk=attempt_id)
     invoice = attempt.invoice
     if invoice.status == SalesInvoice.STATUS_VALIDATED:
+        return attempt
+    if attempt.simulated:
+        # La simulación está aislada del proveedor real: no se consulta MATIAS.
         return attempt
     connection, link = _connection(attempt.company)
     token = decrypt_secret(connection.encrypted_access_token)

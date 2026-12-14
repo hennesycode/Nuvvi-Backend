@@ -285,6 +285,8 @@ class InvoiceEmissionAttempt(models.Model):
     fiscal_number = models.CharField(max_length=60, blank=True, default="")
     status = models.CharField(max_length=16, choices=STATUSES, default=STATUS_QUEUED)
     attempt_number = models.PositiveIntegerField(default=1)
+    simulated = models.BooleanField(default=False)
+    simulation_scenario = models.CharField(max_length=20, blank=True, default="")
     http_status = models.PositiveIntegerField(null=True, blank=True)
     provider_code = models.CharField(max_length=80, blank=True, default="")
     is_valid = models.BooleanField(null=True, blank=True)

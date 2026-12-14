@@ -106,7 +106,16 @@ CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
 CELERY_TIMEZONE = "UTC"
-CELERY_TASK_ALWAYS_EAGER = True  # Default to eager until real tasks exist
+CELERY_TASK_ALWAYS_EAGER = env.bool("CELERY_EAGER", default=False)
+CELERY_TASK_EAGER_PROPAGATES = True
+CELERY_BEAT_SCHEDULE = {
+    "recover-invoice-emissions": {
+        "task": "invoicing.recover_emissions",
+        "schedule": 60.0,
+    },
+}
+INVOICE_EMISSION_SIMULATOR_ENABLED = env.bool("INVOICE_EMISSION_SIMULATOR", default=False)
+MATIAS_INVOICE_EMISSION_ENABLED = env.bool("MATIAS_INVOICE_EMISSION_ENABLED", default=False)
 
 # Custom User model
 AUTH_USER_MODEL = "accounts.User"
