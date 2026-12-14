@@ -59,7 +59,7 @@ def _connection(company):
 
 def _active_balance(company):
     now = timezone.now()
-    return (
+    balance = (
         SubscriptionModuleBalance.objects.select_for_update()
         .filter(
             company=company,
@@ -72,6 +72,37 @@ def _active_balance(company):
         .order_by("period_ends_at")
         .first()
     )
+    if balance or not company.tenant_id:
+        return balance
+    from apps.subscriptions.matias_quota_service import ensure_invoicing_module_balance
+    from apps.subscriptions.models import Subscription
+
+    active_sub = (
+        Subscription.objects.filter(
+            tenant_id=company.tenant_id,
+            status__in=(Subscription.Status.ACTIVE, Subscription.Status.TRIALING),
+            current_period_start__lte=now,
+            current_period_end__gt=now,
+        )
+        .order_by("-current_period_end", "-id")
+        .first()
+    )
+    if active_sub:
+        ensure_invoicing_module_balance(active_sub, company=company)
+        balance = (
+            SubscriptionModuleBalance.objects.select_for_update()
+            .filter(
+                company=company,
+                tenant_id=company.tenant_id,
+                module=SubscriptionModuleBalance.Module.INVOICING,
+                status=SubscriptionModuleBalance.Status.ACTIVE,
+                period_starts_at__lte=now,
+                period_ends_at__gt=now,
+            )
+            .order_by("period_ends_at")
+            .first()
+        )
+    return balance
 
 
 def reserve_resources(invoice):

@@ -7,7 +7,7 @@ from django.db import transaction
 from django.db.models import Q, Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from rest_framework import viewsets
+from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
@@ -42,7 +42,7 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
     filterset_fields = ("tenant", "plan", "bundle", "status", "billing_cycle")
     search_fields = ("tenant__name", "tenant__legal_name", "plan__name", "bundle__name")
     ordering_fields = ("created_at", "current_period_end", "price_snapshot")
-    http_method_names = ["get", "post", "put", "patch", "head", "options"]
+    http_method_names = ["get", "post", "put", "patch", "delete", "head", "options"]
 
     def get_permissions(self):
         if self.action in ("list", "retrieve", "billing_summary", "matias_pool_summary"):
@@ -67,6 +67,49 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             SubscriptionHistory.objects.create(subscription=obj, actor=self.request.user, action="created",
                 to_status=obj.status, details={"plan_snapshot": obj.plan_snapshot, "price": str(obj.price_snapshot)})
             sync_subscription_quota(obj, actor=self.request.user, strict=False)
+            from .matias_quota_service import ensure_invoicing_module_balance
+
+            ensure_invoicing_module_balance(obj)
+
+    def destroy(self, request, *args, **kwargs):
+        from django.db.models.deletion import ProtectedError
+        from apps.audit.models import AuditLog
+        from apps.audit.services import write_audit_log
+        from apps.billing.models import DocumentUsageRecord, SubscriptionModuleBalance
+        from apps.invoicing.models import SalesInvoice
+
+        with transaction.atomic():
+            sub = Subscription.objects.select_for_update().get(pk=self.get_object().pk)
+            if (
+                SalesInvoice.objects.filter(quota_balance__subscription=sub).exists()
+                or DocumentUsageRecord.objects.filter(balance__subscription=sub).exists()
+            ):
+                return Response(
+                    {"detail": "No se puede eliminar la suscripción porque tiene facturas o consumos fiscales asociados."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            sub_id = sub.pk
+            tenant = sub.tenant
+            SubscriptionModuleBalance.objects.filter(subscription=sub).delete()
+            try:
+                sub.delete()
+            except ProtectedError:
+                return Response(
+                    {"detail": "No se puede eliminar la suscripción porque tiene registros protegidos asociados."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            write_audit_log(
+                request=request,
+                actor=request.user,
+                tenant=tenant,
+                action="suscripcion_eliminada",
+                entity="Subscription",
+                entity_id=None,
+                status=AuditLog.STATUS_SUCCESS,
+                message=f"Suscripción #{sub_id} eliminada por administrador.",
+                metadata={"subscription_id": sub_id},
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     def perform_update(self, serializer):
         with transaction.atomic():

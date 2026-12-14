@@ -135,12 +135,14 @@ def _activate_fully_paid_period(subscription, start, end, actor):
     SubscriptionHistory.objects.create(subscription=subscription, actor=actor, action="payment_coverage_activated",
         from_status=old, to_status=subscription.status,
         details={"period_start": start.isoformat(), "period_end": end.isoformat()})
+    from .matias_quota_service import ensure_invoicing_module_balance, sync_subscription_quota
+
     if is_planned:
-        from .matias_quota_service import sync_subscription_quota
         try:
             sync_subscription_quota(subscription, actor=actor, strict=False)
         except ValidationError:
             pass
+    ensure_invoicing_module_balance(subscription)
     return True
 
 

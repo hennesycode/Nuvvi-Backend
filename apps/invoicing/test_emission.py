@@ -271,6 +271,23 @@ class QuotaReservationTests(TestCase):
         self.balance.refresh_from_db()
         self.assertEqual(self.balance.consumed_documents, 1)
 
+    def test_active_subscription_auto_creates_module_balance_for_invoicing(self):
+        SubscriptionModuleBalance.objects.all().delete()
+        self.subscription.matias_assigned_documents = 10
+        self.subscription.save(update_fields=["matias_assigned_documents"])
+        reserve_resources(self.invoice_a)
+        created = SubscriptionModuleBalance.objects.get(company=self.company, subscription=self.subscription)
+        self.assertEqual(created.quota, 10)
+        self.assertEqual(created.committed_documents, 1)
+
+    def test_admin_can_delete_unused_subscription(self):
+        admin = User.objects.create_superuser(email="admin@quota.local", password="x", full_name="Admin")
+        admin_client = APIClient()
+        admin_client.force_authenticate(admin)
+        resp = admin_client.delete(f"/api/subscriptions/{self.subscription.pk}/")
+        self.assertEqual(resp.status_code, 204)
+        self.assertFalse(Subscription.objects.filter(pk=self.subscription.pk).exists())
+
 
 @override_settings(MATIAS_INVOICE_EMISSION_ENABLED=True)
 class EmissionConcurrencyTests(TestCase):

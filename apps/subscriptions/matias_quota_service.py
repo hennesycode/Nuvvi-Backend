@@ -316,6 +316,7 @@ def sync_subscription_quota(subscription, *, actor=None, strict=False):
         },
     )
 
+    ensure_invoicing_module_balance(subscription)
     return {
         "synced": True,
         "environment": link.environment,
@@ -325,6 +326,75 @@ def sync_subscription_quota(subscription, *, actor=None, strict=False):
         "start_date": start_date.isoformat(),
         "end_date": end_date.isoformat(),
     }
+
+
+def ensure_invoicing_module_balance(subscription, *, company=None):
+    """Sincroniza el saldo local de facturación (`SubscriptionModuleBalance`) desde una suscripción activa."""
+    from apps.billing.models import SubscriptionModuleBalance
+    from apps.companies.models import Company
+    from .models import Subscription
+
+    if subscription.status not in (Subscription.Status.ACTIVE, Subscription.Status.TRIALING):
+        return None
+    now = timezone.now()
+    if (
+        not subscription.current_period_start
+        or not subscription.current_period_end
+        or not (subscription.current_period_start <= now < subscription.current_period_end)
+    ):
+        return None
+
+    limits = subscription.limits_snapshot or {}
+    quota = int(subscription.matias_assigned_documents or 0)
+    if quota <= 0:
+        base_quota = compute_base_quota(subscription)
+        quota = base_quota + int(subscription.rollover_documents or 0)
+    if quota <= 0:
+        quota = int(limits.get("max_documents_per_month") or limits.get("annual_document_quota") or 0)
+    if quota <= 0:
+        return None
+
+    companies = (
+        [company]
+        if company is not None
+        else list(
+            Company.objects.filter(
+                tenant_id=subscription.tenant_id,
+                local_status=Company.LOCAL_ACTIVE,
+                archived_at__isnull=True,
+            )
+        )
+    )
+    last_balance = None
+    for comp in companies:
+        balance, created = SubscriptionModuleBalance.objects.get_or_create(
+            subscription=subscription,
+            company=comp,
+            module=SubscriptionModuleBalance.Module.INVOICING,
+            period_starts_at=subscription.current_period_start,
+            period_ends_at=subscription.current_period_end,
+            defaults={
+                "tenant_id": subscription.tenant_id,
+                "company_nit_snapshot": comp.nit,
+                "quota": quota,
+                "committed_documents": 0,
+                "consumed_documents": int(subscription.matias_consumed_documents or 0),
+                "status": SubscriptionModuleBalance.Status.ACTIVE,
+            },
+        )
+        if not created:
+            updates = []
+            if balance.status != SubscriptionModuleBalance.Status.ACTIVE:
+                balance.status = SubscriptionModuleBalance.Status.ACTIVE
+                updates.append("status")
+            if balance.quota != quota:
+                balance.quota = quota
+                updates.append("quota")
+            if updates:
+                updates.append("updated_at")
+                balance.save(update_fields=updates)
+        last_balance = balance
+    return last_balance
 
 
 def delete_client_matias_quota(subscription, *, actor=None):
