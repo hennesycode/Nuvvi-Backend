@@ -517,7 +517,7 @@ def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send
     if getattr(settings, "MATIAS_SANDBOX_DOCUMENT_SCHEMA_VERIFIED", False):
         _check(checks, "schema", "Esquema MATIAS", "ok", "Esquema verificado por configuración.")
     else:
-        warn("schema", "Esquema MATIAS", "El esquema UBL/endpoint de emisión no está verificado; la preparación es local y la emisión sigue bloqueada.")
+        warn("schema", "Esquema MATIAS", "El esquema UBL/endpoint no está verificado; la preparación es local. La emisión Sandbox requiere habilitación explícita y Producción permanece fail-closed.")
 
     if send_email and not (snapshot.get("email") or "").strip():
         warn("send_email", "Envío por correo", "No hay correo válido; se prepara sin envío.")

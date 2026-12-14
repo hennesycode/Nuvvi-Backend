@@ -1,13 +1,19 @@
 """Marca blanca de correos, plantillas de representación gráfica y membresías MATIAS."""
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
 import json
 import uuid
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from django.utils import timezone
+from PIL import Image
 
 from apps.dian.matias_service import decrypt_secret, get_connection
+from apps.media.models import MediaAsset
+from apps.media.services import open_variant
 
 from .documents import DocumentError, _json_or_none, _raw_request
 from .models import EmailBrandingConfig, InvoiceVisualConfig
@@ -164,10 +170,10 @@ def preview_branding(environment: str, email_type: str, payload: dict):
 
 
 def upload_branding_logo(environment: str, email_type: str, *, filename: str, content: bytes, content_type: str, actor=None):
-    if len(content) > 2 * 1024 * 1024:
-        raise DocumentError("El logo excede 2 MB.", code="logo_too_large", status_code=413)
-    if not content_type.startswith("image/"):
-        raise DocumentError("El logo debe ser una imagen PNG, JPEG o GIF.", code="logo_invalid_type")
+    if len(content) > 512 * 1024:
+        raise DocumentError("El logo de correo excede 512 KB.", code="logo_too_large", status_code=413)
+    if content_type not in ("image/png", "image/jpeg", "image/gif"):
+        raise DocumentError("El logo debe ser PNG, JPEG o GIF.", code="logo_invalid_type")
     connection, token = _connection(environment)
     boundary = f"----NuvviBoundary{uuid.uuid4().hex}"
     body = (
@@ -295,6 +301,162 @@ def membership_summary(environment: str, client_uuid: str = ""):
     }
 
 
+MAX_LOGO_BYTES = 2 * 1024 * 1024
+MAX_LOGO_DIMENSION = 1600
+
+
+def _company_link(company):
+    from apps.companies.models import CompanyProviderLink
+
+    return (
+        CompanyProviderLink.objects.filter(
+            company=company,
+            provider=CompanyProviderLink.PROVIDER_MATIAS,
+            environment=company.environment,
+        )
+        .exclude(matias_client_uuid="")
+        .first()
+    )
+
+
+def _select_logo_asset(company, asset_id=None):
+    query = MediaAsset.objects.filter(
+        company=company,
+        module=MediaAsset.Module.LOGOS,
+        status=MediaAsset.Status.READY,
+    )
+    if asset_id:
+        query = query.filter(pk=asset_id)
+    return query.order_by("-created_at").first()
+
+
+def _png_logo(asset):
+    try:
+        data, _content_type = open_variant(asset, "full")
+    except Exception as exc:  # noqa: BLE001
+        raise DocumentError(
+            "El logo no está disponible en almacenamiento; vuelve a subirlo.",
+            code="logo_unavailable",
+            status_code=409,
+        ) from exc
+    if not data:
+        raise DocumentError("El logo no tiene contenido almacenado.", code="logo_empty")
+    try:
+        image = Image.open(io.BytesIO(data))
+        image.load()
+    except Exception as exc:  # noqa: BLE001
+        raise DocumentError("El logo no es una imagen válida.", code="logo_invalid") from exc
+    if image.mode not in ("RGBA", "RGB"):
+        image = image.convert("RGBA")
+    if max(image.size) > MAX_LOGO_DIMENSION:
+        image.thumbnail((MAX_LOGO_DIMENSION, MAX_LOGO_DIMENSION), Image.Resampling.LANCZOS)
+    output = io.BytesIO()
+    image.save(output, format="PNG", optimize=True)
+    png = output.getvalue()
+    if len(png) > MAX_LOGO_BYTES:
+        raise DocumentError("El logo excede 2 MB tras convertirlo a PNG.", code="logo_too_large", status_code=413)
+    return png
+
+
+def _first_image_ref(value, depth=0):
+    if depth > 4:
+        return ""
+    if isinstance(value, dict):
+        for key in ("full_path_image", "image", "logo_url", "url"):
+            item = value.get(key)
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+        for item in value.values():
+            found = _first_image_ref(item, depth + 1)
+            if found:
+                return found
+    elif isinstance(value, list):
+        for item in value:
+            found = _first_image_ref(item, depth + 1)
+            if found:
+                return found
+    return ""
+
+
+def sync_company_logo(company, *, asset_id=None, actor=None, force=False):
+    """Sincroniza el logo de la empresa con MATIAS (contrato oficial de company image)."""
+    config, _ = InvoiceVisualConfig.objects.get_or_create(company=company, environment=company.environment)
+    asset = _select_logo_asset(company, asset_id)
+    if not asset:
+        config.logo_sync_status = "failed"
+        config.logo_sync_error = "Sube un logo empresarial antes de sincronizar."
+        config.save(update_fields=["logo_sync_status", "logo_sync_error", "updated_at"])
+        raise DocumentError("Sube un logo empresarial antes de sincronizar.", code="logo_missing")
+    png = _png_logo(asset)
+    sha256 = hashlib.sha256(png).hexdigest()
+    config.logo_asset = asset
+    config.logo_storage_key = asset.object_key or ""
+    config.logo_sha256 = sha256
+    if not force and config.logo_sync_status == "synced" and config.logo_synced_sha256 == sha256:
+        config.save()
+        return config, {"status": "already_synced", "sha256": sha256, "remote": config.logo_remote_ref}
+    connection, token = _connection(company.environment)
+    link = _company_link(company)
+    if link and link.matias_client_uuid:
+        target = link.matias_client_uuid
+        endpoint = f"/company/customers/{quote(target, safe='')}/image"
+    else:
+        target = str(connection.parent_company_uuid or "").strip()
+        if not target:
+            raise DocumentError(
+                "Falta el UUID de empresa o subcuenta para sincronizar el logo.",
+                code="company_uuid_missing",
+            )
+        endpoint = f"/company/{quote(target, safe='')}/image"
+    records = json.dumps(
+        {
+            "imgdata": f"data:image/png;base64,{base64.b64encode(png).decode('ascii')}",
+            "imgname": "logo.png",
+        }
+    )
+    response = _raw_request(
+        connection,
+        endpoint,
+        method="PUT",
+        token=token,
+        body=json.dumps({"records": records}),
+    )
+    data = _json_or_none(response) or {}
+    if not response.get("ok") or (isinstance(data, dict) and data.get("success") is False):
+        status_code = response.get("status_code")
+        if status_code in (401, 403):
+            message = "MATIAS rechazó las credenciales o permisos del ambiente."
+        else:
+            message = str(data.get("message") or response.get("error") or "MATIAS rechazó el logo.")[:500]
+        config.logo_sync_status = "failed"
+        config.logo_sync_error = message
+        config.save()
+        raise DocumentError(message, code="logo_sync_failed", status_code=502)
+    remote = _first_image_ref(data)
+    config.logo_sync_status = "synced"
+    config.logo_synced_sha256 = sha256
+    config.logo_remote_ref = remote[:500]
+    config.logo_synced_at = timezone.now()
+    config.logo_sync_error = ""
+    if remote:
+        config.logo_url = remote[:500]
+    config.updated_by = actor
+    config.save()
+    return config, {"status": "synced", "sha256": sha256, "remote": remote, "target": target}
+
+
+def template_preview(company, template_id):
+    connection, token = _connection(company.environment)
+    link = _company_link(company)
+    query = urlencode({"client_uuid": link.matias_client_uuid}) if link and link.matias_client_uuid else ""
+    endpoint = f"/company/templates/{quote(str(template_id), safe='')}/preview" + (f"?{query}" if query else "")
+    response = _raw_request(connection, endpoint, token=token)
+    data = _json_or_none(response) or {}
+    if not response.get("ok"):
+        raise DocumentError("No se pudo obtener la vista previa de la plantilla.", code="template_preview_failed", status_code=502)
+    return data
+
+
 def serialize_visual_config(company):
     config = InvoiceVisualConfig.objects.filter(company=company, environment=company.environment).first()
     if not config:
@@ -302,6 +464,9 @@ def serialize_visual_config(company):
             "template_id": "",
             "template_name": "",
             "logo_url": "",
+            "logo_asset_id": "",
+            "logo_sha256": "",
+            "logo_sync": {"status": "pending", "synced": False, "synced_at": None, "remote_ref": "", "error": ""},
             "colors": {},
             "template_config": {},
             "synced_at": None,
@@ -311,6 +476,15 @@ def serialize_visual_config(company):
         "template_id": config.template_id,
         "template_name": config.template_name,
         "logo_url": config.logo_url,
+        "logo_asset_id": str(config.logo_asset_id) if config.logo_asset_id else "",
+        "logo_sha256": config.logo_sha256,
+        "logo_sync": {
+            "status": config.logo_sync_status or "pending",
+            "synced": config.logo_sync_status == "synced" and bool(config.logo_synced_sha256) and config.logo_synced_sha256 == config.logo_sha256,
+            "synced_at": config.logo_synced_at,
+            "remote_ref": config.logo_remote_ref,
+            "error": config.logo_sync_error,
+        },
         "colors": config.colors,
         "template_config": config.template_config,
         "synced_at": config.synced_at,

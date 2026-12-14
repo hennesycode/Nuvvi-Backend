@@ -201,6 +201,147 @@ class DocumentPipelineTests(TestCase):
         self.assertEqual(cross.status_code, 404)
 
 
+    def test_pdf_fixture_is_valid_multipage_and_served(self):
+        from pathlib import Path
+
+        fixture = Path(__file__).resolve().parent / "testdata" / "demo-invoice.pdf"
+        content = fixture.read_bytes()
+        self.assertTrue(content.startswith(b"%PDF-"))
+        self.assertTrue(content.rstrip().endswith(b"%%EOF"))
+        self.assertGreaterEqual(content.count(b"/Type /Page"), 2)
+        document, created = store_document(
+            self.invoice,
+            InvoiceDocument.TYPE_PDF,
+            content,
+            name="demo-invoice.pdf",
+            mime_type="application/pdf",
+        )
+        self.assertTrue(created)
+        self.assertEqual(document.size_bytes, len(content))
+        token = sign_document_token(document)
+        response = self.client.get(f"/api/invoicing/documents/{document.pk}/file/?token={token}&inline=1")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "application/pdf")
+        self.assertEqual(response.content, content)
+
+    def test_logo_sync_is_idempotent_and_records_remote_reference(self):
+        import io
+
+        from PIL import Image
+        from apps.media.services import store_image_payload
+        from apps.invoicing.branding import sync_company_logo
+        from apps.invoicing.models import InvoiceVisualConfig
+
+        buffer = io.BytesIO()
+        Image.new("RGBA", (140, 70), (36, 111, 193, 255)).save(buffer, "PNG")
+        asset = store_image_payload(
+            company=self.company,
+            payload=buffer.getvalue(),
+            filename="logo.png",
+            module="branding.logos",
+            created_by=self.user,
+            profile="logo",
+        )
+        success = _json_response(
+            {
+                "success": True,
+                "message": "Imagen actualizada correctamente.",
+                "dataRecords": {"full_path_image": "https://sandbox-api.matias-api.com/files/logo.png"},
+            }
+        )
+        with patch("apps.invoicing.branding._raw_request", return_value=success) as provider:
+            config, result = sync_company_logo(self.company, asset_id=str(asset.pk), actor=self.user)
+        self.assertEqual(result["status"], "synced")
+        self.assertEqual(config.logo_sync_status, "synced")
+        self.assertEqual(config.logo_remote_ref, "https://sandbox-api.matias-api.com/files/logo.png")
+        self.assertEqual(len(config.logo_sha256), 64)
+        self.assertEqual(provider.call_count, 1)
+        with patch("apps.invoicing.branding._raw_request") as provider_again:
+            config, result = sync_company_logo(self.company, asset_id=str(asset.pk), actor=self.user)
+        self.assertEqual(result["status"], "already_synced")
+        provider_again.assert_not_called()
+        self.assertTrue(InvoiceVisualConfig.objects.filter(company=self.company).exists())
+
+    def test_logo_sync_failure_is_reported_without_false_synced_state(self):
+        import io
+
+        from PIL import Image
+        from apps.media.services import store_image_payload
+        from apps.invoicing.branding import sync_company_logo
+
+        buffer = io.BytesIO()
+        Image.new("RGBA", (90, 45), (15, 107, 82, 255)).save(buffer, "PNG")
+        asset = store_image_payload(
+            company=self.company,
+            payload=buffer.getvalue(),
+            filename="logo2.png",
+            module="branding.logos",
+            created_by=self.user,
+            profile="logo",
+        )
+        failure = {"ok": False, "status_code": 401, "content_type": "application/json", "content": b'{"message":"Unauthenticated."}', "error": ""}
+        with patch("apps.invoicing.branding._raw_request", return_value=failure):
+            with self.assertRaises(DocumentError):
+                sync_company_logo(self.company, asset_id=str(asset.pk), actor=self.user)
+        self.invoice  # keep fixture touch
+        from apps.invoicing.models import InvoiceVisualConfig
+
+        config = InvoiceVisualConfig.objects.get(company=self.company)
+        self.assertEqual(config.logo_sync_status, "failed")
+        self.assertTrue(config.logo_sync_error)
+        self.assertNotEqual(config.logo_synced_sha256, config.logo_sha256)
+
+
+    def test_summary_separates_simulated_from_real_indicators(self):
+        from decimal import Decimal
+
+        InvoiceEmissionAttempt.objects.create(
+            invoice=self.invoice,
+            company=self.company,
+            environment="sandbox",
+            document_uuid=uuid.uuid4(),
+            status=InvoiceEmissionAttempt.STATUS_VALIDATED,
+            simulated=True,
+        )
+        response = self.client.get(
+            f"/api/invoicing/summary/?company_id={self.company.pk}",
+            HTTP_X_COMPANY_ID=str(self.company.pk),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["simulated_validated"], 1)
+        self.assertEqual(Decimal(response.data["simulated_total"]), self.invoice.total)
+        self.assertEqual(response.data["real_validated"], 0)
+        self.assertEqual(Decimal(response.data["billed_today"]), Decimal("0"))
+
+    def test_backup_and_restore_roundtrip(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+        from apps.invoicing.document_storage import get_document_storage
+
+        content = b"%PDF-1.4\n% backup demo\n%%EOF\n"
+        document, _ = store_document(self.invoice, InvoiceDocument.TYPE_PDF, content, name="backup.pdf", mime_type="application/pdf")
+        backup_root = tempfile.mkdtemp()
+        call_command("backup_invoice_documents", dest=backup_root, company=str(self.company.pk), stdout=StringIO())
+        snapshot = next(path for path in __import__("pathlib").Path(backup_root).iterdir() if path.is_dir())
+        storage = get_document_storage()
+        storage.delete(document.storage_key)
+        InvoiceDocument.objects.filter(pk=document.pk).delete()
+        output = StringIO()
+        call_command(
+            "restore_invoice_documents",
+            source=str(snapshot),
+            restore_objects=True,
+            restore_metadata=True,
+            stdout=output,
+        )
+        restored = InvoiceDocument.objects.get(pk=document.pk)
+        self.assertEqual(restored.sha256, document.sha256)
+        self.assertTrue(storage.exists(restored.storage_key))
+        self.assertEqual(storage.get(restored.storage_key), content)
+        self.assertIn("1 objetos restaurados", output.getvalue())
+
+
 class EmailDeliveryTests(DocumentPipelineTests):
     def test_recipient_validation(self):
         self.assertEqual(normalize_recipients("A@B.com, c@d.com"), ["a@b.com", "c@d.com"])

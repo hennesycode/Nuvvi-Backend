@@ -19,7 +19,7 @@ from apps.dian.acquirer import lookup_acquirer
 from apps.tenants.models import TenantUser
 from apps.tenants.portal_access import resolve_portal_company
 
-from .models import InvoiceFiscalPreparation, SalesInvoice
+from .models import InvoiceEmissionAttempt, InvoiceFiscalPreparation, SalesInvoice
 from .serializers import (
     InvoiceDraftInputSerializer,
     InvoicePrepareInputSerializer,
@@ -138,15 +138,18 @@ class InvoiceSummaryView(InvoicePortalMixin, APIView):
         today = timezone.localdate()
         qs = SalesInvoice.objects.filter(company=company)
         validated = qs.filter(status=SalesInvoice.STATUS_VALIDATED)
+        simulated_ids = InvoiceEmissionAttempt.objects.filter(simulated=True).values("invoice_id")
+        simulated = validated.filter(id__in=simulated_ids)
+        real = validated.exclude(id__in=simulated_ids)
         return Response(
             {
                 "billed_today": format(
-                    validated.filter(issued_at__date=today).aggregate(total=Sum("total"))["total"]
+                    real.filter(issued_at__date=today).aggregate(total=Sum("total"))["total"]
                     or Decimal("0"),
                     ".2f",
                 ),
                 "billed_month": format(
-                    validated.filter(
+                    real.filter(
                         issued_at__year=today.year, issued_at__month=today.month
                     ).aggregate(total=Sum("total"))["total"]
                     or Decimal("0"),
@@ -162,6 +165,11 @@ class InvoiceSummaryView(InvoicePortalMixin, APIView):
                 ).count(),
                 "rejected": qs.filter(status=SalesInvoice.STATUS_REJECTED).count(),
                 "validated_total": validated.count(),
+                "real_validated": real.count(),
+                "simulated_validated": simulated.count(),
+                "simulated_total": format(
+                    simulated.aggregate(total=Sum("total"))["total"] or Decimal("0"), ".2f"
+                ),
                 "currency": "COP",
                 "generated_at": timezone.now().isoformat(),
             }
@@ -439,6 +447,8 @@ from .branding import (
     preview_branding,
     save_branding,
     serialize_visual_config,
+    sync_company_logo,
+    template_preview,
     upload_branding_logo,
 )
 from .document_storage import get_document_storage
@@ -589,13 +599,15 @@ class InvoiceDocumentFileView(APIView):
             content = get_document_storage().get(document.storage_key)
         except Exception as exc:  # noqa: BLE001
             raise DocumentError("No se pudo leer el documento.", code="document_read_failed", status_code=502) from exc
-        if document.sha256 and hashlib.sha256(content).hexdigest() != document.sha256:
-            raise DocumentError("La integridad del documento no coincide.", code="document_integrity_failed", status_code=502)
+        if document.sha256 and request.query_params.get("verify") in ("1", "true", "yes"):
+            if hashlib.sha256(content).hexdigest() != document.sha256:
+                raise DocumentError("La integridad del documento no coincide.", code="document_integrity_failed", status_code=502)
         disposition = "inline" if request.query_params.get("inline") in ("1", "true", "yes") else "attachment"
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", document.name or f"documento-{document.pk}.bin")
         response = HttpResponse(content, content_type=document.mime_type or "application/octet-stream")
         response["Content-Disposition"] = f'{disposition}; filename="{safe_name}"'
         response["X-Content-Type-Options"] = "nosniff"
+        response["X-Document-SHA256"] = document.sha256
         response["Cache-Control"] = "private, no-store"
         return response
 
@@ -770,13 +782,28 @@ class CompanyVisualConfigView(InvoicePortalMixin, APIView):
                 raise ValidationError({"detail": f"Color inválido: {key}."})
             if value:
                 clean_colors[key] = value
-        logo_url = str(request.data.get("logo_url") or "").strip()
-        if logo_url and not logo_url.startswith("https://"):
-            raise ValidationError({"detail": "El logo debe usar HTTPS."})
         config, _ = InvoiceVisualConfig.objects.get_or_create(company=company, environment=company.environment)
+        if "logo_url" in request.data:
+            logo_url = str(request.data.get("logo_url") or "").strip()
+            if logo_url and not logo_url.startswith("https://"):
+                raise ValidationError({"detail": "El logo debe usar HTTPS."})
+            config.logo_url = logo_url
+        if "logo_asset_id" in request.data:
+            asset_id = request.data.get("logo_asset_id")
+            if asset_id:
+                from apps.media.models import MediaAsset
+
+                asset = MediaAsset.objects.filter(
+                    pk=asset_id, company=company, module=MediaAsset.Module.LOGOS
+                ).first()
+                if not asset:
+                    raise ValidationError({"detail": "El logo indicado no pertenece a la empresa."})
+                config.logo_asset = asset
+                config.logo_storage_key = asset.object_key or ""
+            else:
+                config.logo_asset = None
         config.template_name = str(request.data.get("template_name") or config.template_name)[:160]
         config.colors = clean_colors
-        config.logo_url = logo_url
         config.updated_by = request.user
         config.save()
         return Response(serialize_visual_config(company))
@@ -838,3 +865,43 @@ class CompanyTemplateAssignView(InvoicePortalMixin, APIView):
         except DocumentError as exc:
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response(serialize_visual_config(company))
+
+
+class CompanyLogoSyncView(InvoicePortalMixin, APIView):
+    @extend_schema(request=None, responses={200: OpenApiTypes.OBJECT})
+    def post(self, request):
+        company, _, _ = resolve_portal_company(
+            request,
+            allowed_roles={TenantUser.Role.OWNER, TenantUser.Role.ADMIN},
+            require_explicit=True,
+            denied_message="Solo propietarios o administradores pueden sincronizar el logo.",
+        )
+        try:
+            _config, result = sync_company_logo(
+                company,
+                asset_id=request.data.get("asset_id") or None,
+                actor=request.user,
+                force=bool(request.data.get("force")),
+            )
+        except DocumentError as exc:
+            return Response(
+                {"detail": str(exc), "code": exc.code, "sync": serialize_visual_config(company)["logo_sync"]},
+                status=exc.status_code,
+            )
+        return Response({"sync": serialize_visual_config(company)["logo_sync"], "result": result})
+
+
+class CompanyTemplatePreviewView(InvoicePortalMixin, APIView):
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def get(self, request, template_id):
+        company, _, _ = resolve_portal_company(
+            request,
+            allowed_roles={TenantUser.Role.OWNER, TenantUser.Role.ADMIN},
+            require_explicit=True,
+            denied_message="Solo propietarios o administradores pueden previsualizar plantillas.",
+        )
+        try:
+            preview = template_preview(company, template_id)
+        except DocumentError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+        return Response({"preview": preview})

@@ -3,7 +3,9 @@ from rest_framework.routers import DefaultRouter
 
 from .views import (
     AcquirerLookupView,
+    CompanyLogoSyncView,
     CompanyTemplateAssignView,
+    CompanyTemplatePreviewView,
     CompanyTemplatesView,
     CompanyVisualConfigView,
     EmailBrandingLogoView,
@@ -59,4 +61,6 @@ urlpatterns = [
     path("visual-config/", CompanyVisualConfigView.as_view(), name="invoice-visual-config"),
     path("company/templates/", CompanyTemplatesView.as_view(), name="company-templates"),
     path("company/templates/assign/", CompanyTemplateAssignView.as_view(), name="company-templates-assign"),
+    path("company/templates/<str:template_id>/preview/", CompanyTemplatePreviewView.as_view(), name="company-template-preview"),
+    path("company/logo/sync/", CompanyLogoSyncView.as_view(), name="company-logo-sync"),
 ] + router.urls
