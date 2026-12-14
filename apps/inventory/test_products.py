@@ -33,6 +33,8 @@ from .models import (
     ProductStockPolicy,
     ProductTax,
     ProductVariant,
+    StockBalance,
+    StockMovement,
     StorageLocation,
     Warehouse,
 )
@@ -1375,3 +1377,62 @@ class ProductDatabaseIntegrityTests(TransactionTestCase):
             ProductStockPolicy.objects.bulk_create(
                 [ProductStockPolicy(company=self.company_b, product=self.product_a)]
             )
+
+
+class InitialStockProductCreationTests(ProductTestBase):
+    def test_create_product_with_initial_stock_creates_confirmed_entry(self):
+        response = self.client.post(
+            "/api/inventory/products/",
+            self.payload(
+                name="CAMISA POLO",
+                initial_stock=15,
+                stock_policy={
+                    "min_stock": "0",
+                    "reorder_point": "5",
+                    "preferred_warehouse": self.warehouse.pk,
+                    "preferred_location": self.location.pk,
+                },
+            ),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["total_stock"], "15.000")
+        product = Product.objects.get(pk=response.data["id"])
+        variant = product.variants.get()
+        balance = StockBalance.objects.get(
+            company=self.company, variant=variant, location=self.location
+        )
+        self.assertEqual(balance.quantity, Decimal("15.000"))
+        movement = StockMovement.objects.get(company=self.company, lines__variant=variant)
+        self.assertEqual(movement.movement_type, StockMovement.IN)
+        self.assertEqual(movement.status, StockMovement.CONFIRMED)
+
+    def test_create_product_with_initial_stock_requires_preferred_location(self):
+        response = self.client.post(
+            "/api/inventory/products/",
+            self.payload(
+                name="CAMISA SIN UBICACION",
+                initial_stock=10,
+                stock_policy={"min_stock": "0", "reorder_point": "2"},
+            ),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Product.objects.filter(company=self.company, name="CAMISA SIN UBICACION").exists())
+
+    def test_create_product_rejects_decimal_initial_stock(self):
+        response = self.client.post(
+            "/api/inventory/products/",
+            self.payload(
+                name="CAMISA DECIMAL",
+                initial_stock="10.5",
+                stock_policy={
+                    "min_stock": "0",
+                    "preferred_warehouse": self.warehouse.pk,
+                    "preferred_location": self.location.pk,
+                },
+            ),
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Product.objects.filter(company=self.company, name="CAMISA DECIMAL").exists())

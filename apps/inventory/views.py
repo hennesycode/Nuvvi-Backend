@@ -818,15 +818,19 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
     @extend_schema(request=ProductWriteSerializer, responses={201: ProductDetailSerializer})
     def create(self, request, *args, **kwargs):
         def change():
+            company, tenant, _ = self.portal()
             serializer = ProductWriteSerializer(
                 data=request.data, context=self.get_serializer_context()
             )
             serializer.is_valid(raise_exception=True)
             product = product_services.ProductWriteService().create_product(
-                company=self.portal()[0],
+                company=company,
+                tenant=tenant,
                 actor=request.user,
                 data=serializer.validated_data,
+                audit_movement=lambda obj: self.audit(obj, "stock_movimiento_confirmado"),
             )
+            product = self.get_queryset().get(pk=product.pk)
             self.audit(
                 product,
                 "producto_creado",
@@ -853,7 +857,7 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
             product = product_services.ProductWriteService().update_product(
                 product=product, actor=request.user, data=serializer.validated_data
             )
-            product = self._fresh(product)
+            product = self.get_queryset().get(pk=product.pk)
             self.audit(
                 product,
                 "producto_actualizado",
@@ -880,7 +884,7 @@ class ProductViewSet(PortalMixin, viewsets.ModelViewSet):
                 raise ValidationError({"detail": blocker})
             product.is_active = not product.is_active
             product.save(update_fields=["is_active", "updated_at"])
-            product = self._fresh(product)
+            product = self.get_queryset().get(pk=product.pk)
             self.audit(product, "producto_estado", {"is_active": product.is_active})
             return Response(
                 ProductDetailSerializer(product, context=self.get_serializer_context()).data

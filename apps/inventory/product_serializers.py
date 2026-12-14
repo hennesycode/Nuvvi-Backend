@@ -481,6 +481,9 @@ class ProductWriteSerializer(serializers.Serializer):
     taxes = TaxEntrySerializer(many=True, required=False)
     variants = VariantEntrySerializer(many=True, required=False)
     stock_policy = StockPolicyEntrySerializer(required=False, allow_null=True)
+    initial_stock = serializers.IntegerField(
+        required=False, allow_null=True, min_value=0
+    )
 
     @property
     def company(self):
@@ -642,6 +645,16 @@ class ProductWriteSerializer(serializers.Serializer):
             raise serializers.ValidationError(
                 {"product_type": "No puedes cambiar el tipo de un producto existente; crea uno nuevo."}
             )
+        if instance is None and (attrs.get("initial_stock") or 0) > 0:
+            policy = attrs.get("stock_policy") or {}
+            if not policy.get("preferred_location"):
+                raise serializers.ValidationError(
+                    {
+                        "preferred_location": (
+                            "Selecciona un almacén y una ubicación preferida para registrar el stock inicial."
+                        )
+                    }
+                )
         return attrs
 
 

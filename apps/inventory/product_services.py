@@ -20,7 +20,7 @@ from rest_framework.exceptions import ValidationError
 from apps.media import services as media_services
 from apps.media.models import MediaAsset
 
-from . import catalogs, product_domain
+from . import catalogs, product_domain, stock_services
 from .models import (
     InventorySettings,
     Product,
@@ -32,6 +32,7 @@ from .models import (
     ProductTax,
     ProductVariant,
     ProductVariantAttributeValue,
+    StockMovement,
 )
 
 MAX_IMAGES_PER_PRODUCT = 8
@@ -439,7 +440,7 @@ class ProductWriteService:
         return policy
 
     # ------------------------------------------------------------------ create
-    def create_product(self, *, company, actor, data):
+    def create_product(self, *, company, actor, data, tenant=None, audit_movement=None):
         settings_obj = self._lock_settings(company)
         data = dict(data)
         products_type = data.get("product_type") or Product.TYPE_SIMPLE
@@ -502,7 +503,63 @@ class ProductWriteService:
         )
         if "stock_policy" in data:
             self._sync_stock_policy(product, data.get("stock_policy"))
+        initial_stock = data.get("initial_stock")
+        if initial_stock is not None and int(initial_stock) > 0:
+            self._register_initial_stock(
+                company=company,
+                tenant=tenant or company.tenant,
+                actor=actor,
+                product=product,
+                stock_policy=data.get("stock_policy"),
+                quantity=int(initial_stock),
+                audit_movement=audit_movement,
+            )
         return product
+
+    def _register_initial_stock(
+        self, *, company, tenant, actor, product, stock_policy, quantity, audit_movement=None
+    ):
+        location = (stock_policy or {}).get("preferred_location")
+        if location is None:
+            raise ValidationError(
+                {
+                    "preferred_location": (
+                        "Selecciona un almacén y una ubicación preferida para registrar el stock inicial."
+                    )
+                }
+            )
+        active_variants = [v for v in product.variants.all() if v.is_active]
+        if not active_variants:
+            raise ValidationError(
+                {"variants": "Se requiere al menos una variante activa para registrar el stock inicial."}
+            )
+        first_sku = active_variants[0].sku or ""
+        movement = stock_services.create_draft(
+            company=company,
+            actor=actor,
+            data={
+                "movement_type": StockMovement.IN,
+                "reason": "Entrada inicial al crear producto",
+                "reference": first_sku[:120],
+                "observations": f"Stock inicial registrado al crear {product.name}.",
+                "idempotency_key": uuid.uuid4(),
+                "lines": [
+                    {
+                        "variant": variant.pk,
+                        "location": location.pk,
+                        "quantity": Decimal(quantity),
+                    }
+                    for variant in active_variants
+                ],
+            },
+        )
+        stock_services.confirm(
+            company=company,
+            tenant=tenant,
+            movement_id=movement.pk,
+            actor=actor,
+            audit=audit_movement or (lambda _obj: None),
+        )
 
     # ------------------------------------------------------------------ update
     def update_product(self, *, product, actor, data):
@@ -623,7 +680,63 @@ class ProductWriteService:
 
         if "stock_policy" in data:
             self._sync_stock_policy(product, data.get("stock_policy"))
+        initial_stock = data.get("initial_stock")
+        if initial_stock is not None and int(initial_stock) > 0:
+            self._register_initial_stock(
+                company=company,
+                tenant=tenant or company.tenant,
+                actor=actor,
+                product=product,
+                stock_policy=data.get("stock_policy"),
+                quantity=int(initial_stock),
+                audit_movement=audit_movement,
+            )
         return product
+
+    def _register_initial_stock(
+        self, *, company, tenant, actor, product, stock_policy, quantity, audit_movement=None
+    ):
+        location = (stock_policy or {}).get("preferred_location")
+        if location is None:
+            raise ValidationError(
+                {
+                    "preferred_location": (
+                        "Selecciona un almacén y una ubicación preferida para registrar el stock inicial."
+                    )
+                }
+            )
+        active_variants = [v for v in product.variants.all() if v.is_active]
+        if not active_variants:
+            raise ValidationError(
+                {"variants": "Se requiere al menos una variante activa para registrar el stock inicial."}
+            )
+        first_sku = active_variants[0].sku or ""
+        movement = stock_services.create_draft(
+            company=company,
+            actor=actor,
+            data={
+                "movement_type": StockMovement.IN,
+                "reason": "Entrada inicial al crear producto",
+                "reference": first_sku[:120],
+                "observations": f"Stock inicial registrado al crear {product.name}.",
+                "idempotency_key": uuid.uuid4(),
+                "lines": [
+                    {
+                        "variant": variant.pk,
+                        "location": location.pk,
+                        "quantity": Decimal(quantity),
+                    }
+                    for variant in active_variants
+                ],
+            },
+        )
+        stock_services.confirm(
+            company=company,
+            tenant=tenant,
+            movement_id=movement.pk,
+            actor=actor,
+            audit=audit_movement or (lambda _obj: None),
+        )
 
     # ------------------------------------------------------------------ duplicate
     def duplicate_product(self, *, product, actor):
