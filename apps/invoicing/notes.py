@@ -459,7 +459,7 @@ def resolve_note_resolution(company, note_type: str) -> dict:
     target_type_id = 5 if note_type == ElectronicNote.TYPE_CREDIT else 4
     snapshot = (
         NumberingRangeSnapshot.objects.filter(company=company, environment=company.environment)
-        .order_by("-synced_at")
+        .order_by("-fetched_at")
         .first()
     )
     if snapshot and isinstance(snapshot.payload, dict):
