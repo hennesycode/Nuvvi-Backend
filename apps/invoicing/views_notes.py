@@ -281,11 +281,22 @@ class ElectronicNoteViewSet(InvoicePortalMixin, viewsets.ViewSet):
     def destroy(self, request, pk=None):
         company, _member, _actor = resolve_portal_company(self.request, require_explicit=True, allowed_roles=INVOICE_WRITE_ROLES)
         note = get_object_or_404(ElectronicNote, company=company, pk=pk)
-        if note.status != ElectronicNote.STATUS_DRAFT:
+        deletable_unregistered = (
+            note.status in (ElectronicNote.STATUS_DRAFT, ElectronicNote.STATUS_REJECTED)
+            and not note.matias_uuid
+            and not note.cude
+            and not note.fiscal_number
+            and note.quota_state != ElectronicNote.QUOTA_CONSUMED
+            and note.inventory_state != ElectronicNote.INVENTORY_CONFIRMED
+        )
+        if not deletable_unregistered:
             return Response(
-                {"detail": "Solo se pueden eliminar notas en estado borrador."},
+                {"detail": "Solo se pueden eliminar notas en borrador o rechazadas que no hayan sido registradas en MATIAS/DIAN."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        from .notes_emission import release_note_quota
+
+        release_note_quota(note)
         note.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
