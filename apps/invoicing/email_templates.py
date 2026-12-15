@@ -75,6 +75,7 @@ def build_invoice_email_content(invoice, *, view_url: str = "", attachment_names
 
     payment_label = "Crédito" if invoice.payment_terms == "credit" else "Contado"
     discounts_total = Decimal(str(invoice.line_discount_total or 0)) + Decimal(str(invoice.global_discount_total or 0))
+    discounts_str = f"-{_format_cop(discounts_total)}" if discounts_total > 0 else "$ 0"
     subtotal_gross = Decimal(str(invoice.subtotal_gross or invoice.subtotal_net or 0))
     total_amount = Decimal(str(invoice.total or 0))
     cufe = escape(invoice.cufe or "Disponible en el XML adjunto")
@@ -117,10 +118,10 @@ def build_invoice_email_content(invoice, *, view_url: str = "", attachment_names
         att_text = "  * Disponible en el enlace de la factura."
 
     logo_img_html = (
-        f'<img src="{logo_url}" alt="{brand_name}" width="36" height="36" '
-        f'style="display:block; width:36px; height:36px; border-radius:8px; object-fit:contain;" />'
+        f'<img src="{logo_url}" alt="{brand_name}" width="40" height="40" '
+        f'style="display:block; width:40px; height:40px; border-radius:10px; object-fit:contain;" />'
         if logo_url
-        else f'<span style="color:#FFFFFF; font-size:18px; font-weight:800; line-height:36px;">{brand_name[:1]}</span>'
+        else f'<span style="color:#246FC1; font-size:20px; font-weight:800; line-height:40px;">{brand_name[:1]}</span>'
     )
 
     html_body = f"""<!DOCTYPE html>
@@ -128,13 +129,24 @@ def build_invoice_email_content(invoice, *, view_url: str = "", attachment_names
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="supported-color-schemes" content="light dark" />
   <meta http-equiv="X-UA-Compatible" content="IE=edge" />
   <title>Factura Electrónica {number} - {brand_name}</title>
   <style type="text/css">
+    :root {{ color-scheme: light dark; supported-color-schemes: light dark; }}
     body, table, td, a {{ -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; }}
     table, td {{ mso-table-lspace: 0pt; mso-table-rspace: 0pt; }}
     img {{ -ms-interpolation-mode: bicubic; border: 0; height: auto; line-height: 100%; outline: none; text-decoration: none; }}
     body {{ margin: 0 !important; padding: 0 !important; width: 100% !important; background-color: #F4F9FD; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #102F4B; }}
+    @media (prefers-color-scheme: dark) {{
+      body, .dark-outer {{ background-color: #0F1115 !important; color: #F1F5F9 !important; }}
+      .dark-card {{ background-color: #181B20 !important; border-color: #2A303B !important; }}
+      .dark-soft {{ background-color: #20242B !important; border-color: #2D3440 !important; }}
+      .dark-text {{ color: #F8FAFC !important; }}
+      .dark-muted {{ color: #94A3B8 !important; }}
+      .dark-accent {{ color: #60A5FA !important; }}
+    }}
     @media only screen and (max-width: 620px) {{
       .container {{ width: 100% !important; max-width: 100% !important; }}
       .mobile-pad {{ padding-left: 16px !important; padding-right: 16px !important; }}
@@ -144,33 +156,33 @@ def build_invoice_email_content(invoice, *, view_url: str = "", attachment_names
     }}
   </style>
 </head>
-<body style="margin:0; padding:0; background-color:#F4F9FD;">
+<body class="dark-outer" style="margin:0; padding:0; background-color:#F4F9FD;">
   <div style="display:none; max-height:0; overflow:hidden; mso-hide:all;">
     Factura Electrónica {number} por {escape(_format_cop(total_amount))} validada por la DIAN · Emitida por {company_name}.
   </div>
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F4F9FD;">
+  <table role="presentation" class="dark-outer" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F4F9FD;">
     <tr>
-      <td align="center" style="padding: 28px 12px;">
-        <table role="presentation" class="container" width="620" cellspacing="0" cellpadding="0" border="0" style="width:620px; max-width:620px; background-color:#FFFFFF; border:1px solid #D9ECFA; border-radius:20px; overflow:hidden;">
+      <td align="center" style="padding: 20px 10px;">
+        <table role="presentation" class="container dark-card" width="620" cellspacing="0" cellpadding="0" border="0" style="width:620px; max-width:620px; background-color:#FFFFFF; border:1px solid #D9ECFA; border-radius:20px; overflow:hidden;">
           <tr>
-            <td class="mobile-pad" style="background-color:#102F4B; padding:24px 28px;">
+            <td class="mobile-pad dark-card" style="background-color:#FFFFFF; border-bottom:2px solid #246FC1; padding:20px 28px;">
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
                 <tr>
                   <td align="left" valign="middle">
                     <table role="presentation" cellspacing="0" cellpadding="0" border="0">
                       <tr>
-                        <td style="background-color:#FFFFFF; width:38px; height:38px; border-radius:10px; text-align:center; vertical-align:middle; padding:1px;">
+                        <td style="width:40px; height:40px; text-align:center; vertical-align:middle;">
                           {logo_img_html}
                         </td>
                         <td style="padding-left:12px;">
-                          <span style="color:#FFFFFF; font-size:20px; font-weight:800; letter-spacing:0.5px; display:block; line-height:22px;">{brand_name}</span>
-                          <span style="color:#9CC5F3; font-size:11px; font-weight:600; display:block; line-height:14px;">Facturación Electrónica DIAN</span>
+                          <span class="dark-text" style="color:#102F4B; font-size:20px; font-weight:800; letter-spacing:0.5px; display:block; line-height:22px;">{brand_name}</span>
+                          <span class="dark-muted" style="color:#526E85; font-size:11px; font-weight:600; display:block; line-height:14px;">Facturación Electrónica DIAN</span>
                         </td>
                       </tr>
                     </table>
                   </td>
                   <td align="right" valign="middle">
-                    <span style="display:inline-block; background-color:#D8F5EB; color:#178C68; font-size:11px; font-weight:700; padding:6px 12px; border-radius:999px;">
+                    <span style="display:inline-block; background-color:#D8F5EB; color:#137959; font-size:11px; font-weight:700; padding:6px 12px; border-radius:999px;">
                       &#10003; Validada DIAN
                     </span>
                   </td>
@@ -232,7 +244,7 @@ def build_invoice_email_content(invoice, *, view_url: str = "", attachment_names
                       </tr>
                       <tr>
                         <td style="padding:5px 0; font-weight:600;">Descuentos</td>
-                        <td align="right" style="padding:5px 0; font-weight:700; color:#178C68;">-{escape(_format_cop(discounts_total))}</td>
+                        <td align="right" style="padding:5px 0; font-weight:700; color:#178C68;">{escape(discounts_str)}</td>
                       </tr>
                       {"".join(tax_html_parts)}
                       <tr>
@@ -304,7 +316,7 @@ def build_invoice_email_content(invoice, *, view_url: str = "", attachment_names
         f"validada ante la DIAN.\n\n"
         f"Fecha: {date_label} ({payment_label})\n"
         f"Subtotal: {_format_cop(subtotal_gross)}\n"
-        f"Descuentos: -{_format_cop(discounts_total)}\n"
+        f"Descuentos: {discounts_str}\n"
         + "\n".join(tax_text_parts)
         + f"\nTotal factura: {_format_cop(total_amount)}\n\n"
         f"CUFE: {invoice.cufe or 'Disponible en el XML adjunto'}\n\n"
