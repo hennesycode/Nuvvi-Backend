@@ -26,14 +26,15 @@ from .contingency_monitor import FiscalHealthMonitor
 from .contingency_queue import (
     AutomaticTransmissionQueue,
     ContingencyEngine,
-    DocumentRecoveryService,
     get_company_contingency_config,
 )
+from .smart_resolution import SmartResolutionService
 from .models import (
     ContingencyAutomationConfig,
     ContingencyIncident,
     ContingencyQueueItem,
     ElectronicNote,
+    FiscalReviewRequest,
     FiscalServiceState,
     InvoiceEmissionAttempt,
     MatiasWebhookEvent,
@@ -117,47 +118,6 @@ def _commercial_mapping(item: ContingencyQueueItem, doc_status: str) -> tuple[st
     )
 
 
-def _build_timeline(item: ContingencyQueueItem, doc_status: str) -> list[dict]:
-    events = [
-        {
-            "key": "registered",
-            "label": "Operación registrada",
-            "done": True,
-            "current": False,
-            "timestamp": item.created_at.isoformat() if item.created_at else None,
-        },
-        {
-            "key": "emission_requested",
-            "label": "Solicitud de emisión procesada",
-            "done": True,
-            "current": item.status == ContingencyQueueItem.STATUS_QUEUED,
-            "timestamp": item.created_at.isoformat() if item.created_at else None,
-        },
-        {
-            "key": "verification",
-            "label": "Verificación automática de estado",
-            "done": item.status in (
-                ContingencyQueueItem.STATUS_REGULARIZED,
-                ContingencyQueueItem.STATUS_REQUIRES_ATTENTION,
-            ) or bool(item.last_checked_at),
-            "current": item.status in (
-                ContingencyQueueItem.STATUS_PENDING_RECONCILIATION,
-                ContingencyQueueItem.STATUS_PROCESSING,
-                ContingencyQueueItem.STATUS_RETRYING,
-            ),
-            "timestamp": item.last_checked_at.isoformat() if item.last_checked_at else None,
-        },
-        {
-            "key": "validated",
-            "label": "Validación electrónica",
-            "done": item.status == ContingencyQueueItem.STATUS_REGULARIZED or doc_status == SalesInvoice.STATUS_VALIDATED,
-            "current": False,
-            "timestamp": item.regularized_at.isoformat() if item.regularized_at else None,
-        },
-    ]
-    return events
-
-
 def _serialize_queue_item(item: ContingencyQueueItem, *, include_technical: bool = False) -> dict:
     doc_number = "Pendiente"
     customer_name = ""
@@ -179,6 +139,8 @@ def _serialize_queue_item(item: ContingencyQueueItem, *, include_technical: bool
 
     comm_status, comm_label, comm_explanation = _commercial_mapping(item, doc_status)
     can_cancel = _can_safely_cancel(item, doc_status)
+    diagnosis = SmartResolutionService.diagnose(item, include_technical=include_technical)
+    timeline = SmartResolutionService.build_real_timeline(item)
 
     payload = {
         "id": str(item.id),
@@ -195,24 +157,25 @@ def _serialize_queue_item(item: ContingencyQueueItem, *, include_technical: bool
         "status_label": item.get_status_display(),
         "commercial_status": comm_status,
         "commercial_status_label": comm_label,
-        "commercial_explanation": comm_explanation,
+        "commercial_explanation": diagnosis.get("explanation") or comm_explanation,
         "can_cancel": can_cancel,
-        "timeline": _build_timeline(item, doc_status),
+        "diagnosis": diagnosis,
+        "timeline": timeline,
         "is_legal_electronic_invoice": doc_status == SalesInvoice.STATUS_VALIDATED,
         "last_checked_at": item.last_checked_at.isoformat() if item.last_checked_at else None,
         "regularized_at": item.regularized_at.isoformat() if item.regularized_at else None,
         "created_at": item.created_at.isoformat() if item.created_at else None,
         "updated_at": item.updated_at.isoformat() if item.updated_at else None,
     }
-    if include_technical:
+    if include_technical and "technical_details" in diagnosis:
         payload["technical_details"] = {
+            **diagnosis["technical_details"],
             "priority": item.priority,
             "failure_category": item.failure_category,
             "last_error_code": item.last_error_code,
             "last_error_message": item.last_error_message,
-            "retry_count": item.retry_count,
-            "max_retries": item.max_retries,
-            "next_retry_at": item.next_retry_at.isoformat() if item.next_retry_at else None,
+            "retry_count": diagnosis["technical_details"]["transmission_attempts"],
+            "max_retries": diagnosis["technical_details"]["max_transmission_attempts"],
             "deadline_at": item.deadline_at.isoformat() if item.deadline_at else None,
             "deadline_basis": (item.metadata or {}).get("deadline_basis", "facturador_48h"),
             "incident_id": str(item.incident_id) if item.incident_id else None,
@@ -536,21 +499,21 @@ class ContingencyQueueItemActionView(APIView):
             return Response({"detail": "Elemento de contingencia no encontrado."}, status=status.HTTP_404_NOT_FOUND)
 
         action = (request.data.get("action") or "").strip()
-        if action in ("retry_now", "reconcile"):
-            res = DocumentRecoveryService.recover_item(
-                item.id, force=True, actor=request.user, worker_id=f"user:{request.user.id}"
-            )
+        is_admin = bool(request.user.is_staff or request.user.is_superuser or _role in ("owner", "admin"))
+        if action in (
+            "run_diagnostic",
+            "recover_operation",
+            "check_status",
+            "reconcile",
+            "retry_now",
+            "resume_processing",
+            "recover_documents",
+            "retry_email",
+            "request_support",
+        ):
+            res = SmartResolutionService.execute_action(item, action, actor=request.user, company=company)
             item.refresh_from_db()
-            AuditLog.objects.create(
-                actor=request.user,
-                tenant=company.tenant,
-                action=f"contingency.manual_{action}",
-                entity="ContingencyQueueItem",
-                status="info",
-                message=f"Acción manual '{action}' sobre {item.get_document_kind_display()} -> {res.get('status')}",
-                metadata={"queue_item_id": str(item.id), "result": res},
-            )
-            return Response({"result": res, "item": _serialize_queue_item(item)})
+            return Response({"result": res, "item": _serialize_queue_item(item, include_technical=is_admin)})
 
         if action == "cancel":
             if item.status == ContingencyQueueItem.STATUS_REGULARIZED:
@@ -941,3 +904,115 @@ class PaperContingencyRegularizeView(APIView):
             )
 
         return Response({"paper_invoice": _serialize_paper_invoice(paper), "electronic_invoice_id": str(invoice.id)})
+
+
+def _serialize_review_request(req: FiscalReviewRequest) -> dict:
+    doc_number = "Pendiente"
+    if req.invoice_id and req.invoice:
+        doc_number = req.invoice.fiscal_number or "Pendiente"
+    elif req.note_id and req.note:
+        doc_number = req.note.full_number or "Pendiente"
+
+    return {
+        "id": str(req.id),
+        "reference": req.reference,
+        "company_id": str(req.company_id),
+        "company_name": req.company.legal_name if req.company_id and req.company else "",
+        "environment": req.environment,
+        "queue_item_id": str(req.queue_item_id),
+        "document_kind": req.document_kind,
+        "document_kind_label": req.get_document_kind_display(),
+        "document_number": doc_number,
+        "problem_code": req.problem_code,
+        "reason": req.reason,
+        "diagnostic_snapshot": req.diagnostic_snapshot or {},
+        "priority": req.priority,
+        "priority_label": req.get_priority_display(),
+        "status": req.status,
+        "status_label": req.get_status_display(),
+        "requested_by_email": req.requested_by.email if req.requested_by_id else None,
+        "assigned_to_name": (
+            req.assigned_to.full_name or req.assigned_to.email if req.assigned_to_id else None
+        ),
+        "resolution_notes": req.resolution_notes,
+        "resolution_outcome": req.resolution_outcome,
+        "history": req.history or [],
+        "created_at": req.created_at.isoformat() if req.created_at else None,
+        "resolved_at": req.resolved_at.isoformat() if req.resolved_at else None,
+    }
+
+
+class AdminFiscalReviewListView(APIView):
+    permission_classes = [IsAuthenticated, IsSuperAdmin]
+
+    def get(self, request):
+        status_filter = (request.query_params.get("status") or "").strip()
+        qs = FiscalReviewRequest.objects.select_related(
+            "company", "invoice", "note", "requested_by", "assigned_to"
+        )
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        return Response({"results": [_serialize_review_request(r) for r in qs[:100]]})
+
+
+class AdminFiscalReviewActionView(APIView):
+    permission_classes = [IsAuthenticated, IsSuperAdmin]
+
+    def post(self, request, pk):
+        req = FiscalReviewRequest.objects.select_related("company", "queue_item").filter(pk=pk).first()
+        if not req:
+            return Response({"detail": "Solicitud de revisión no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+
+        action = (request.data.get("action") or "").strip()
+        notes = (request.data.get("notes") or "").strip()
+        now = timezone.now()
+        history = list(req.history or [])
+
+        if action == "assign_to_me":
+            req.assigned_to = request.user
+            if req.status in (FiscalReviewRequest.STATUS_REGISTERED, FiscalReviewRequest.STATUS_PENDING_ASSIGNMENT):
+                req.status = FiscalReviewRequest.STATUS_IN_REVIEW
+            history.append(
+                {
+                    "at": now.isoformat(),
+                    "event": "assigned",
+                    "by": request.user.email,
+                    "detail": f"Asignada a {request.user.full_name or request.user.email}.",
+                }
+            )
+        elif action == "needs_info":
+            if not notes:
+                return Response({"detail": "Debes indicar qué información adicional se requiere."}, status=status.HTTP_400_BAD_REQUEST)
+            req.status = FiscalReviewRequest.STATUS_NEEDS_INFO
+            req.resolution_notes = notes
+            history.append({"at": now.isoformat(), "event": "needs_info", "by": request.user.email, "detail": notes})
+        elif action == "resolve":
+            if not notes:
+                return Response({"detail": "Debes registrar las observaciones de resolución."}, status=status.HTTP_400_BAD_REQUEST)
+            req.status = FiscalReviewRequest.STATUS_RESOLVED
+            req.resolution_notes = notes
+            req.resolution_outcome = "resolved_by_support"
+            req.resolved_at = now
+            if not req.assigned_to_id:
+                req.assigned_to = request.user
+            history.append({"at": now.isoformat(), "event": "resolved", "by": request.user.email, "detail": notes})
+        elif action == "close":
+            req.status = FiscalReviewRequest.STATUS_CLOSED
+            if notes:
+                req.resolution_notes = notes
+            history.append({"at": now.isoformat(), "event": "closed", "by": request.user.email, "detail": notes or "Cerrada."})
+        else:
+            return Response({"detail": "Acción no soportada."}, status=status.HTTP_400_BAD_REQUEST)
+
+        req.history = history[-25:]
+        req.save()
+        AuditLog.objects.create(
+            actor=request.user,
+            tenant=req.company.tenant if req.company_id else None,
+            action=f"contingency.review_{action}",
+            entity="FiscalReviewRequest",
+            status="info",
+            message=f"Solicitud {req.reference} -> {req.get_status_display()}",
+            metadata={"review_id": str(req.id), "reference": req.reference},
+        )
+        return Response({"review_request": _serialize_review_request(req)})

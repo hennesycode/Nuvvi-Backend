@@ -1151,3 +1151,67 @@ class MatiasWebhookSubscription(models.Model):
         return f"{scope} [{self.environment}] {self.name}"
 
 
+class FiscalReviewRequest(models.Model):
+    STATUS_REGISTERED = "registered"
+    STATUS_PENDING_ASSIGNMENT = "pending_assignment"
+    STATUS_IN_REVIEW = "in_review"
+    STATUS_NEEDS_INFO = "needs_info"
+    STATUS_RESOLVED = "resolved"
+    STATUS_CLOSED = "closed"
+    STATUS_CHOICES = [
+        (STATUS_REGISTERED, "Solicitud registrada"),
+        (STATUS_PENDING_ASSIGNMENT, "Pendiente de asignación"),
+        (STATUS_IN_REVIEW, "En revisión"),
+        (STATUS_NEEDS_INFO, "Requiere información"),
+        (STATUS_RESOLVED, "Resuelta"),
+        (STATUS_CLOSED, "Cerrada"),
+    ]
+
+    PRIORITY_NORMAL = "normal"
+    PRIORITY_HIGH = "high"
+    PRIORITY_URGENT = "urgent"
+    PRIORITY_CHOICES = [
+        (PRIORITY_NORMAL, "Normal"),
+        (PRIORITY_HIGH, "Alta"),
+        (PRIORITY_URGENT, "Urgente"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    reference = models.CharField(max_length=32, unique=True)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="fiscal_review_requests")
+    environment = models.CharField(max_length=20, default="sandbox")
+    queue_item = models.ForeignKey(
+        ContingencyQueueItem,
+        on_delete=models.CASCADE,
+        related_name="review_requests",
+    )
+    document_kind = models.CharField(max_length=20, choices=ContingencyQueueItem.KIND_CHOICES, default=ContingencyQueueItem.KIND_INVOICE)
+    invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, null=True, blank=True, related_name="review_requests")
+    note = models.ForeignKey(ElectronicNote, on_delete=models.CASCADE, null=True, blank=True, related_name="review_requests")
+    problem_code = models.CharField(max_length=80)
+    reason = models.TextField()
+    diagnostic_snapshot = models.JSONField(default=dict, blank=True)
+    priority = models.CharField(max_length=16, choices=PRIORITY_CHOICES, default=PRIORITY_HIGH)
+    status = models.CharField(max_length=24, choices=STATUS_CHOICES, default=STATUS_PENDING_ASSIGNMENT)
+    requested_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    assigned_to = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    resolution_notes = models.TextField(blank=True, default="")
+    resolution_outcome = models.CharField(max_length=80, blank=True, default="")
+    history = models.JSONField(default=list, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "invoicing_fiscal_review_request"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["status", "priority", "-created_at"]),
+            models.Index(fields=["company", "environment", "status"]),
+        ]
+
+    def __str__(self):
+        return f"{self.reference} ({self.status})"
+
+
+

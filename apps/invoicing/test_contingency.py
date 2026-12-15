@@ -579,3 +579,180 @@ class SmartContingencyTests(TestCase):
             format="json",
         )
         self.assertEqual(r_cancel.status_code, 409)
+
+    def test_smart_resolution_missing_attempt_counters_and_roles(self):
+        from .smart_resolution import SmartResolutionService
+
+        # 1. Missing attempt on untransmitted invoice -> factual failed timeline + safe recover_operation
+        inv_safe = SalesInvoice.objects.create(
+            company=self.company,
+            environment="sandbox",
+            customer_name="Cliente Sin Intento",
+            customer_dni="900111222",
+            status=SalesInvoice.STATUS_UNCERTAIN,
+            subtotal_net="50000.00",
+            tax_total="9500.00",
+            total="59500.00",
+            created_by=self.user,
+        )
+        q_safe = ContingencyQueueItem.objects.create(
+            company=self.company,
+            environment="sandbox",
+            document_kind=ContingencyQueueItem.KIND_INVOICE,
+            invoice=inv_safe,
+            status=ContingencyQueueItem.STATUS_REQUIRES_ATTENTION,
+            last_error_code="ATTEMPT_MISSING",
+        )
+        # Running recover_item repeatedly on ATTEMPT_MISSING must NEVER exceed max_retries
+        for _ in range(15):
+            DocumentRecoveryService.recover_item(q_safe.id, force=True)
+        q_safe.refresh_from_db()
+        self.assertLessEqual(q_safe.retry_count, q_safe.max_retries)
+
+        diag = SmartResolutionService.diagnose(q_safe, include_technical=True)
+        self.assertEqual(diag["problem_code"], "MISSING_EMISSION_ATTEMPT_SAFE")
+        self.assertEqual(diag["responsible"], "nuvvi")
+        self.assertEqual(diag["recommended_action"]["id"], "recover_operation")
+
+        timeline = SmartResolutionService.build_real_timeline(q_safe)
+        attempt_step = next(s for s in timeline if s["key"] == "emission_attempt")
+        self.assertEqual(attempt_step["state"], "failed")
+        self.assertEqual(attempt_step["label"], "Registro de emisión no encontrado")
+
+        # 2. Missing attempt when fiscal_number exists -> escalates to support & blocks recover_operation
+        inv_unc = self._create_invoice(number="FEV888", status=SalesInvoice.STATUS_UNCERTAIN)
+        q_unc = ContingencyQueueItem.objects.create(
+            company=self.company,
+            environment="sandbox",
+            document_kind=ContingencyQueueItem.KIND_INVOICE,
+            invoice=inv_unc,
+            status=ContingencyQueueItem.STATUS_REQUIRES_ATTENTION,
+        )
+        diag_unc = SmartResolutionService.diagnose(q_unc)
+        self.assertEqual(diag_unc["problem_code"], "MISSING_EMISSION_ATTEMPT_UNCERTAIN")
+        self.assertEqual(diag_unc["responsible"], "support")
+        res_blocked = SmartResolutionService.execute_action(q_unc, "recover_operation", actor=self.user, company=self.company)
+        self.assertEqual(res_blocked["status"], "blocked")
+
+        # 3. Admin & User diagnoses
+        att_cert = InvoiceEmissionAttempt.objects.create(
+            invoice=inv_unc,
+            company=self.company,
+            environment="sandbox",
+            document_uuid=uuid.uuid4(),
+            status=InvoiceEmissionAttempt.STATUS_FAILED,
+        )
+        q_cert = ContingencyQueueItem.objects.create(
+            company=self.company,
+            environment="sandbox",
+            document_kind=ContingencyQueueItem.KIND_INVOICE,
+            invoice=inv_unc,
+            attempt_id=str(att_cert.pk),
+            status=ContingencyQueueItem.STATUS_REQUIRES_ATTENTION,
+            failure_category="config_error",
+            last_error_message="Certificado digital vencido",
+        )
+        self.assertEqual(SmartResolutionService.diagnose(q_cert)["responsible"], "admin")
+        self.assertEqual(SmartResolutionService.diagnose(q_cert)["recommended_action"]["id"], "update_certificate")
+
+        q_cert.failure_category = "fiscal_rejected"
+        q_cert.last_error_message = "El NIT del cliente no es válido"
+        q_cert.save()
+        self.assertEqual(SmartResolutionService.diagnose(q_cert)["responsible"], "user")
+        self.assertEqual(SmartResolutionService.diagnose(q_cert)["recommended_action"]["id"], "fix_invoice")
+
+        # 4. Reconciliation checks increment reconciliation_checks without inflating transmission retry_count
+        q_rec = ContingencyQueueItem.objects.create(
+            company=self.company,
+            environment="sandbox",
+            document_kind=ContingencyQueueItem.KIND_INVOICE,
+            invoice=inv_unc,
+            attempt_id=str(att_cert.pk),
+            status=ContingencyQueueItem.STATUS_PENDING_RECONCILIATION,
+            retry_count=12,
+            max_retries=12,
+        )
+        DocumentRecoveryService._schedule_retry_or_attention(
+            q_rec,
+            error_code="DIAN_STATUS_UNAVAILABLE",
+            error_message="Pendiente",
+            counter_kind="reconcile",
+            has_remote_uuid=True,
+        )
+        q_rec.refresh_from_db()
+        self.assertEqual(q_rec.retry_count, 12)
+        self.assertEqual(q_rec.metadata["reconciliation_checks"], 1)
+        self.assertEqual(q_rec.status, ContingencyQueueItem.STATUS_PENDING_RECONCILIATION)
+
+    def test_persistent_fiscal_review_request_diagnostic_and_admin_workflow(self):
+        from .models import FiscalReviewRequest
+
+        inv = self._create_invoice(number="FEV950", status=SalesInvoice.STATUS_UNCERTAIN)
+        item = ContingencyQueueItem.objects.create(
+            company=self.company,
+            environment="sandbox",
+            document_kind=ContingencyQueueItem.KIND_INVOICE,
+            invoice=inv,
+            status=ContingencyQueueItem.STATUS_REQUIRES_ATTENTION,
+        )
+
+        # 1. Execute diagnostic via API -> visible checks & outcome persisted
+        r_diag = self.client.post(
+            f"/api/invoicing/contingency/queue/{item.id}/action/?company_id={self.company.id}",
+            {"action": "run_diagnostic"},
+            format="json",
+        )
+        self.assertEqual(r_diag.status_code, 200)
+        self.assertIn("checks_performed", r_diag.data["result"]["last_diagnostic"])
+        self.assertIsNotNone(r_diag.data["item"]["diagnosis"]["last_diagnostic"])
+
+        # 2. Request review -> creates persistent FiscalReviewRequest (REV-...)
+        r_req1 = self.client.post(
+            f"/api/invoicing/contingency/queue/{item.id}/action/?company_id={self.company.id}",
+            {"action": "request_support"},
+            format="json",
+        )
+        self.assertEqual(r_req1.status_code, 200)
+        self.assertEqual(r_req1.data["result"]["status"], "created")
+        ref = r_req1.data["result"]["reference"]
+        self.assertTrue(ref.startswith("REV-"))
+        self.assertEqual(r_req1.data["item"]["diagnosis"]["recommended_action"]["id"], "view_review_request")
+
+        # 3. Duplicate request_support -> does NOT create a second record
+        r_req2 = self.client.post(
+            f"/api/invoicing/contingency/queue/{item.id}/action/?company_id={self.company.id}",
+            {"action": "request_support"},
+            format="json",
+        )
+        self.assertEqual(r_req2.status_code, 200)
+        self.assertEqual(r_req2.data["result"]["status"], "already_exists")
+        self.assertEqual(FiscalReviewRequest.objects.filter(queue_item=item).count(), 1)
+
+        # 4. Non-admin cannot access admin review list; superadmin can assign and resolve
+        self.assertEqual(self.client.get("/api/invoicing/admin/review-requests/").status_code, 403)
+
+        admin_client = APIClient()
+        admin_client.force_authenticate(user=self.superadmin)
+        r_list = admin_client.get("/api/invoicing/admin/review-requests/")
+        self.assertEqual(r_list.status_code, 200)
+        self.assertEqual(len(r_list.data["results"]), 1)
+        rev_id = r_list.data["results"][0]["id"]
+
+        r_assign = admin_client.post(
+            f"/api/invoicing/admin/review-requests/{rev_id}/action/",
+            {"action": "assign_to_me"},
+            format="json",
+        )
+        self.assertEqual(r_assign.status_code, 200)
+        self.assertEqual(r_assign.data["review_request"]["status"], FiscalReviewRequest.STATUS_IN_REVIEW)
+
+        r_resolve = admin_client.post(
+            f"/api/invoicing/admin/review-requests/{rev_id}/action/",
+            {"action": "resolve", "notes": "Validado caso sintético QA sin transmisión previa."},
+            format="json",
+        )
+        self.assertEqual(r_resolve.status_code, 200)
+        self.assertEqual(r_resolve.data["review_request"]["status"], FiscalReviewRequest.STATUS_RESOLVED)
+        # Must NEVER fake invoice validation
+        inv.refresh_from_db()
+        self.assertEqual(inv.status, SalesInvoice.STATUS_UNCERTAIN)

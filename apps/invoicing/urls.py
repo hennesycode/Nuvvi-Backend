@@ -48,6 +48,8 @@ from .views_notes import (
 )
 from .views_contingency import (
     AdminContingencyOverviewView,
+    AdminFiscalReviewActionView,
+    AdminFiscalReviewListView,
     ContingencyConfigView,
     ContingencyIncidentResolveView,
     ContingencyIncidentView,
@@ -115,4 +117,6 @@ urlpatterns = [
     path("contingency/webhooks/", MatiasWebhookSubscriptionView.as_view(), name="contingency-webhooks"),
     path("contingency/webhooks/<uuid:pk>/test/", MatiasWebhookTestView.as_view(), name="contingency-webhook-test"),
     path("admin/contingency-overview/", AdminContingencyOverviewView.as_view(), name="admin-contingency-overview"),
+    path("admin/review-requests/", AdminFiscalReviewListView.as_view(), name="admin-review-requests"),
+    path("admin/review-requests/<uuid:pk>/action/", AdminFiscalReviewActionView.as_view(), name="admin-review-request-action"),
 ] + router.urls

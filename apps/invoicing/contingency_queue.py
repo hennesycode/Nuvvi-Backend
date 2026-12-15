@@ -303,9 +303,11 @@ class DocumentRecoveryService:
                 error_message="No se encontró un intento de emisión asociado a la factura.",
                 protocol="none",
                 force_attention=True,
+                counter_kind="none",
             )
             return {"status": "requires_attention", "reason": "attempt_missing"}
 
+        reconciled_only = bool(attempt.matias_uuid)
         # Step 1: ALWAYS reconcile first if matias_uuid exists or status is uncertain/sending
         if attempt.matias_uuid or attempt.status == InvoiceEmissionAttempt.STATUS_UNCERTAIN:
             reconcile_attempt(attempt.id, actor=actor)
@@ -366,6 +368,8 @@ class DocumentRecoveryService:
             error_code=attempt.provider_code or item.last_error_code or "PENDING_CONFIRMATION",
             error_message=attempt.message or item.last_error_message or "Pendiente de confirmación fiscal.",
             protocol=(item.metadata or {}).get("dian_protocol", "2m_3x"),
+            counter_kind="reconcile" if reconciled_only else "transmit",
+            has_remote_uuid=bool(attempt.matias_uuid),
         )
         return {"status": item.status, "invoice_status": invoice.status}
 
@@ -395,9 +399,11 @@ class DocumentRecoveryService:
                 error_message="No se encontró un intento de emisión asociado a la nota electrónica.",
                 protocol="none",
                 force_attention=True,
+                counter_kind="none",
             )
             return {"status": "requires_attention", "reason": "attempt_missing"}
 
+        reconciled_only = bool(attempt.matias_uuid or attempt.zip_key)
         if attempt.matias_uuid or attempt.zip_key or attempt.status == ElectronicNoteEmissionAttempt.STATUS_UNCERTAIN:
             reconcile_note_attempt(attempt.id, actor=actor)
             note.refresh_from_db()
@@ -456,6 +462,8 @@ class DocumentRecoveryService:
             error_code=item.last_error_code or "PENDING_CONFIRMATION",
             error_message=attempt.message or item.last_error_message or "Pendiente de confirmación fiscal.",
             protocol=(item.metadata or {}).get("dian_protocol", "2m_3x"),
+            counter_kind="reconcile" if reconciled_only else "transmit",
+            has_remote_uuid=bool(attempt.matias_uuid),
         )
         return {"status": item.status, "note_status": note.status}
 
@@ -468,15 +476,36 @@ class DocumentRecoveryService:
         error_message: str,
         protocol: str = "5s_3x",
         force_attention: bool = False,
+        counter_kind: str = "transmit",
+        has_remote_uuid: bool = False,
     ) -> None:
         now = timezone.now()
-        item.retry_count = (item.retry_count or 0) + 1
+        max_r = item.max_retries or 12
+        meta = dict(item.metadata or {})
+        tx_attempts = int(meta.get("transmission_attempts", min(item.retry_count or 0, max_r)))
+        rec_checks = int(meta.get("reconciliation_checks", 0))
+
+        if counter_kind == "transmit":
+            tx_attempts = min(tx_attempts + 1, max_r)
+            meta["transmission_attempts"] = tx_attempts
+            item.retry_count = tx_attempts
+        elif counter_kind == "reconcile":
+            rec_checks += 1
+            meta["reconciliation_checks"] = rec_checks
+            item.retry_count = min(tx_attempts, max_r)
+        else:
+            item.retry_count = min(tx_attempts, max_r)
+
+        item.metadata = meta
         item.last_error_code = (error_code or "")[:80]
         item.last_error_message = (error_message or "")[:1000]
         item.locked_by = ""
         item.locked_at = None
 
-        if force_attention or item.retry_count >= (item.max_retries or 12):
+        exhausted_tx = counter_kind == "transmit" and tx_attempts >= max_r and not has_remote_uuid
+        exhausted_reconcile = counter_kind == "reconcile" and rec_checks >= 60
+
+        if force_attention or exhausted_tx or exhausted_reconcile:
             item.status = ContingencyQueueItem.STATUS_REQUIRES_ATTENTION
             item.next_retry_at = None
             FiscalNotificationService.notify_incident_transition(
@@ -485,9 +514,14 @@ class DocumentRecoveryService:
                 service=FiscalServiceState.SERVICE_DIAN,
                 incident=item.incident,
                 company=item.company,
-                message=f"Documento en contingencia requiere atención manual: {item.last_error_code} — {item.last_error_message}",
+                message=f"Documento en contingencia requiere atención: {item.last_error_code} — {item.last_error_message}",
                 metadata={"queue_item_id": str(item.id), "document_kind": item.document_kind},
             )
+        elif has_remote_uuid and counter_kind == "reconcile":
+            item.status = ContingencyQueueItem.STATUS_PENDING_RECONCILIATION
+            item.next_retry_at = now + timedelta(minutes=2 if rec_checks < 5 else 5)
+            if item.deadline_at and (item.deadline_at - now) <= timedelta(hours=6):
+                item.priority = max(item.priority or 50, 100)
         else:
             item.status = ContingencyQueueItem.STATUS_RETRYING
             item.next_retry_at = _compute_next_retry_at(protocol, item.retry_count, now=now)
@@ -497,6 +531,7 @@ class DocumentRecoveryService:
         item.save(
             update_fields=[
                 "retry_count",
+                "metadata",
                 "last_error_code",
                 "last_error_message",
                 "locked_by",
