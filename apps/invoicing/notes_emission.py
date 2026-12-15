@@ -24,7 +24,7 @@ from .emission import (
 )
 from .fiscal import FiscalError
 from .models import ElectronicNote, ElectronicNoteEmissionAttempt
-from .notes import build_note_matias_payload
+from .notes import build_note_matias_payload, resolve_note_resolution
 from .notes_documents import auto_send_note_email, recover_note_documents
 
 
@@ -377,10 +377,26 @@ def start_note_emission(note: ElectronicNote, *, actor=None, simulate: bool = Fa
             code="emission_disabled",
             status_code=403,
         )
+    res_info = {"resolution_number": "", "prefix": ""}
+    if not simulate:
+        res_info = resolve_note_resolution(note.company, note.note_type)
+        if not res_info.get("resolution_number"):
+            raise FiscalError(
+                "No hay resolución activa en MATIAS para notas crédito/débito en este ambiente.",
+                code="note_resolution_missing",
+                status_code=422,
+            )
     locked = reserve_note_quota(note)
+    if not locked.prefix and res_info.get("prefix"):
+        locked.prefix = res_info["prefix"]
+        locked.save(update_fields=["prefix", "updated_at"])
     attempt_num = (locked.emission_attempts.order_by("-attempt_number").values_list("attempt_number", flat=True).first() or 0) + 1
     idem_key = uuid.uuid4()
-    payload = build_note_matias_payload(locked, idempotency_key=str(idem_key))
+    payload = build_note_matias_payload(
+        locked,
+        idempotency_key=str(idem_key),
+        resolution_number=res_info.get("resolution_number", ""),
+    )
     attempt = ElectronicNoteEmissionAttempt.objects.create(
         company=locked.company,
         environment=locked.environment,

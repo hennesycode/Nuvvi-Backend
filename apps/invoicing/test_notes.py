@@ -217,9 +217,10 @@ class ElectronicNotesTests(TestCase):
         self.assertEqual(summary["commercial_status"], "with_debit_charges")
         self.assertEqual(Decimal(summary["commercial_adjusted_total"]), Decimal("714000.00"))
 
+    @patch("apps.invoicing.notes_emission.resolve_note_resolution", return_value={"resolution_number": "18760000001", "prefix": "NCFE"})
     @patch("apps.invoicing.notes_emission.matias_request", autospec=True)
     @patch("apps.invoicing.notes_emission.decrypt_secret", return_value="plain-token")
-    def test_matias_autoincrement_credit_note_and_dian_documents(self, _dec, raw_mock):
+    def test_matias_autoincrement_credit_note_and_dian_documents(self, _dec, raw_mock, _res_mock):
         raw_mock.return_value = {
             "ok": True,
             "status_code": 200,
@@ -257,6 +258,8 @@ class ElectronicNotesTests(TestCase):
         self.assertTrue(raw_mock.called)
         self.assertTrue(raw_mock.call_args.args[1].startswith("/auto-increment/credit-notes"))
         payload = raw_mock.call_args.kwargs["payload"]
+        self.assertEqual(payload["resolution_number"], "18760000001")
+        self.assertEqual(payload["prefix"], "NCFE")
         self.assertEqual(payload["type_document_id"], 5)
         self.assertEqual(payload["operation_type_id"], 12)
         self.assertEqual(payload["send_email"], 0)

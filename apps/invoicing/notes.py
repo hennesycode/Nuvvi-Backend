@@ -452,7 +452,45 @@ def save_note_draft(*, company, invoice: SalesInvoice, data: dict, instance: Ele
     return note
 
 
-def build_note_matias_payload(note: ElectronicNote, *, idempotency_key: str = "") -> dict:
+def resolve_note_resolution(company, note_type: str) -> dict:
+    """Obtiene resolution_number y prefix activos en MATIAS para Nota Crédito (5) o Nota Débito (4)."""
+    from .models import NumberingRangeSnapshot
+
+    target_type_id = 5 if note_type == ElectronicNote.TYPE_CREDIT else 4
+    snapshot = (
+        NumberingRangeSnapshot.objects.filter(company=company, environment=company.environment)
+        .order_by("-synced_at")
+        .first()
+    )
+    if snapshot and isinstance(snapshot.payload, dict):
+        for item in snapshot.payload.get("resolutions") or []:
+            if int(item.get("type_document_id") or 0) == target_type_id and item.get("active", True):
+                res_num = str(item.get("resolution_number") or "").strip()
+                if res_num:
+                    return {"resolution_number": res_num, "prefix": str(item.get("prefix") or "").strip()}
+
+    connection, link = _connection(company)
+    if not connection or not connection.enabled:
+        return {"resolution_number": "", "prefix": ""}
+    token = decrypt_secret(connection.encrypted_access_token)
+    client_uuid = (link.matias_client_uuid if link else "") or ""
+    query = urlencode({"client_uuid": client_uuid}) if client_uuid else ""
+    ep = f"/resolutions?{query}" if query else "/resolutions"
+    resp = matias_request(connection, ep, method="GET", token=token, timeout=15)
+    rows = ((resp.get("data") or {}).get("dataRecords") or {}).get("data") or []
+    for item in rows:
+        try:
+            doc_type = int(item.get("type_document_id") or 0)
+        except (TypeError, ValueError):
+            doc_type = 0
+        active = bool(item.get("active"))
+        res_num = str(item.get("resolution_number") or "").strip()
+        if doc_type == target_type_id and active and res_num:
+            return {"resolution_number": res_num, "prefix": str(item.get("prefix") or "").strip()}
+    return {"resolution_number": "", "prefix": ""}
+
+
+def build_note_matias_payload(note: ElectronicNote, *, idempotency_key: str = "", resolution_number: str = "") -> dict:
     """Construye el JSON oficial MATIAS UBL 2.1 para Nota Crédito (5 / 91) o Nota Débito (4 / 92)."""
     matias_money = build_stored_matias_money(note)
     type_document_id = 5 if note.note_type == ElectronicNote.TYPE_CREDIT else 4
@@ -487,6 +525,8 @@ def build_note_matias_payload(note: ElectronicNote, *, idempotency_key: str = ""
         "lines": matias_money["lines"],
         "legal_monetary_totals": matias_money["legal_monetary_totals"],
     }
+    if resolution_number:
+        payload["resolution_number"] = str(resolution_number)
     if note.prefix:
         payload["prefix"] = note.prefix
     if note.number:
