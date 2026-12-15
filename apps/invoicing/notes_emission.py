@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from urllib.parse import urlencode
 import uuid
 
 from django.conf import settings
@@ -10,11 +11,10 @@ from django.db.models import F
 from django.utils import timezone
 
 from apps.billing.models import DocumentUsageRecord, SubscriptionModuleBalance
-from apps.dian.matias_service import decrypt_secret
+from apps.dian.matias_service import decrypt_secret, matias_request
 from apps.inventory import stock_services
 from apps.inventory.models import StockMovement
 
-from .documents import _raw_request
 from .emission import (
     _active_balance,
     _connection,
@@ -250,14 +250,26 @@ def process_note_attempt(attempt_id, actor=None):
     endpoint = f"{base_path}/{note.matias_uuid}" if is_retry_patch else base_path
     method = "PATCH" if is_retry_patch else "POST"
 
-    res = _raw_request(
-        connection,
-        endpoint,
-        method=method,
-        payload=attempt.request_payload,
-        token=token,
-        client_uuid=client_uuid,
-    )
+    query = urlencode({"client_uuid": client_uuid}) if client_uuid else ""
+    full_endpoint = f"{endpoint}?{query}" if query else endpoint
+
+    try:
+        res = matias_request(
+            connection,
+            full_endpoint,
+            method=method,
+            token=token,
+            payload=attempt.request_payload,
+            timeout=25,
+        )
+    except Exception:
+        res = {
+            "ok": False,
+            "status_code": 0,
+            "error_type": "EXCEPTION",
+            "data": {},
+            "error": "Fallo de comunicación con el proveedor.",
+        }
     status_code = int(res.get("status_code") or 0)
     data = res.get("data") if isinstance(res.get("data"), dict) else {}
 
@@ -327,12 +339,15 @@ def reconcile_note_attempt(attempt_id, actor=None):
     token = decrypt_secret(connection.encrypted_access_token)
     client_uuid = (link.matias_client_uuid if link else "") or ""
 
+    query = urlencode({"client_uuid": client_uuid}) if client_uuid else ""
     if note.zip_key or attempt.zip_key:
         track = note.zip_key or attempt.zip_key
-        res = _raw_request(connection, f"/status/zip/{track}", method="POST", token=token, client_uuid=client_uuid)
+        ep = f"/status/zip/{track}"
+        res = matias_request(connection, f"{ep}?{query}" if query else ep, method="POST", token=token, timeout=20)
     else:
         lookup = note.matias_uuid or attempt.matias_uuid or str(attempt.idempotency_key)
-        res = _raw_request(connection, f"/documents/{lookup}", method="GET", token=token, client_uuid=client_uuid)
+        ep = f"/documents/{lookup}"
+        res = matias_request(connection, f"{ep}?{query}" if query else ep, method="GET", token=token, timeout=20)
 
     data = res.get("data") if isinstance(res.get("data"), dict) else {}
     classification, _code, parsed = _response_classification(res)

@@ -2,15 +2,15 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from urllib.parse import urlencode
 import uuid
 
 from django.db import transaction
 from django.utils import timezone
 
-from apps.dian.matias_service import decrypt_secret
+from apps.dian.matias_service import decrypt_secret, matias_request
 from apps.inventory.models import StorageLocation
 
-from .documents import _raw_request
 from .emission import _connection
 from .fiscal import _build_customer
 from .models import (
@@ -69,7 +69,9 @@ def get_note_catalogs(company) -> dict:
         if connection and connection.enabled:
             token = decrypt_secret(connection.encrypted_access_token)
             client_uuid = (link.matias_client_uuid if link else "") or ""
-            corr = _raw_request(connection, "/correction-notes", method="GET", token=token, client_uuid=client_uuid)
+            query = urlencode({"client_uuid": client_uuid}) if client_uuid else ""
+            corr_ep = f"/correction-notes?{query}" if query else "/correction-notes"
+            corr = matias_request(connection, corr_ep, method="GET", token=token, timeout=10)
             if corr.get("ok") and isinstance(corr.get("data"), dict):
                 rows = corr["data"].get("data") or corr["data"].get("correction_notes") or []
                 if isinstance(rows, list) and rows:
@@ -203,6 +205,8 @@ def invoice_adjustment_summary(invoice: SalesInvoice) -> dict:
     return {
         "invoice_id": str(invoice.id),
         "fiscal_number": invoice.fiscal_number or invoice.display_number,
+        "warehouse_id": str(invoice.warehouse_id) if invoice.warehouse_id else None,
+        "location_id": str(invoice.location_id) if invoice.location_id else None,
         "original_total": f"{original_total:.2f}",
         "validated_credit_total": f"{validated_credit:.2f}",
         "inflight_credit_total": f"{inflight_credit:.2f}",
