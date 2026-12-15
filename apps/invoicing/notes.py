@@ -286,6 +286,19 @@ def save_note_draft(*, company, invoice: SalesInvoice, data: dict, instance: Ele
 
         summary = invoice_adjustment_summary(locked_invoice)
         if note_type == ElectronicNote.TYPE_CREDIT and adjustment_kind == ElectronicNote.ADJUSTMENT_FULL_CANCELLATION:
+            from apps.radian.models import RadianEvent
+
+            if RadianEvent.objects.filter(
+                document__sales_invoice=locked_invoice,
+                event_code__in=[RadianEvent.CODE_033, RadianEvent.CODE_034],
+                status=RadianEvent.STATUS_ACCEPTED,
+            ).exists():
+                raise NoteError(
+                    "Esta factura cuenta con aceptación RADIAN (033/034) y constituye título valor irrevocable; "
+                    "no puede anularse totalmente mediante nota crédito.",
+                    code="radian_accepted_cancellation_blocked",
+                    status_code=409,
+                )
             if not summary["can_full_cancel"]:
                 raise NoteError(
                     "Esta factura ya tiene notas crédito/débito previas; realiza una nota parcial sobre el saldo disponible.",

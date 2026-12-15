@@ -912,10 +912,12 @@ class ContingencyQueueItem(models.Model):
     KIND_INVOICE = "invoice"
     KIND_CREDIT_NOTE = "credit_note"
     KIND_DEBIT_NOTE = "debit_note"
+    KIND_RADIAN = "radian"
     KIND_CHOICES = [
         (KIND_INVOICE, "Factura electrónica"),
         (KIND_CREDIT_NOTE, "Nota crédito"),
         (KIND_DEBIT_NOTE, "Nota débito"),
+        (KIND_RADIAN, "RADIAN"),
     ]
 
     STATUS_PENDING_RECONCILIATION = "pending_reconciliation"
@@ -1183,11 +1185,20 @@ class FiscalReviewRequest(models.Model):
     queue_item = models.ForeignKey(
         ContingencyQueueItem,
         on_delete=models.CASCADE,
+        null=True,
+        blank=True,
         related_name="review_requests",
     )
     document_kind = models.CharField(max_length=20, choices=ContingencyQueueItem.KIND_CHOICES, default=ContingencyQueueItem.KIND_INVOICE)
     invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, null=True, blank=True, related_name="review_requests")
     note = models.ForeignKey(ElectronicNote, on_delete=models.CASCADE, null=True, blank=True, related_name="review_requests")
+    radian_document = models.ForeignKey(
+        "radian.RadianDocument",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="review_requests",
+    )
     problem_code = models.CharField(max_length=80)
     reason = models.TextField()
     diagnostic_snapshot = models.JSONField(default=dict, blank=True)

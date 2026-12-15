@@ -912,6 +912,8 @@ def _serialize_review_request(req: FiscalReviewRequest) -> dict:
         doc_number = req.invoice.fiscal_number or "Pendiente"
     elif req.note_id and req.note:
         doc_number = req.note.full_number or "Pendiente"
+    elif getattr(req, "radian_document_id", None) and req.radian_document:
+        doc_number = req.radian_document.folio or req.radian_document.cufe_cude[:16]
 
     return {
         "id": str(req.id),
@@ -919,7 +921,7 @@ def _serialize_review_request(req: FiscalReviewRequest) -> dict:
         "company_id": str(req.company_id),
         "company_name": req.company.legal_name if req.company_id and req.company else "",
         "environment": req.environment,
-        "queue_item_id": str(req.queue_item_id),
+        "queue_item_id": str(req.queue_item_id) if req.queue_item_id else None,
         "document_kind": req.document_kind,
         "document_kind_label": req.get_document_kind_display(),
         "document_number": doc_number,

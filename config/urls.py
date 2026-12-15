@@ -30,6 +30,7 @@ urlpatterns = [
     path("api/media/", include("apps.media.urls")),
     path("api/inventory/", include("apps.inventory.urls")),
     path("api/invoicing/", include("apps.invoicing.urls")),
+    path("api/radian/", include("apps.radian.urls")),
     path("api/webhooks/matias/", MatiasWebhookView.as_view(), name="matias-webhook"),
     path("api/webhooks/matias/<uuid:subscription_id>/", MatiasWebhookView.as_view(), name="matias-webhook-scoped"),
     path("api/", include(billing_router.urls)),

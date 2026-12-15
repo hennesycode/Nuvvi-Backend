@@ -35,11 +35,11 @@ class PortalDianOnboardingView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        company, member, _actor = resolve_portal_company(
+        company, _tenant, role = resolve_portal_company(
             request, require_explicit=False, allowed_roles=DIAN_PORTAL_READ_ROLES
         )
         data = evaluate_company_readiness(company)
-        data["can_manage"] = bool(member and member.role in DIAN_PORTAL_WRITE_ROLES) or bool(
+        data["can_manage"] = bool(role in DIAN_PORTAL_WRITE_ROLES) or bool(
             request.user.is_superuser
         )
         return Response(data)

@@ -46,6 +46,7 @@ INSTALLED_APPS = [
     "apps.media",
     "apps.inventory",
     "apps.invoicing",
+    "apps.radian",
     "apps.audit",
     "apps.core",
 ]
@@ -120,6 +121,18 @@ CELERY_BEAT_SCHEDULE = {
     "process-contingency-queue": {
         "task": "invoicing.process_contingency_queue",
         "schedule": 45.0,
+    },
+    "sync-radian-companies": {
+        "task": "apps.radian.tasks.sync_radian_companies",
+        "schedule": 300.0,
+    },
+    "reconcile-radian-events": {
+        "task": "apps.radian.tasks.reconcile_radian_events",
+        "schedule": 120.0,
+    },
+    "refresh-radian-deadlines": {
+        "task": "apps.radian.tasks.refresh_radian_deadlines",
+        "schedule": 600.0,
     },
 }
 MATIAS_WEBHOOK_SECRET = env("MATIAS_WEBHOOK_SECRET", default="")
