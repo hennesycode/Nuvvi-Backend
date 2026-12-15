@@ -12,6 +12,7 @@ from .documents import (
     DocumentError,
     _latest_attempt,
     build_invoice_dian_zip,
+    dian_document_filename,
     latest_document,
     recover_invoice_documents,
 )
@@ -106,7 +107,6 @@ def _collect_invoice_attachments(invoice) -> list[EmailAttachment]:
         xml_doc = xml_doc or latest_document(invoice, InvoiceDocument.TYPE_XML)
 
     storage = get_document_storage()
-    number = (invoice.fiscal_number or invoice.display_number or str(invoice.pk)).strip().replace("/", "-")
     zip_doc = latest_document(invoice, InvoiceDocument.TYPE_ZIP) or build_invoice_dian_zip(invoice)
     if zip_doc and zip_doc.storage_key:
         try:
@@ -116,18 +116,20 @@ def _collect_invoice_attachments(invoice) -> list[EmailAttachment]:
         if zip_bytes:
             return [
                 EmailAttachment(
-                    filename=f"Factura_{number}.zip",
+                    filename=zip_doc.name or dian_document_filename(invoice, InvoiceDocument.TYPE_ZIP),
                     content=zip_bytes,
                     mime_type="application/zip",
                 )
             ]
 
     attachments: list[EmailAttachment] = []
-    candidates = [(pdf_doc, "pdf", f"{number}.pdf")]
+    candidates = [
+        (pdf_doc, "pdf", dian_document_filename(invoice, InvoiceDocument.TYPE_PDF)),
+    ]
     if attached_doc:
-        candidates.append((attached_doc, "zip", f"ad_{number}"))
+        candidates.append((attached_doc, "zip", dian_document_filename(invoice, InvoiceDocument.TYPE_ATTACHED_DOCUMENT)))
     if xml_doc and (not attached_doc or xml_doc.sha256 != attached_doc.sha256):
-        candidates.append((xml_doc, "xml", f"{number}"))
+        candidates.append((xml_doc, "xml", dian_document_filename(invoice, InvoiceDocument.TYPE_XML)))
 
     for doc, fallback_ext, base_name in candidates:
         if not doc or not doc.storage_key:

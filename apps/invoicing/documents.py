@@ -185,16 +185,40 @@ def _latest_attempt(invoice):
     return invoice.emission_attempts.order_by("-attempt_number").first()
 
 
-def _guess_name(document_type, provider_id, content):
+def _dian_document_stem(invoice: SalesInvoice) -> str:
+    """Construye el identificador estándar DIAN: {NIT10}{PT3}{AA2}{Consecutivo8}."""
+    company = getattr(invoice, "company", None)
+    nit_digits = "".join(ch for ch in str(getattr(company, "nit", "") or "") if ch.isdigit())
+    nit10 = nit_digits.zfill(10)[-10:] if nit_digits else "0000000000"
+    pt3 = "000"
+    dt = getattr(invoice, "validated_at", None) or getattr(invoice, "issued_at", None) or timezone.now()
+    aa2 = dt.strftime("%y")
+    raw_number = str(getattr(invoice, "fiscal_number", "") or getattr(invoice, "display_number", "") or "").strip()
+    digits = "".join(ch for ch in raw_number if ch.isdigit())
+    if digits:
+        seq8 = digits.zfill(8)[-8:]
+    else:
+        alnum = "".join(ch for ch in raw_number if ch.isalnum()) or str(invoice.pk).replace("-", "")[:8]
+        seq8 = alnum.zfill(8)[-8:]
+    return f"{nit10}{pt3}{aa2}{seq8}"
+
+
+def dian_document_filename(invoice: SalesInvoice, document_type: str, content: bytes = b"") -> str:
+    """Nombre oficial DIAN para almacenamiento, descarga y empaquetado ZIP."""
+    stem = _dian_document_stem(invoice)
     if document_type == InvoiceDocument.TYPE_PDF:
-        return f"factura-{provider_id or 'documento'}.pdf"
-    if document_type == InvoiceDocument.TYPE_XML or (
-        document_type == InvoiceDocument.TYPE_ATTACHED_DOCUMENT and content.lstrip().startswith(b"<")
-    ):
-        return f"documento-{provider_id or 'fiscal'}.xml"
-    if document_type in (InvoiceDocument.TYPE_ZIP, InvoiceDocument.TYPE_ATTACHED_DOCUMENT):
-        return f"documentos-{provider_id or 'fiscal'}.zip"
-    return f"documento-{provider_id or 'fiscal'}"
+        return f"fv{stem}.pdf"
+    if document_type == InvoiceDocument.TYPE_XML:
+        return f"fv{stem}.xml"
+    if document_type == InvoiceDocument.TYPE_ATTACHED_DOCUMENT:
+        if content and content.lstrip().startswith(b"<"):
+            return f"ad{stem}.xml"
+        if content and content.startswith(b"PK"):
+            return f"ad{stem}.zip"
+        return f"ad{stem}.xml"
+    if document_type == InvoiceDocument.TYPE_ZIP:
+        return f"z{stem}.zip"
+    return f"fv{stem}.bin"
 
 
 def _guess_mime(document_type, content):
@@ -231,7 +255,7 @@ def store_document(invoice, document_type, content, *, name="", mime_type="", pr
         raise DocumentError("El documento excede el tamaño permitido.", code="document_too_large", status_code=413)
     sha256 = hashlib.sha256(content).hexdigest()
     mime_type = mime_type or _guess_mime(document_type, content)
-    name = name or _guess_name(document_type, provider_identifier, content)
+    name = name or dian_document_filename(invoice, document_type, content)
     source = source or _source_for(invoice.environment)
     now = timezone.now()
     with transaction.atomic():
@@ -542,11 +566,15 @@ def build_invoice_dian_zip(invoice: SalesInvoice) -> InvoiceDocument | None:
     if not pdf_bytes:
         return None
 
-    number = (invoice.fiscal_number or invoice.display_number or str(invoice.pk)).strip().replace("/", "-")
+    pdf_name = dian_document_filename(invoice, InvoiceDocument.TYPE_PDF)
+    ad_name = dian_document_filename(invoice, InvoiceDocument.TYPE_ATTACHED_DOCUMENT, b"<")
+    xml_name = dian_document_filename(invoice, InvoiceDocument.TYPE_XML)
+    zip_name = dian_document_filename(invoice, InvoiceDocument.TYPE_ZIP)
+
     buf = io.BytesIO()
     has_xml_entry = False
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(f"Factura_{number}.pdf", pdf_bytes)
+        zf.writestr(pdf_name, pdf_bytes)
         if attached_doc and attached_doc.storage_key:
             try:
                 att_bytes = storage.get(attached_doc.storage_key)
@@ -558,12 +586,13 @@ def build_invoice_dian_zip(invoice: SalesInvoice) -> InvoiceDocument | None:
                         with zipfile.ZipFile(io.BytesIO(att_bytes), "r") as src_zip:
                             for entry in src_zip.namelist():
                                 if entry.lower().endswith(".xml"):
-                                    zf.writestr(entry.split("/")[-1], src_zip.read(entry))
+                                    entry_name = entry.split("/")[-1] or ad_name
+                                    zf.writestr(entry_name, src_zip.read(entry))
                                     has_xml_entry = True
                     except zipfile.BadZipFile:
                         pass
                 elif att_bytes.lstrip().startswith(b"<"):
-                    zf.writestr(f"ad_{number}.xml", att_bytes)
+                    zf.writestr(ad_name, att_bytes)
                     has_xml_entry = True
         if not has_xml_entry and xml_doc and xml_doc.storage_key:
             try:
@@ -571,7 +600,7 @@ def build_invoice_dian_zip(invoice: SalesInvoice) -> InvoiceDocument | None:
             except Exception:  # noqa: BLE001
                 xml_bytes = b""
             if xml_bytes:
-                zf.writestr(f"{number}.xml", xml_bytes)
+                zf.writestr(xml_name, xml_bytes)
                 has_xml_entry = True
 
     if not has_xml_entry:
@@ -581,8 +610,9 @@ def build_invoice_dian_zip(invoice: SalesInvoice) -> InvoiceDocument | None:
         invoice,
         InvoiceDocument.TYPE_ZIP,
         buf.getvalue(),
+        name=zip_name,
         mime_type="application/zip",
-        provider_identifier=f"Factura_{number}.zip",
+        provider_identifier=zip_name,
         source=InvoiceDocument.SOURCE_LOCAL,
     )
     return document

@@ -471,25 +471,31 @@ class EmailDeliveryTests(DocumentPipelineTests):
     def test_dian_zip_packages_nuvvi_pdf_and_attached_xml(self):
         import io
         import zipfile
-        from apps.invoicing.documents import build_invoice_dian_zip
+        from apps.invoicing.documents import build_invoice_dian_zip, dian_document_filename
         from apps.invoicing.notifications import _collect_invoice_attachments
 
         att_buf = io.BytesIO()
         with zipfile.ZipFile(att_buf, "w") as zf:
             zf.writestr("adFEV900.xml", b"<AttachedDocument><ID>FEV900</ID></AttachedDocument>")
 
-        store_document(self.invoice, InvoiceDocument.TYPE_PDF, b"%PDF-1.4 nuvvi", mime_type="application/pdf")
+        pdf_doc, _ = store_document(self.invoice, InvoiceDocument.TYPE_PDF, b"%PDF-1.4 nuvvi", mime_type="application/pdf")
         store_document(self.invoice, InvoiceDocument.TYPE_ATTACHED_DOCUMENT, att_buf.getvalue(), mime_type="application/zip")
+
+        expected_pdf = dian_document_filename(self.invoice, InvoiceDocument.TYPE_PDF)
+        expected_zip = dian_document_filename(self.invoice, InvoiceDocument.TYPE_ZIP)
+        self.assertTrue(expected_pdf.startswith("fv") and expected_pdf.endswith(".pdf"))
+        self.assertTrue(expected_zip.startswith("z") and expected_zip.endswith(".zip"))
+        self.assertEqual(pdf_doc.name, expected_pdf)
 
         zip_doc = build_invoice_dian_zip(self.invoice)
         self.assertIsNotNone(zip_doc)
+        self.assertEqual(zip_doc.name, expected_zip)
         attachments = _collect_invoice_attachments(self.invoice)
         self.assertEqual(len(attachments), 1)
-        expected_num = self.invoice.fiscal_number or self.invoice.display_number
-        self.assertEqual(attachments[0].filename, f"Factura_{expected_num}.zip")
+        self.assertEqual(attachments[0].filename, expected_zip)
         with zipfile.ZipFile(io.BytesIO(attachments[0].content), "r") as zf:
             names = set(zf.namelist())
-        self.assertEqual(names, {f"Factura_{expected_num}.pdf", "adFEV900.xml"})
+        self.assertEqual(names, {expected_pdf, "adFEV900.xml"})
 
     def test_recover_documents_uses_local_nuvvi_pdf_engine(self):
         with patch("apps.invoicing.pdf_renderer.render_invoice_pdf", return_value=(b"%PDF-1.4\nnuvvi", "nuvvi-carta-v1")) as pdf_mock, patch(
