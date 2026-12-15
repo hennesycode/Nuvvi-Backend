@@ -1,9 +1,7 @@
-"""Envío de facturas por correo mediante MATIAS y registro de entregas."""
+"""Envío de facturas por correo propio (Brevo/SMTP) con adjuntos DIAN y registro de entregas."""
 from __future__ import annotations
 
-import json
 import re
-from urllib.parse import quote, urlencode
 
 from django.conf import settings
 from django.db import transaction
@@ -12,11 +10,7 @@ from django.utils import timezone
 from .document_storage import get_document_storage
 from .documents import (
     DocumentError,
-    _context,
-    _json_or_none,
     _latest_attempt,
-    _raw_request,
-    _track_ids,
     latest_document,
     recover_invoice_documents,
 )
@@ -25,7 +19,6 @@ from .email_providers import (
     EmailMessagePayload,
     EmailProviderError,
     get_email_provider,
-    get_email_provider_name,
 )
 from .email_templates import build_invoice_email_content, build_invoice_email_subject
 from .models import InvoiceDocument, InvoiceEmailDelivery, SalesInvoice
@@ -114,10 +107,13 @@ def _collect_invoice_attachments(invoice) -> list[EmailAttachment]:
     storage = get_document_storage()
     number = (invoice.fiscal_number or invoice.display_number or str(invoice.pk)).strip()
     attachments: list[EmailAttachment] = []
-    for doc, fallback_ext in (
-        (pdf_doc, "pdf"),
-        (attached_doc or xml_doc, "zip"),
-    ):
+    candidates = [(pdf_doc, "pdf", f"{number}.pdf")]
+    if attached_doc:
+        candidates.append((attached_doc, "zip", f"ad_{number}"))
+    if xml_doc and (not attached_doc or xml_doc.sha256 != attached_doc.sha256):
+        candidates.append((xml_doc, "xml", f"{number}"))
+
+    for doc, fallback_ext, base_name in candidates:
         if not doc or not doc.storage_key:
             continue
         try:
@@ -133,7 +129,7 @@ def _collect_invoice_attachments(invoice) -> list[EmailAttachment]:
             ext = "zip"
         elif content.startswith(b"%PDF"):
             ext = "pdf"
-        filename = f"{number}.{ext}" if ext == "pdf" else f"ad_{number}.{ext}"
+        filename = base_name if base_name.endswith(f".{ext}") else f"{base_name}.{ext}"
         attachments.append(
             EmailAttachment(
                 filename=filename,
@@ -144,42 +140,7 @@ def _collect_invoice_attachments(invoice) -> list[EmailAttachment]:
     return attachments
 
 
-def _matias_provider_send(invoice, recipients):
-    connection, _link, token = _context(invoice.company)
-    attempt = _latest_attempt(invoice)
-    track_ids = _track_ids(invoice, attempt)
-    if not track_ids:
-        raise DocumentError("La factura no tiene identificador fiscal para enviar.", code="track_id_missing")
-    track_id = track_ids[0]
-    last_error = ""
-    for email in recipients:
-        response = _raw_request(
-            connection,
-            f"/documents/sendmail/{quote(track_id, safe='')}",
-            method="POST",
-            token=token,
-            body=json.dumps({"email": email}),
-        )
-        data = _json_or_none(response) or {}
-        if not response.get("ok"):
-            status_code = response.get("status_code")
-            if status_code in (401, 403):
-                last_error = "MATIAS rechazó las credenciales del ambiente. Revisa la conexión."
-            else:
-                last_error = str(data.get("message") or response.get("error") or f"HTTP {status_code}")[:500]
-            if status_code in (0, 408, 500, 502, 503, 504):
-                return InvoiceEmailDelivery.STATUS_UNCERTAIN, track_id, last_error
-            return InvoiceEmailDelivery.STATUS_FAILED, track_id, last_error
-        if isinstance(data, dict) and data.get("success") is False:
-            last_error = str(data.get("message") or "El proveedor no confirmó el envío.")[:500]
-            return InvoiceEmailDelivery.STATUS_FAILED, track_id, last_error
-    return InvoiceEmailDelivery.STATUS_SENT, track_id, ""
-
-
 def _provider_send(invoice, recipients):
-    if get_email_provider_name() == "matias":
-        return _matias_provider_send(invoice, recipients)
-
     attachments = _collect_invoice_attachments(invoice)
     subject = build_invoice_email_subject(invoice)
     html_body, text_body = build_invoice_email_content(
@@ -209,7 +170,7 @@ def _provider_send(invoice, recipients):
 
 
 def auto_send_invoice_email(invoice, *, actor=None):
-    """Envía automáticamente el correo tras validar si está habilitado y hay correo del cliente."""
+    """Envía automáticamente el correo tras validar cuando PDF y XML/ZIP están listos (una sola vez)."""
     if not getattr(settings, "EMAIL_AUTO_SEND_ON_VALIDATION", False):
         return None
     if invoice.status != SalesInvoice.STATUS_VALIDATED:
@@ -217,11 +178,19 @@ def auto_send_invoice_email(invoice, *, actor=None):
     attempt = _latest_attempt(invoice)
     if attempt and attempt.simulated:
         return None
+    if not latest_document(invoice, InvoiceDocument.TYPE_PDF):
+        return None
+    if not (
+        latest_document(invoice, InvoiceDocument.TYPE_ATTACHED_DOCUMENT)
+        or latest_document(invoice, InvoiceDocument.TYPE_XML)
+    ):
+        return None
     if invoice.email_deliveries.filter(
         status__in=[
             InvoiceEmailDelivery.STATUS_PENDING,
             InvoiceEmailDelivery.STATUS_REQUESTED,
             InvoiceEmailDelivery.STATUS_SENT,
+            InvoiceEmailDelivery.STATUS_UNCERTAIN,
         ]
     ).exists():
         return None
@@ -239,13 +208,17 @@ def auto_send_invoice_email(invoice, *, actor=None):
 
 def send_delivery(delivery_id):
     delivery = InvoiceEmailDelivery.objects.select_related("invoice", "invoice__company").get(pk=delivery_id)
-    if delivery.status in (InvoiceEmailDelivery.STATUS_SENT,):
+    if delivery.status in (
+        InvoiceEmailDelivery.STATUS_SENT,
+        InvoiceEmailDelivery.STATUS_UNCERTAIN,
+        InvoiceEmailDelivery.STATUS_REQUESTED,
+    ):
         return delivery
-    if delivery.status == InvoiceEmailDelivery.STATUS_UNCERTAIN:
-        return delivery
-    InvoiceEmailDelivery.objects.filter(pk=delivery.pk).update(
-        status=InvoiceEmailDelivery.STATUS_REQUESTED, updated_at=timezone.now()
-    )
+    claimed = InvoiceEmailDelivery.objects.filter(
+        pk=delivery.pk, status=InvoiceEmailDelivery.STATUS_PENDING
+    ).update(status=InvoiceEmailDelivery.STATUS_REQUESTED, updated_at=timezone.now())
+    if not claimed:
+        return InvoiceEmailDelivery.objects.get(pk=delivery.pk)
     try:
         status, provider_id, error = _provider_send(delivery.invoice, delivery.recipients or [])
     except Exception as exc:  # noqa: BLE001

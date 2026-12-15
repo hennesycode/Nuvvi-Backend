@@ -316,9 +316,18 @@ def _record_failure(invoice, document_type, error, *, source=""):
         )
 
 
-def _fetch_pdf(connection, token, track_ids, *, regenerate):
+def _with_client_uuid(endpoint: str, client_uuid: str = "") -> str:
+    if not client_uuid:
+        return endpoint
+    sep = "&" if "?" in endpoint else "?"
+    return f"{endpoint}{sep}{urlencode({'client_uuid': client_uuid})}"
+
+
+def _fetch_pdf(connection, token, track_ids, *, regenerate, client_uuid: str = ""):
     for track_id in track_ids:
         params = {"regenerate": 1 if regenerate else 0}
+        if client_uuid:
+            params["client_uuid"] = client_uuid
         response = _raw_request(
             connection,
             f"/documents/pdf/{quote(track_id, safe='')}?{urlencode(params)}",
@@ -344,11 +353,11 @@ def _fetch_pdf(connection, token, track_ids, *, regenerate):
     raise DocumentError("MATIAS no devolvió un PDF utilizable.", code="pdf_unavailable", status_code=502)
 
 
-def _fetch_xml(connection, token, track_ids):
+def _fetch_xml(connection, token, track_ids, *, client_uuid: str = ""):
     for track_id in track_ids:
         response = _raw_request(
             connection,
-            f"/documents/xml/{quote(track_id, safe='')}",
+            _with_client_uuid(f"/documents/xml/{quote(track_id, safe='')}", client_uuid),
             method="GET",
             token=token,
             accept="application/xml, text/xml, */*",
@@ -370,14 +379,31 @@ def _fetch_xml(connection, token, track_ids):
                 decoded = base64.b64decode(encoded, validate=False)
                 if decoded.lstrip().startswith(b"<"):
                     return decoded, track_id, "application/xml"
+        # Respaldo oficial MATIAS: GET /documents/{uuid} (XmlBase64Bytes) o /documents/{uuid}/files
+        doc_resp = _raw_request(
+            connection,
+            _with_client_uuid(f"/documents/{quote(track_id, safe='')}", client_uuid),
+            method="GET",
+            token=token,
+        )
+        doc_data = _json_or_none(doc_resp)
+        if isinstance(doc_data, dict):
+            xml_b64 = doc_data.get("XmlBase64Bytes") or (doc_data.get("data") or {}).get("XmlBase64Bytes") if isinstance(doc_data.get("data"), dict) else doc_data.get("XmlBase64Bytes")
+            if isinstance(xml_b64, str) and len(xml_b64) > 20:
+                try:
+                    decoded = base64.b64decode(xml_b64, validate=False)
+                    if decoded.lstrip().startswith(b"<"):
+                        return decoded, track_id, "application/xml"
+                except Exception:
+                    pass
     raise DocumentError("El XML no está disponible (puede requerir un plan pago).", code="xml_unavailable", status_code=502)
 
 
-def _fetch_attached(connection, token, track_ids):
+def _fetch_attached(connection, token, track_ids, *, client_uuid: str = ""):
     for track_id in track_ids:
         response = _raw_request(
             connection,
-            f"/documents/attached/{quote(track_id, safe='')}",
+            _with_client_uuid(f"/documents/attached/{quote(track_id, safe='')}", client_uuid),
             method="POST",
             token=token,
             accept="application/json, application/zip, application/octet-stream, */*",
@@ -400,6 +426,22 @@ def _fetch_attached(connection, token, track_ids):
                 decoded = base64.b64decode(encoded, validate=False)
                 mime = "application/xml" if decoded.lstrip().startswith(b"<") else "application/zip"
                 return decoded, track_id, mime
+        # Respaldo oficial MATIAS: GET /documents/{uuid}/files
+        files_resp = _raw_request(
+            connection,
+            _with_client_uuid(f"/documents/{quote(track_id, safe='')}/files", client_uuid),
+            method="GET",
+            token=token,
+        )
+        files_data = _json_or_none(files_resp)
+        if files_data:
+            path = _find_string(files_data, {"zip_url", "attached_url", "url", "path", "file"})
+            if path:
+                if path.startswith("/"):
+                    path = urljoin(connection.base_url + "/", path.lstrip("/"))
+                downloaded, _ = _download_external(path, connection, token)
+                mime = "application/xml" if downloaded.lstrip().startswith(b"<") else "application/zip"
+                return downloaded, track_id, mime
     raise DocumentError("MATIAS no devolvió adjuntos utilizables.", code="attached_unavailable", status_code=502)
 
 
@@ -415,10 +457,16 @@ def recover_invoice_documents(invoice, *, actor=None, regenerate=False):
             "documents": list(invoice.documents.values("id", "document_type", "status", "size_bytes", "sha256")),
             "message": "Documento simulado: no existen archivos fiscales reales para recuperar.",
         }
-    connection, _link, token = _context(invoice.company)
+    connection, link, token = _context(invoice.company)
+    client_uuid = str(getattr(link, "matias_client_uuid", "") or "")
     track_ids = _track_ids(invoice, attempt)
     if not track_ids:
         raise DocumentError("La factura no tiene identificador fiscal para recuperar documentos.", code="track_id_missing")
+    if not invoice.cufe and attempt and isinstance(attempt.response_summary, dict):
+        summary_cufe = str(attempt.response_summary.get("XmlDocumentKey") or "").strip()
+        if summary_cufe:
+            SalesInvoice.objects.filter(pk=invoice.pk).update(cufe=summary_cufe)
+            invoice.cufe = summary_cufe
     source = _source_for(invoice.environment)
     own_pdf = bool(getattr(settings, "NUVVI_PDF_ENGINE_ENABLED", True))
     results = []
@@ -445,11 +493,11 @@ def recover_invoice_documents(invoice, *, actor=None, regenerate=False):
             results.append({"type": InvoiceDocument.TYPE_PDF, "status": "failed", "error": str(exc)[:200]})
 
     fetchers = [
-        (InvoiceDocument.TYPE_XML, lambda: _fetch_xml(connection, token, track_ids)),
-        (InvoiceDocument.TYPE_ATTACHED_DOCUMENT, lambda: _fetch_attached(connection, token, track_ids)),
+        (InvoiceDocument.TYPE_XML, lambda: _fetch_xml(connection, token, track_ids, client_uuid=client_uuid)),
+        (InvoiceDocument.TYPE_ATTACHED_DOCUMENT, lambda: _fetch_attached(connection, token, track_ids, client_uuid=client_uuid)),
     ]
     if not own_pdf:
-        fetchers.insert(0, (InvoiceDocument.TYPE_PDF, lambda: _fetch_pdf(connection, token, track_ids, regenerate=regenerate)))
+        fetchers.insert(0, (InvoiceDocument.TYPE_PDF, lambda: _fetch_pdf(connection, token, track_ids, regenerate=regenerate, client_uuid=client_uuid)))
 
     for document_type, fetcher in fetchers:
         try:

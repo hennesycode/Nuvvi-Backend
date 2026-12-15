@@ -529,6 +529,8 @@ class InvoiceDetailView(InvoicePortalMixin, APIView):
         invoice = get_object_or_404(SalesInvoice, company=company, pk=invoice_id)
         payload = SalesInvoiceSerializer(invoice).data
         attempt = invoice.emission_attempts.order_by("-attempt_number").first()
+        if not payload.get("cufe") and attempt and isinstance(attempt.response_summary, dict):
+            payload["cufe"] = str(attempt.response_summary.get("XmlDocumentKey") or "")
         payload["documents"] = document_availability(invoice)
         payload["deliveries"] = serialize_deliveries(invoice)
         payload["activity"] = _invoice_activity(invoice)
