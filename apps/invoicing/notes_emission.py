@@ -377,6 +377,17 @@ def start_note_emission(note: ElectronicNote, *, actor=None, simulate: bool = Fa
             code="emission_disabled",
             status_code=403,
         )
+    if not simulate and note.company.environment == "production":
+        from apps.companies.dian_onboarding import evaluate_company_readiness
+
+        readiness = evaluate_company_readiness(note.company)
+        if not readiness["production_ready"]:
+            raise FiscalError(
+                "La empresa aún no está habilitada para emitir en producción: "
+                + (" ".join(readiness["missing_requirements"][:2]) or "Completa la habilitación DIAN."),
+                code="production_not_authorized",
+                status_code=403,
+            )
     res_info = {"resolution_number": "", "prefix": ""}
     if not simulate:
         res_info = resolve_note_resolution(note.company, note.note_type)

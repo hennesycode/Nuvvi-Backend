@@ -281,6 +281,18 @@ class ElectronicNoteViewSet(InvoicePortalMixin, viewsets.ViewSet):
     def destroy(self, request, pk=None):
         company, _member, _actor = resolve_portal_company(self.request, require_explicit=True, allowed_roles=INVOICE_WRITE_ROLES)
         note = get_object_or_404(ElectronicNote, company=company, pk=pk)
+        has_inflight_or_uncertain = note.emission_attempts.filter(
+            status__in=(
+                ElectronicNoteEmissionAttempt.STATUS_QUEUED,
+                ElectronicNoteEmissionAttempt.STATUS_SENDING,
+                ElectronicNoteEmissionAttempt.STATUS_UNCERTAIN,
+            )
+        ).exists()
+        has_remote_identifier = any(
+            isinstance(att.response_summary, dict)
+            and any(k in att.response_summary for k in ("uuid", "XmlDocumentKey", "ZipKey", "response"))
+            for att in note.emission_attempts.all()
+        )
         deletable_unregistered = (
             note.status in (ElectronicNote.STATUS_DRAFT, ElectronicNote.STATUS_REJECTED)
             and not note.matias_uuid
@@ -288,10 +300,12 @@ class ElectronicNoteViewSet(InvoicePortalMixin, viewsets.ViewSet):
             and not note.fiscal_number
             and note.quota_state != ElectronicNote.QUOTA_CONSUMED
             and note.inventory_state != ElectronicNote.INVENTORY_CONFIRMED
+            and not has_inflight_or_uncertain
+            and not has_remote_identifier
         )
         if not deletable_unregistered:
             return Response(
-                {"detail": "Solo se pueden eliminar notas en borrador o rechazadas que no hayan sido registradas en MATIAS/DIAN."},
+                {"detail": "Solo se pueden eliminar notas sin registro remoto, sin intentos en curso o inciertos, y sin consumo de cupo o inventario."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         from .notes_emission import release_note_quota

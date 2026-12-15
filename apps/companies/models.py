@@ -1,5 +1,6 @@
 import uuid
 
+from django.conf import settings
 from django.db import models
 
 
@@ -162,3 +163,119 @@ class CompanySyncAttempt(models.Model):
 
     def __str__(self):
         return f"{self.operation} {self.http_status or '-'}"
+
+
+class CompanyDianProfile(models.Model):
+    """Estado de incorporación, software DIAN, certificado, habilitación y gate comercial por empresa."""
+
+    STAGE_PENDING_CONFIG = "pending_config"
+    STAGE_CONFIGURED = "configured"
+    STAGE_READY_FOR_TEST = "ready_for_test"
+    STAGE_TESTING = "testing"
+    STAGE_REQUIRES_ATTENTION = "requires_attention"
+    STAGE_HABILITATED = "habilitated"
+    STAGE_FAILED = "failed"
+    STAGE_UNCERTAIN = "uncertain"
+    STAGE_CHOICES = [
+        (STAGE_PENDING_CONFIG, "Pendiente de configuración"),
+        (STAGE_CONFIGURED, "Configurado"),
+        (STAGE_READY_FOR_TEST, "Listo para iniciar"),
+        (STAGE_TESTING, "En proceso"),
+        (STAGE_REQUIRES_ATTENTION, "Requiere atención"),
+        (STAGE_HABILITATED, "Finalizado correctamente"),
+        (STAGE_FAILED, "Fallido"),
+        (STAGE_UNCERTAIN, "Estado incierto"),
+    ]
+
+    DIAN_ENV_SIMULATED = "simulated"
+    DIAN_ENV_SANDBOX = "sandbox"
+    DIAN_ENV_HABILITACION = "dian_habilitacion"
+    DIAN_ENV_PRODUCCION = "dian_produccion"
+    DIAN_ENV_CHOICES = [
+        (DIAN_ENV_SIMULATED, "Simulador local"),
+        (DIAN_ENV_SANDBOX, "MATIAS Sandbox"),
+        (DIAN_ENV_HABILITACION, "MATIAS Producción · DIAN Habilitación"),
+        (DIAN_ENV_PRODUCCION, "MATIAS Producción · DIAN Producción"),
+    ]
+
+    CERT_MISSING = "missing"
+    CERT_ACTIVE = "active"
+    CERT_EXPIRING_SOON = "expiring_soon"
+    CERT_EXPIRED = "expired"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.OneToOneField(Company, on_delete=models.CASCADE, related_name="dian_profile")
+    onboarding_stage = models.CharField(max_length=32, choices=STAGE_CHOICES, default=STAGE_PENDING_CONFIG)
+    dian_environment = models.CharField(max_length=32, choices=DIAN_ENV_CHOICES, default=DIAN_ENV_SANDBOX)
+
+    software_id = models.CharField(max_length=64, blank=True, default="")
+    software_identification = models.CharField(max_length=120, blank=True, default="")
+    software_pin_encrypted = models.TextField(blank=True, default="")
+    testset_id = models.CharField(max_length=120, blank=True, default="")
+    technical_key = models.CharField(max_length=160, blank=True, default="")
+    integration_type = models.CharField(max_length=40, default="software_propio")
+    software_type_id = models.PositiveIntegerField(default=1)
+    software_environment_id = models.PositiveIntegerField(default=2)
+
+    certificate_id = models.CharField(max_length=64, blank=True, default="")
+    certificate_status = models.CharField(max_length=24, default=CERT_MISSING)
+    certificate_expires_at = models.DateTimeField(null=True, blank=True)
+    certificate_days_remaining = models.IntegerField(null=True, blank=True)
+    certificate_is_test = models.BooleanField(default=False)
+
+    active_test_process_id = models.CharField(max_length=120, blank=True, default="")
+    last_test_status = models.CharField(max_length=32, blank=True, default="")
+    last_test_summary = models.JSONField(default=dict, blank=True)
+    habilitated_at = models.DateTimeField(null=True, blank=True)
+
+    commercial_production_authorized = models.BooleanField(default=False)
+    commercial_authorized_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    commercial_authorized_at = models.DateTimeField(null=True, blank=True)
+
+    last_synced_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "company_dian_profiles"
+
+    def __str__(self):
+        return f"DIAN {self.company.legal_name} ({self.onboarding_stage})"
+
+
+class DianHabilitationAttempt(models.Model):
+    """Historial auditable de procesos de habilitación automática DIAN vía MATIAS."""
+
+    STATUS_INITIATED = "initiated"
+    STATUS_RUNNING = "running"
+    STATUS_FINISHED = "finished"
+    STATUS_FAILED = "failed"
+    STATUS_UNCERTAIN = "uncertain"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="dian_habilitation_attempts")
+    environment = models.CharField(max_length=20, default="sandbox")
+    software_id = models.CharField(max_length=64)
+    testset_id = models.CharField(max_length=120, blank=True, default="")
+    provider_process_id = models.CharField(max_length=120, blank=True, default="")
+    status = models.CharField(max_length=24, default=STATUS_INITIATED)
+    resulting_environment_id = models.IntegerField(null=True, blank=True)
+    documents_summary = models.JSONField(default=dict, blank=True)
+    response_summary = models.JSONField(default=dict, blank=True)
+    error_message = models.TextField(blank=True, default="")
+    initiated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "company_dian_habilitation_attempts"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Habilitacion {self.company_id} · {self.software_id} · {self.status}"

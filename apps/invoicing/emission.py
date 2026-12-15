@@ -521,6 +521,17 @@ def start_emission(invoice, preparation, *, actor=None, simulate=False, simulati
             raise EmissionError("La simulación local no está habilitada.", code="simulation_disabled")
         if simulation_scenario not in ("success", "rejected", "uncertain"):
             raise EmissionError("Escenario de simulación inválido.", code="simulation_invalid")
+    if not simulate and invoice.company.environment == "production":
+        from apps.companies.dian_onboarding import evaluate_company_readiness
+
+        readiness = evaluate_company_readiness(invoice.company)
+        if not readiness["production_ready"]:
+            raise EmissionError(
+                "La empresa aún no está habilitada para emitir en producción: "
+                + (" ".join(readiness["missing_requirements"][:2]) or "Completa la habilitación DIAN."),
+                code="production_not_authorized",
+                status_code=403,
+            )
     if invoice.status not in (SalesInvoice.STATUS_DRAFT, SalesInvoice.STATUS_PREPARED, SalesInvoice.STATUS_REJECTED):
         raise EmissionError("La factura no está en un estado emisible.", code="invalid_state")
     if preparation.status != InvoiceFiscalPreparation.STATUS_PREPARED or preparation.invoice_version != invoice.version:
