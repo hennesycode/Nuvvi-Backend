@@ -413,6 +413,9 @@ class RadianModuleTestCase(TestCase):
         self.assertFalse(boot["ready_for_events"])
 
     def test_credit_note_full_cancellation_blocked_after_radian_033_and_issued_sync(self):
+        from apps.invoicing.fiscal import FiscalError
+        from apps.invoicing.notes_emission import start_note_emission
+
         inv = SalesInvoice.objects.create(
             company=self.company,
             environment="sandbox",
@@ -426,6 +429,16 @@ class RadianModuleTestCase(TestCase):
             tax_total=Decimal("19000.00"),
             total=Decimal("119000.00"),
         )
+        # Nota histórica validada antes de aceptación RADIAN permanece intacta y consultable
+        hist_note = save_note_draft(
+            company=self.company,
+            invoice=inv,
+            data={
+                "note_type": ElectronicNote.TYPE_CREDIT,
+                "adjustment_kind": ElectronicNote.ADJUSTMENT_DISCOUNT,
+                "lines": [{"description": "Descuento previo", "quantity": 1, "unit_price": 10000}],
+            },
+        )
         synced = sync_issued_credit_invoices(self.company)
         self.assertEqual(len(synced), 1)
         RadianEvent.objects.create(
@@ -435,14 +448,26 @@ class RadianModuleTestCase(TestCase):
             event_code=RadianEvent.CODE_033,
             status=RadianEvent.STATUS_ACCEPTED,
         )
-        with self.assertRaises(NoteError) as ctx:
-            save_note_draft(
-                company=self.company,
-                invoice=inv,
-                data={
-                    "note_type": ElectronicNote.TYPE_CREDIT,
-                    "adjustment_kind": ElectronicNote.ADJUSTMENT_FULL_CANCELLATION,
-                    "lines": [{"description": "Item", "quantity": 1, "unit_price": 100000}],
-                },
-            )
-        self.assertEqual(ctx.exception.code, "radian_accepted_cancellation_blocked")
+        # Todas las variantes asociadas (anulación, parcial/devolución, ajuste y nota débito) se bloquean
+        for ntype, akind in (
+            (ElectronicNote.TYPE_CREDIT, ElectronicNote.ADJUSTMENT_FULL_CANCELLATION),
+            (ElectronicNote.TYPE_CREDIT, ElectronicNote.ADJUSTMENT_RETURN),
+            (ElectronicNote.TYPE_CREDIT, ElectronicNote.ADJUSTMENT_PRICE_ADJUSTMENT),
+            (ElectronicNote.TYPE_DEBIT, ElectronicNote.ADJUSTMENT_DEBIT_VALUE),
+        ):
+            with self.assertRaises(NoteError) as ctx:
+                save_note_draft(
+                    company=self.company,
+                    invoice=inv,
+                    data={
+                        "note_type": ntype,
+                        "adjustment_kind": akind,
+                        "lines": [{"description": "Item", "quantity": 1, "unit_price": 10000}],
+                    },
+                )
+            self.assertEqual(ctx.exception.code, "radian_accepted_note_blocked")
+
+        # La emisión efectiva de una nota borrador previa también se bloquea al detectar 033/034
+        with self.assertRaises(FiscalError) as fctx:
+            start_note_emission(hist_note, actor=self.user, simulate=True)
+        self.assertEqual(fctx.exception.code, "radian_accepted_note_blocked")

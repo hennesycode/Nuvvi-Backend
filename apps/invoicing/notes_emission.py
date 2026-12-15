@@ -24,7 +24,7 @@ from .emission import (
 )
 from .fiscal import FiscalError
 from .models import ElectronicNote, ElectronicNoteEmissionAttempt
-from .notes import build_note_matias_payload, resolve_note_resolution
+from .notes import NoteError, assert_invoice_allows_electronic_note, build_note_matias_payload, resolve_note_resolution
 from .notes_documents import auto_send_note_email, recover_note_documents
 
 
@@ -407,6 +407,17 @@ def reconcile_note_attempt(attempt_id, actor=None):
 
 
 def start_note_emission(note: ElectronicNote, *, actor=None, simulate: bool = False):
+    try:
+        if note.source_invoice_id:
+            assert_invoice_allows_electronic_note(
+                note.source_invoice,
+                note_type=note.note_type,
+                adjustment_kind=note.adjustment_kind,
+                refresh_remote=not simulate,
+            )
+    except NoteError as exc:
+        raise FiscalError(str(exc), code=exc.code, status_code=exc.status_code) from exc
+
     if not simulate and not emission_enabled_for(note.company):
         raise FiscalError(
             "La emisión electrónica en este ambiente está deshabilitada en la configuración del servidor.",

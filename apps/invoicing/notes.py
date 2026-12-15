@@ -238,6 +238,83 @@ def _compute_note_money(lines_data: list[dict]) -> dict:
     )
 
 
+def assert_invoice_allows_electronic_note(
+    invoice: SalesInvoice,
+    *,
+    note_type: str = "",
+    adjustment_kind: str = "",
+    refresh_remote: bool = False,
+) -> None:
+    """Bloquea notas crédito/débito asociadas por CUFE a facturas aceptadas en RADIAN (033/034).
+
+    Fundamento: Decreto 1074 de 2015 art. 2.2.2.53.4 par. 3, Conceptos DIAN 4716/2023,
+    8632/2025 y 11867/2025. No altera notas históricas ya validadas.
+    """
+    from django.db.models import Q
+    from apps.radian.models import RadianDocument, RadianEvent
+
+    cufe = str(invoice.cufe or "").strip().lower()
+    if refresh_remote and cufe:
+        try:
+            from apps.radian.services.matias_client import call_matias_radian
+            from apps.radian.services.synchronization import MATIAS_EVENT_TYPE_TO_CODE
+
+            res = call_matias_radian(invoice.company, f"/events/status/{cufe}", method="GET", timeout=10)
+            resp_dian = (res.get("data") or {}).get("ResponseDian") or {}
+            events_raw = resp_dian.get("events") if isinstance(resp_dian, dict) else None
+            if isinstance(events_raw, list):
+                doc = RadianDocument.objects.filter(
+                    company=invoice.company,
+                    environment=invoice.environment,
+                    cufe_cude=cufe,
+                ).first()
+                for ev in events_raw:
+                    if not isinstance(ev, dict):
+                        continue
+                    code = MATIAS_EVENT_TYPE_TO_CODE.get(ev.get("code") or ev.get("type_event_id"))
+                    st = str(ev.get("document_status") or "").upper()
+                    if doc and code in {RadianEvent.CODE_033, RadianEvent.CODE_034} and st == RadianEvent.STATUS_ACCEPTED:
+                        RadianEvent.objects.update_or_create(
+                            document=doc,
+                            event_code=code,
+                            defaults={
+                                "company": invoice.company,
+                                "environment": invoice.environment,
+                                "status": RadianEvent.STATUS_ACCEPTED,
+                            },
+                        )
+        except Exception:
+            # Si MATIAS no responde en consulta previa, prevalece la verificación local sin inventar estados.
+            pass
+
+    accepted_filter = Q(document__sales_invoice=invoice)
+    if cufe:
+        accepted_filter |= Q(
+            document__company=invoice.company,
+            document__environment=invoice.environment,
+            document__cufe_cude=cufe,
+        )
+
+    accepted_event = (
+        RadianEvent.objects.filter(
+            accepted_filter,
+            event_code__in=[RadianEvent.CODE_033, RadianEvent.CODE_034],
+            status=RadianEvent.STATUS_ACCEPTED,
+        )
+        .values_list("event_code", flat=True)
+        .first()
+    )
+    if accepted_event:
+        raise NoteError(
+            f"La factura {invoice.fiscal_number or cufe[:12]} cuenta con evento RADIAN {accepted_event} "
+            "aceptado como título valor irrevocable (Decreto 1074 de 2015 art. 2.2.2.53.4 par. 3; "
+            "Conceptos DIAN 8632 y 11867 de 2025). No es procedente emitir notas crédito "
+            "(anulación, devolución o ajuste) ni notas débito asociadas a su CUFE.",
+            code="radian_accepted_note_blocked",
+            status_code=409,
+        )
+
+
 def save_note_draft(*, company, invoice: SalesInvoice, data: dict, instance: ElectronicNote | None = None, actor=None) -> ElectronicNote:
     """Crea o actualiza un borrador de Nota Crédito o Débito validando saldos e historial de la factura."""
     if invoice.company_id != company.id or invoice.environment != company.environment:
@@ -284,21 +361,14 @@ def save_note_draft(*, company, invoice: SalesInvoice, data: dict, instance: Ele
         else:
             locked_note = None
 
+        assert_invoice_allows_electronic_note(
+            locked_invoice,
+            note_type=note_type,
+            adjustment_kind=adjustment_kind,
+            refresh_remote=False,
+        )
         summary = invoice_adjustment_summary(locked_invoice)
         if note_type == ElectronicNote.TYPE_CREDIT and adjustment_kind == ElectronicNote.ADJUSTMENT_FULL_CANCELLATION:
-            from apps.radian.models import RadianEvent
-
-            if RadianEvent.objects.filter(
-                document__sales_invoice=locked_invoice,
-                event_code__in=[RadianEvent.CODE_033, RadianEvent.CODE_034],
-                status=RadianEvent.STATUS_ACCEPTED,
-            ).exists():
-                raise NoteError(
-                    "Esta factura cuenta con aceptación RADIAN (033/034) y constituye título valor irrevocable; "
-                    "no puede anularse totalmente mediante nota crédito.",
-                    code="radian_accepted_cancellation_blocked",
-                    status_code=409,
-                )
             if not summary["can_full_cancel"]:
                 raise NoteError(
                     "Esta factura ya tiene notas crédito/débito previas; realiza una nota parcial sobre el saldo disponible.",
@@ -505,6 +575,13 @@ def resolve_note_resolution(company, note_type: str) -> dict:
 
 def build_note_matias_payload(note: ElectronicNote, *, idempotency_key: str = "", resolution_number: str = "") -> dict:
     """Construye el JSON oficial MATIAS UBL 2.1 para Nota Crédito (5 / 91) o Nota Débito (4 / 92)."""
+    if note.source_invoice_id:
+        assert_invoice_allows_electronic_note(
+            note.source_invoice,
+            note_type=note.note_type,
+            adjustment_kind=note.adjustment_kind,
+            refresh_remote=False,
+        )
     matias_money = build_stored_matias_money(note)
     type_document_id = 5 if note.note_type == ElectronicNote.TYPE_CREDIT else 4
     default_op = 12 if note.note_type == ElectronicNote.TYPE_CREDIT else 14
