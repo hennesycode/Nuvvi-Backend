@@ -1,10 +1,17 @@
 name: nuvvi
 
+x-default-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   mysql:
     image: mysql:8.4.13
     container_name: nuvvi-mysql
     restart: unless-stopped
+    logging: *default-logging
     environment:
       MYSQL_DATABASE: ${MYSQL_DATABASE:-nuvvi_dev}
       MYSQL_USER: ${MYSQL_USER:-nuvvi}
@@ -26,6 +33,7 @@ services:
     image: redis:7-alpine
     container_name: nuvvi-redis
     restart: unless-stopped
+    logging: *default-logging
     volumes:
       - nuvvi_redis_data:/data
     networks:
@@ -36,6 +44,7 @@ services:
       context: .
     container_name: nuvvi-backend
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - .env
     environment:
@@ -63,6 +72,7 @@ services:
       context: .
     container_name: nuvvi-worker
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - .env
     environment:
@@ -90,6 +100,7 @@ services:
       context: .
     container_name: nuvvi-beat
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - .env
     environment:
@@ -114,6 +125,7 @@ services:
     image: node:20-alpine
     container_name: nuvvi-frontend
     restart: unless-stopped
+    logging: *default-logging
     working_dir: /app
     environment:
       VITE_API_BASE_URL: http://localhost:8003

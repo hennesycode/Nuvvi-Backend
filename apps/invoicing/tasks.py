@@ -119,3 +119,64 @@ def recover_emissions():
         "stale_sending": len(stale_sending),
         "uncertain": len(uncertain),
     }
+
+
+@shared_task(name="invoicing.monitor_fiscal_health")
+def monitor_fiscal_health_task():
+    from .contingency_monitor import FiscalHealthMonitor
+
+    results = {}
+    for env_name in ("sandbox", "production"):
+        results[env_name] = FiscalHealthMonitor.check_matias_connectivity(env_name)
+    return results
+
+
+@shared_task(name="invoicing.process_contingency_queue")
+def process_contingency_queue_task(batch_size: int = 20, environment: str | None = None):
+    from datetime import timedelta
+    from django.utils import timezone
+    from .contingency_queue import AutomaticTransmissionQueue
+    from .models import MatiasWebhookEvent
+    from .views_contingency import MatiasWebhookView
+
+    stats = AutomaticTransmissionQueue.process_due_items(
+        batch_size=batch_size,
+        environment=environment,
+        worker_id="celery-contingency",
+    )
+
+    # Recover any pending webhook events that missed async worker execution
+    cutoff = timezone.now() - timedelta(seconds=60)
+    stale_events = list(
+        MatiasWebhookEvent.objects.filter(
+            processing_status=MatiasWebhookEvent.STATUS_RECEIVED,
+            received_at__lte=cutoff,
+        ).values_list("id", flat=True)[:20]
+    )
+    for ev_id in stale_events:
+        ev = MatiasWebhookEvent.objects.filter(pk=ev_id).first()
+        if ev:
+            data = (ev.payload or {}).get("data") if isinstance((ev.payload or {}).get("data"), dict) else {}
+            MatiasWebhookView._process_webhook_event(ev, ev.event_type, ev.document_uuid, data)
+    stats["webhooks_recovered"] = len(stale_events)
+    return stats
+
+
+@shared_task(name="invoicing.process_matias_webhook_event")
+def process_matias_webhook_event_task(event_id: str):
+    from .models import MatiasWebhookEvent
+    from .views_contingency import MatiasWebhookView
+
+    ev = MatiasWebhookEvent.objects.filter(pk=event_id).first()
+    if not ev or ev.processing_status == MatiasWebhookEvent.STATUS_PROCESSED:
+        return {"status": "skipped"}
+    data = (ev.payload or {}).get("data") if isinstance((ev.payload or {}).get("data"), dict) else {}
+    MatiasWebhookView._process_webhook_event(ev, ev.event_type, ev.document_uuid, data)
+    return {"status": ev.processing_status}
+
+
+@shared_task(name="invoicing.recover_contingency_item")
+def recover_contingency_item_task(item_id: str, force: bool = False):
+    from .contingency_queue import DocumentRecoveryService
+
+    return DocumentRecoveryService.recover_item(item_id, force=force, worker_id="celery-manual")

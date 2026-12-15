@@ -5,6 +5,7 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 from apps.billing.views import BillingAlertViewSet, DigitalCertificateViewSet, DocumentConsumptionRuleViewSet, DocumentRechargePackageViewSet, DocumentUsageRecordViewSet, ProviderCapacityPoolViewSet, SubscriptionModuleBalanceViewSet
+from apps.invoicing.views_contingency import MatiasWebhookView
 
 billing_router = DefaultRouter()
 billing_router.register("billing/provider-capacity", ProviderCapacityPoolViewSet, basename="provider-capacity")
@@ -29,6 +30,8 @@ urlpatterns = [
     path("api/media/", include("apps.media.urls")),
     path("api/inventory/", include("apps.inventory.urls")),
     path("api/invoicing/", include("apps.invoicing.urls")),
+    path("api/webhooks/matias/", MatiasWebhookView.as_view(), name="matias-webhook"),
+    path("api/webhooks/matias/<uuid:subscription_id>/", MatiasWebhookView.as_view(), name="matias-webhook-scoped"),
     path("api/", include(billing_router.urls)),
     path("api/schema/", SpectacularAPIView.as_view(), name="schema"),
     path("api/docs/", SpectacularSwaggerView.as_view(url_name="schema"), name="swagger-ui"),

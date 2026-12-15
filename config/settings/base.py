@@ -113,7 +113,16 @@ CELERY_BEAT_SCHEDULE = {
         "task": "invoicing.recover_emissions",
         "schedule": 60.0,
     },
+    "monitor-fiscal-health": {
+        "task": "invoicing.monitor_fiscal_health",
+        "schedule": 60.0,
+    },
+    "process-contingency-queue": {
+        "task": "invoicing.process_contingency_queue",
+        "schedule": 45.0,
+    },
 }
+MATIAS_WEBHOOK_SECRET = env("MATIAS_WEBHOOK_SECRET", default="")
 INVOICE_EMISSION_SIMULATOR_ENABLED = env.bool("INVOICE_EMISSION_SIMULATOR", default=False)
 MATIAS_INVOICE_EMISSION_ENABLED = env.bool("MATIAS_INVOICE_EMISSION_ENABLED", default=False)
 # Habilitación fiscal explícita y separada por ambiente. Producción exige ambos flags.

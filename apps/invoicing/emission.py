@@ -491,6 +491,14 @@ def process_attempt(attempt_id, actor=None):
     )
     if classification == "accepted":
         _apply_accepted(invoice, attempt, data, actor=actor)
+        if not attempt.simulated:
+            from .contingency_monitor import FiscalHealthMonitor
+            from .contingency_queue import ContingencyEngine
+            from .models import FiscalServiceState
+
+            FiscalHealthMonitor.record_success(FiscalServiceState.SERVICE_DIAN, invoice.company.environment)
+            FiscalHealthMonitor.record_success(FiscalServiceState.SERVICE_MATIAS, invoice.company.environment)
+            ContingencyEngine.mark_regularized_for_document(invoice=invoice)
     elif classification == "rejected":
         SalesInvoice.objects.filter(pk=invoice.pk).update(
             status=SalesInvoice.STATUS_REJECTED,
@@ -502,14 +510,41 @@ def process_attempt(attempt_id, actor=None):
             status=InvoiceEmissionAttempt.STATUS_REJECTED, is_valid=False, updated_at=timezone.now()
         )
     else:
+        err_msg = str(data.get("message") or response.get("error") or "Resultado fiscal incierto.")[:2000]
         SalesInvoice.objects.filter(pk=invoice.pk).update(
             status=SalesInvoice.STATUS_UNCERTAIN,
-            last_error=str(data.get("message") or response.get("error") or "Resultado fiscal incierto.")[:2000],
+            last_error=err_msg,
             updated_at=timezone.now(),
         )
         InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
             status=InvoiceEmissionAttempt.STATUS_UNCERTAIN, updated_at=timezone.now()
         )
+        if not attempt.simulated:
+            from .contingency_classifier import FiscalErrorClassifier
+            from .contingency_queue import ContingencyEngine
+            from .models import ContingencyQueueItem
+
+            err_type = str(response.get("error_type") or "")
+            http_st = response.get("status_code") or None
+            err_cls = FiscalErrorClassifier.classify(
+                http_status=http_st if isinstance(http_st, int) and http_st > 0 else None,
+                provider_code=code,
+                message=err_msg,
+                is_timeout="TIMEOUT" in err_type.upper() or "timeout" in err_msg.lower(),
+                is_network_error=err_type in ("EXCEPTION", "NETWORK_ERROR") or http_st == 0,
+                payload=data,
+            )
+            ContingencyEngine.enqueue_from_failure(
+                company=invoice.company,
+                environment=invoice.company.environment,
+                document_kind=ContingencyQueueItem.KIND_INVOICE,
+                invoice=invoice,
+                attempt_id=str(attempt.pk),
+                idempotency_key=str(attempt.document_uuid),
+                classification=err_cls,
+                raw_error=err_msg,
+                actor=actor,
+            )
     return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
 
 

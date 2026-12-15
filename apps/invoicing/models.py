@@ -797,3 +797,357 @@ class ElectronicNoteEmailDelivery(models.Model):
     class Meta:
         db_table = "invoicing_electronic_note_email_delivery"
         ordering = ["-attempt", "-created_at"]
+
+
+class FiscalServiceState(models.Model):
+    SERVICE_DIAN = "dian"
+    SERVICE_MATIAS = "matias"
+    SERVICE_BREVO = "brevo"
+    SERVICE_R2 = "r2"
+    SERVICE_CHOICES = [
+        (SERVICE_DIAN, "DIAN"),
+        (SERVICE_MATIAS, "MATIAS API"),
+        (SERVICE_BREVO, "Correo (Brevo)"),
+        (SERVICE_R2, "Almacenamiento (R2)"),
+    ]
+
+    STATUS_OPERATIONAL = "operational"
+    STATUS_DEGRADED = "degraded"
+    STATUS_UNSTABLE = "unstable"
+    STATUS_OUTAGE = "outage"
+    STATUS_RECOVERING = "recovering"
+    STATUS_CHOICES = [
+        (STATUS_OPERATIONAL, "Operativo"),
+        (STATUS_DEGRADED, "Lento / Degradado"),
+        (STATUS_UNSTABLE, "Inestable"),
+        (STATUS_OUTAGE, "Indisponible / Contingencia"),
+        (STATUS_RECOVERING, "Recuperándose"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    service = models.CharField(max_length=24, choices=SERVICE_CHOICES)
+    environment = models.CharField(max_length=20, default="sandbox")
+    status = models.CharField(max_length=24, choices=STATUS_CHOICES, default=STATUS_OPERATIONAL)
+    consecutive_failures = models.PositiveIntegerField(default=0)
+    consecutive_successes = models.PositiveIntegerField(default=0)
+    last_error_code = models.CharField(max_length=80, blank=True, default="")
+    last_error_message = models.TextField(blank=True, default="")
+    last_checked_at = models.DateTimeField(null=True, blank=True)
+    last_transition_at = models.DateTimeField(null=True, blank=True)
+    evidence = models.JSONField(default=dict, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "invoicing_fiscal_service_state"
+        unique_together = [("service", "environment")]
+        ordering = ["environment", "service"]
+
+    def __str__(self):
+        return f"{self.service} ({self.environment}): {self.status}"
+
+
+class ContingencyIncident(models.Model):
+    TYPE_DIAN_OUTAGE = "dian_outage"
+    TYPE_DIAN_TIMEOUT = "dian_timeout"
+    TYPE_MATIAS_UNAVAILABLE = "matias_unavailable"
+    TYPE_CONNECTIVITY = "connectivity"
+    TYPE_MANUAL_PAPER = "manual_paper"
+    TYPE_OTHER = "other"
+    TYPE_CHOICES = [
+        (TYPE_DIAN_OUTAGE, "Indisponibilidad DIAN"),
+        (TYPE_DIAN_TIMEOUT, "Demora / Timeout DIAN"),
+        (TYPE_MATIAS_UNAVAILABLE, "Indisponibilidad MATIAS"),
+        (TYPE_CONNECTIVITY, "Conectividad"),
+        (TYPE_MANUAL_PAPER, "Contingencia manual / talonario"),
+        (TYPE_OTHER, "Otro inconveniente tecnológico"),
+    ]
+
+    STATUS_ACTIVE = "active"
+    STATUS_RECOVERING = "recovering"
+    STATUS_RESOLVED = "resolved"
+    STATUS_DISMISSED = "dismissed"
+    STATUS_CHOICES = [
+        (STATUS_ACTIVE, "Activa"),
+        (STATUS_RECOVERING, "En recuperación"),
+        (STATUS_RESOLVED, "Resuelta"),
+        (STATUS_DISMISSED, "Descartada"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey(
+        "companies.Company",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="contingency_incidents",
+    )
+    environment = models.CharField(max_length=20, default="sandbox")
+    service = models.CharField(max_length=24, choices=FiscalServiceState.SERVICE_CHOICES, default=FiscalServiceState.SERVICE_DIAN)
+    incident_type = models.CharField(max_length=32, choices=TYPE_CHOICES, default=TYPE_DIAN_TIMEOUT)
+    status = models.CharField(max_length=24, choices=STATUS_CHOICES, default=STATUS_ACTIVE)
+    title = models.CharField(max_length=180, blank=True, default="")
+    reason = models.TextField(blank=True, default="")
+    started_at = models.DateTimeField(auto_now_add=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    declared_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    resolved_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    evidence = models.JSONField(default=dict, blank=True)
+    total_documents_queued = models.PositiveIntegerField(default=0)
+    total_documents_recovered = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        db_table = "invoicing_contingency_incident"
+        ordering = ["-started_at"]
+        indexes = [
+            models.Index(fields=["environment", "status"]),
+            models.Index(fields=["company", "status"]),
+        ]
+
+    def __str__(self):
+        scope = self.company.name if self.company_id else "Global"
+        return f"{scope} [{self.environment}] {self.incident_type} ({self.status})"
+
+
+class ContingencyQueueItem(models.Model):
+    KIND_INVOICE = "invoice"
+    KIND_CREDIT_NOTE = "credit_note"
+    KIND_DEBIT_NOTE = "debit_note"
+    KIND_CHOICES = [
+        (KIND_INVOICE, "Factura electrónica"),
+        (KIND_CREDIT_NOTE, "Nota crédito"),
+        (KIND_DEBIT_NOTE, "Nota débito"),
+    ]
+
+    STATUS_PENDING_RECONCILIATION = "pending_reconciliation"
+    STATUS_QUEUED = "queued"
+    STATUS_RETRYING = "retrying"
+    STATUS_PROCESSING = "processing"
+    STATUS_REGULARIZED = "regularized"
+    STATUS_REQUIRES_ATTENTION = "requires_attention"
+    STATUS_CANCELLED = "cancelled"
+    STATUS_CHOICES = [
+        (STATUS_PENDING_RECONCILIATION, "Pendiente de conciliación"),
+        (STATUS_QUEUED, "En cola de contingencia"),
+        (STATUS_RETRYING, "Reintentando"),
+        (STATUS_PROCESSING, "Procesando"),
+        (STATUS_REGULARIZED, "Regularizada"),
+        (STATUS_REQUIRES_ATTENTION, "Requiere atención"),
+        (STATUS_CANCELLED, "Cancelada"),
+    ]
+
+    CATEGORY_DIAN_TIMEOUT = "dian_timeout"
+    CATEGORY_DIAN_UNAVAILABLE = "dian_unavailable"
+    CATEGORY_MATIAS_UNAVAILABLE = "matias_unavailable"
+    CATEGORY_NETWORK_ERROR = "network_error"
+    CATEGORY_UNCERTAIN_TRANSMISSION = "uncertain_transmission"
+    CATEGORY_FISCAL_REJECTED = "fiscal_rejected"
+    CATEGORY_CONFIG_ERROR = "config_error"
+    CATEGORY_OTHER = "other"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="contingency_queue_items")
+    environment = models.CharField(max_length=20, default="sandbox")
+    incident = models.ForeignKey(
+        ContingencyIncident,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="queue_items",
+    )
+    document_kind = models.CharField(max_length=20, choices=KIND_CHOICES, default=KIND_INVOICE)
+    invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, null=True, blank=True, related_name="contingency_items")
+    note = models.ForeignKey(ElectronicNote, on_delete=models.CASCADE, null=True, blank=True, related_name="contingency_items")
+    attempt_id = models.CharField(max_length=64, blank=True, default="")
+    idempotency_key = models.CharField(max_length=120, blank=True, default="")
+    status = models.CharField(max_length=32, choices=STATUS_CHOICES, default=STATUS_QUEUED)
+    priority = models.PositiveSmallIntegerField(default=50)
+    failure_category = models.CharField(max_length=40, default=CATEGORY_OTHER)
+    last_error_code = models.CharField(max_length=80, blank=True, default="")
+    last_error_message = models.TextField(blank=True, default="")
+    retry_count = models.PositiveIntegerField(default=0)
+    max_retries = models.PositiveIntegerField(default=12)
+    next_retry_at = models.DateTimeField(null=True, blank=True)
+    deadline_at = models.DateTimeField(null=True, blank=True)
+    locked_by = models.CharField(max_length=80, blank=True, default="")
+    locked_at = models.DateTimeField(null=True, blank=True)
+    last_checked_at = models.DateTimeField(null=True, blank=True)
+    regularized_at = models.DateTimeField(null=True, blank=True)
+    metadata = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "invoicing_contingency_queue_item"
+        ordering = ["-priority", "next_retry_at", "created_at"]
+        indexes = [
+            models.Index(fields=["status", "next_retry_at", "priority"]),
+            models.Index(fields=["company", "environment", "status"]),
+            models.Index(fields=["deadline_at"]),
+        ]
+
+    def __str__(self):
+        return f"{self.document_kind} [{self.status}] retry={self.retry_count}"
+
+
+class PaperContingencyInvoice(models.Model):
+    STATUS_REGISTERED = "registered"
+    STATUS_LINKED = "linked_to_electronic"
+    STATUS_TRANSMITTED = "transmitted"
+    STATUS_REJECTED = "rejected"
+    STATUS_CHOICES = [
+        (STATUS_REGISTERED, "Registrada (talonario)"),
+        (STATUS_LINKED, "Vinculada a factura electrónica"),
+        (STATUS_TRANSMITTED, "Regularizada ante DIAN"),
+        (STATUS_REJECTED, "Rechazada"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="paper_contingency_invoices")
+    environment = models.CharField(max_length=20, default="sandbox")
+    incident = models.ForeignKey(
+        ContingencyIncident,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="paper_invoices",
+    )
+    contingency_prefix = models.CharField(max_length=16, blank=True, default="")
+    contingency_number = models.CharField(max_length=40)
+    issued_at = models.DateTimeField()
+    reason = models.CharField(max_length=255)
+    customer = models.ForeignKey(
+        "contacts.CommercialContact",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="paper_contingency_invoices",
+    )
+    customer_name = models.CharField(max_length=200)
+    customer_document = models.CharField(max_length=40, blank=True, default="")
+    subtotal = models.DecimalField(max_digits=16, decimal_places=2, default=Decimal("0.00"))
+    tax_amount = models.DecimalField(max_digits=16, decimal_places=2, default=Decimal("0.00"))
+    total = models.DecimalField(max_digits=16, decimal_places=2, default=Decimal("0.00"))
+    currency = models.CharField(max_length=8, default="COP")
+    status = models.CharField(max_length=32, choices=STATUS_CHOICES, default=STATUS_REGISTERED)
+    electronic_invoice = models.ForeignKey(
+        SalesInvoice,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="paper_contingency_sources",
+    )
+    notes = models.TextField(blank=True, default="")
+    metadata = models.JSONField(default=dict, blank=True)
+    created_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "invoicing_paper_contingency_invoice"
+        ordering = ["-issued_at", "-created_at"]
+        unique_together = [("company", "environment", "contingency_prefix", "contingency_number")]
+
+
+class MatiasWebhookEvent(models.Model):
+    STATUS_RECEIVED = "received"
+    STATUS_PROCESSED = "processed"
+    STATUS_IGNORED = "ignored"
+    STATUS_FAILED = "failed"
+    STATUS_CHOICES = [
+        (STATUS_RECEIVED, "Recibido"),
+        (STATUS_PROCESSED, "Procesado"),
+        (STATUS_IGNORED, "Ignorado"),
+        (STATUS_FAILED, "Error"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    event_id = models.CharField(max_length=120, unique=True)
+    event_type = models.CharField(max_length=80, blank=True, default="")
+    company = models.ForeignKey(
+        "companies.Company",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="matias_webhook_events",
+    )
+    environment = models.CharField(max_length=20, default="sandbox")
+    document_uuid = models.CharField(max_length=80, blank=True, default="")
+    signature_valid = models.BooleanField(default=False)
+    payload = models.JSONField(default=dict, blank=True)
+    headers = models.JSONField(default=dict, blank=True)
+    processing_status = models.CharField(max_length=24, choices=STATUS_CHOICES, default=STATUS_RECEIVED)
+    error_message = models.TextField(blank=True, default="")
+    received_at = models.DateTimeField(auto_now_add=True)
+    processed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "invoicing_matias_webhook_event"
+        ordering = ["-received_at"]
+        indexes = [
+            models.Index(fields=["document_uuid", "event_type"]),
+            models.Index(fields=["processing_status"]),
+        ]
+
+
+class ContingencyAutomationConfig(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.OneToOneField("companies.Company", on_delete=models.CASCADE, related_name="contingency_config")
+    auto_queue_enabled = models.BooleanField(default=True)
+    auto_reconcile_enabled = models.BooleanField(default=True)
+    auto_transmit_on_recovery = models.BooleanField(default=True)
+    queue_paused = models.BooleanField(default=False)
+    notify_on_outage = models.BooleanField(default=True)
+    notify_on_recovery = models.BooleanField(default=True)
+    notify_on_attention = models.BooleanField(default=True)
+    notification_emails = models.JSONField(default=list, blank=True)
+    max_auto_retries = models.PositiveIntegerField(default=12)
+    updated_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "invoicing_contingency_automation_config"
+
+
+class MatiasWebhookSubscription(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey(
+        "companies.Company",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="matias_webhook_subscriptions",
+    )
+    connection = models.ForeignKey(
+        "dian.MatiasConnection",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="webhook_subscriptions",
+    )
+    environment = models.CharField(max_length=20, default="sandbox")
+    matias_webhook_id = models.CharField(max_length=120, blank=True, default="")
+    name = models.CharField(max_length=120, default="Webhook NUVVI")
+    callback_url = models.URLField(max_length=500, blank=True, default="")
+    events = models.JSONField(default=list, blank=True)
+    encrypted_secret = models.TextField(blank=True, default="")
+    active = models.BooleanField(default=True)
+    last_tested_at = models.DateTimeField(null=True, blank=True)
+    last_test_status = models.CharField(max_length=32, blank=True, default="")
+    last_test_response = models.JSONField(default=dict, blank=True)
+    created_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "invoicing_matias_webhook_subscription"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["environment", "active"]),
+            models.Index(fields=["company", "environment", "active"]),
+        ]
+
+    def __str__(self):
+        scope = self.company.legal_name if self.company_id else "Global"
+        return f"{scope} [{self.environment}] {self.name}"
+
+

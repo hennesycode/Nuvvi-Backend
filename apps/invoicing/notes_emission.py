@@ -295,6 +295,14 @@ def process_note_attempt(attempt_id, actor=None):
     )
     if classification == "accepted":
         _apply_note_accepted(note, attempt, data, actor=actor)
+        if not attempt.simulated:
+            from .contingency_monitor import FiscalHealthMonitor
+            from .contingency_queue import ContingencyEngine
+            from .models import FiscalServiceState
+
+            FiscalHealthMonitor.record_success(FiscalServiceState.SERVICE_DIAN, note.company.environment)
+            FiscalHealthMonitor.record_success(FiscalServiceState.SERVICE_MATIAS, note.company.environment)
+            ContingencyEngine.mark_regularized_for_document(note=note)
         return attempt
 
     if classification == "rejected" or status_code == 422:
@@ -324,6 +332,34 @@ def process_note_attempt(attempt_id, actor=None):
         last_error=msg[:500],
         updated_at=timezone.now(),
     )
+    if not attempt.simulated:
+        from .contingency_classifier import FiscalErrorClassifier
+        from .contingency_queue import ContingencyEngine
+        from .models import ContingencyQueueItem
+
+        err_cls = FiscalErrorClassifier.classify(
+            http_status=status_code if isinstance(status_code, int) and status_code > 0 else None,
+            provider_code=_code,
+            message=msg,
+            is_timeout="timeout" in msg.lower(),
+            is_network_error=status_code == 0,
+            payload=parsed,
+        )
+        ContingencyEngine.enqueue_from_failure(
+            company=note.company,
+            environment=note.company.environment,
+            document_kind=(
+                ContingencyQueueItem.KIND_CREDIT_NOTE
+                if note.note_type == ElectronicNote.TYPE_CREDIT
+                else ContingencyQueueItem.KIND_DEBIT_NOTE
+            ),
+            note=note,
+            attempt_id=str(attempt.pk),
+            idempotency_key=str(attempt.idempotency_key),
+            classification=err_cls,
+            raw_error=msg,
+            actor=actor,
+        )
     return attempt
 
 

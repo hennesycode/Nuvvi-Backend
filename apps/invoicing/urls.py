@@ -46,6 +46,19 @@ from .views_notes import (
     NoteReconcileView,
     NoteSummaryView,
 )
+from .views_contingency import (
+    AdminContingencyOverviewView,
+    ContingencyConfigView,
+    ContingencyIncidentResolveView,
+    ContingencyIncidentView,
+    ContingencyOverviewView,
+    ContingencyProcessQueueView,
+    ContingencyQueueItemActionView,
+    MatiasWebhookSubscriptionView,
+    MatiasWebhookTestView,
+    PaperContingencyInvoiceView,
+    PaperContingencyRegularizeView,
+)
 
 router = DefaultRouter()
 router.register("invoices", SalesInvoiceViewSet, basename="sales-invoice")
@@ -91,4 +104,15 @@ urlpatterns = [
     path("note-documents/<uuid:document_id>/file/", NoteDocumentFileView.as_view(), name="note-document-file"),
     path("notes/<uuid:note_id>/send-email/", NoteEmailSendView.as_view(), name="note-send-email"),
     path("notes/<uuid:note_id>/emails/", NoteDeliveriesView.as_view(), name="note-emails"),
+    path("contingency/overview/", ContingencyOverviewView.as_view(), name="contingency-overview"),
+    path("contingency/queue/<uuid:pk>/action/", ContingencyQueueItemActionView.as_view(), name="contingency-queue-action"),
+    path("contingency/process-queue/", ContingencyProcessQueueView.as_view(), name="contingency-process-queue"),
+    path("contingency/config/", ContingencyConfigView.as_view(), name="contingency-config"),
+    path("contingency/incidents/", ContingencyIncidentView.as_view(), name="contingency-incidents"),
+    path("contingency/incidents/<uuid:pk>/resolve/", ContingencyIncidentResolveView.as_view(), name="contingency-incident-resolve"),
+    path("contingency/paper-invoices/", PaperContingencyInvoiceView.as_view(), name="contingency-paper-invoices"),
+    path("contingency/paper-invoices/<uuid:pk>/regularize/", PaperContingencyRegularizeView.as_view(), name="contingency-paper-regularize"),
+    path("contingency/webhooks/", MatiasWebhookSubscriptionView.as_view(), name="contingency-webhooks"),
+    path("contingency/webhooks/<uuid:pk>/test/", MatiasWebhookTestView.as_view(), name="contingency-webhook-test"),
+    path("admin/contingency-overview/", AdminContingencyOverviewView.as_view(), name="admin-contingency-overview"),
 ] + router.urls
