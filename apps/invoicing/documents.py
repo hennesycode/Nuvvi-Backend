@@ -440,18 +440,27 @@ def _fetch_attached(connection, token, track_ids, *, client_uuid: str = ""):
             return content, track_id, mime
         data = _json_or_none(response)
         if data:
-            path = _find_string(data, {"path", "url", "file", "zip_url", "attached_url"})
+            att_obj = data.get("attachedDocument") or data.get("AttachedDocument")
+            encoded = (att_obj.get("data") if isinstance(att_obj, dict) else "") or _find_base64(data)
+            if isinstance(encoded, str) and len(encoded) > 40:
+                try:
+                    decoded = base64.b64decode(encoded, validate=False)
+                    if decoded.lstrip().startswith((b"<", b"PK")):
+                        mime = "application/xml" if decoded.lstrip().startswith(b"<") else "application/zip"
+                        return decoded, track_id, mime
+                except Exception:
+                    pass
+            path = _find_string(data, {"url", "zip_url", "attached_url", "path", "file"})
             if path:
                 if path.startswith("/"):
                     path = urljoin(connection.base_url + "/", path.lstrip("/"))
-                downloaded, _ = _download_external(path, connection, token)
-                mime = "application/xml" if downloaded.lstrip().startswith(b"<") else "application/zip"
-                return downloaded, track_id, mime
-            encoded = _find_base64(data)
-            if encoded:
-                decoded = base64.b64decode(encoded, validate=False)
-                mime = "application/xml" if decoded.lstrip().startswith(b"<") else "application/zip"
-                return decoded, track_id, mime
+                if path.startswith("https://"):
+                    try:
+                        downloaded, _ = _download_external(path, connection, token)
+                        mime = "application/xml" if downloaded.lstrip().startswith(b"<") else "application/zip"
+                        return downloaded, track_id, mime
+                    except DocumentError:
+                        pass
         # Respaldo oficial MATIAS: GET /documents/{uuid}/files
         files_resp = _raw_request(
             connection,
@@ -465,9 +474,13 @@ def _fetch_attached(connection, token, track_ids, *, client_uuid: str = ""):
             if path:
                 if path.startswith("/"):
                     path = urljoin(connection.base_url + "/", path.lstrip("/"))
-                downloaded, _ = _download_external(path, connection, token)
-                mime = "application/xml" if downloaded.lstrip().startswith(b"<") else "application/zip"
-                return downloaded, track_id, mime
+                if path.startswith("https://"):
+                    try:
+                        downloaded, _ = _download_external(path, connection, token)
+                        mime = "application/xml" if downloaded.lstrip().startswith(b"<") else "application/zip"
+                        return downloaded, track_id, mime
+                    except DocumentError:
+                        pass
     raise DocumentError("MATIAS no devolvió adjuntos utilizables.", code="attached_unavailable", status_code=502)
 
 
