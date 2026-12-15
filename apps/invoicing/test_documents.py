@@ -458,6 +458,11 @@ class EmailDeliveryTests(DocumentPipelineTests):
         self.assertIn(self.invoice.cufe, html)
         self.assertIn(TEMPLATE_VERSION, html)
         self.assertIn("size: letter", html)
+        self.assertIn("Software de facturación", html)
+        self.assertIn("Fabricante:", html)
+        self.assertIn("Total de líneas / ítems", html)
+        self.assertIn("Valor en letras", html)
+        self.assertIn("catalogo-vpfe-hab.dian.gov.co", html)
 
     def test_recover_documents_uses_local_nuvvi_pdf_engine(self):
         with patch("apps.invoicing.pdf_renderer.render_invoice_pdf", return_value=(b"%PDF-1.4\nnuvvi", "nuvvi-carta-v1")) as pdf_mock, patch(

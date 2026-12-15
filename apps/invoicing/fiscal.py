@@ -534,6 +534,23 @@ def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send
     if invoice.total <= 0:
         fail("total_positive", "Total", "El total debe ser mayor que cero.")
 
+    # Consistencia tributaria: No responsable de IVA no debe cobrar IVA > 0
+    is_non_iva = (
+        str(company.accounting_regime_code or "").strip() == "49"
+        or "no responsable de iva" in str(company.accounting_regime_name or "").lower()
+    )
+    has_positive_iva = any(
+        (str(tax.tax_id) == "1" or str(tax.code) == "01") and Decimal(str(tax.amount or 0)) > 0
+        for line in lines
+        for tax in line.taxes.all()
+    )
+    if is_non_iva and has_positive_iva:
+        msg = "La empresa figura como No responsable de IVA pero la factura incluye IVA."
+        if company.environment == "production":
+            fail("tax_regime_consistency", "Consistencia tributaria", msg)
+        else:
+            warn("tax_regime_consistency", "Consistencia tributaria", msg)
+
     # Existencias
     stock_problems = _stock_check(invoice)
     if stock_problems:
