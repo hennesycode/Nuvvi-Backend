@@ -33,7 +33,11 @@ from apps.support_documents.services.configuration import (
     register_ds_software,
     sync_ds_software_and_resolutions,
 )
-from apps.support_documents.services.documents import read_support_file_bytes
+from apps.support_documents.services.documents import (
+    build_support_zip_bytes,
+    read_support_file_bytes,
+    send_support_document_email,
+)
 from apps.support_documents.services.drafts import (
     SupportDraftError,
     clone_support_document,
@@ -246,6 +250,39 @@ class SupportDocumentEscalateView(APIView):
             return Response({"detail": "Documento Soporte no encontrado."}, status=status.HTTP_404_NOT_FOUND)
         review = escalate_support_document_review(doc, user=request.user, reason=str(request.data.get("reason") or ""))
         return Response({"review_id": str(review.id), "reference": review.reference, "status": review.status}, status=201)
+
+
+class SupportDocumentZipDownloadView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, document_id):
+        company, _, _ = resolve_portal_company(request)
+        doc = SupportDocument.objects.filter(id=document_id, company=company, environment=company.environment).first()
+        if not doc:
+            return Response({"detail": "Documento Soporte no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+        zip_bytes = build_support_zip_bytes(doc)
+        num = doc.fiscal_number or doc.prefix or str(doc.id)[:8]
+        resp = HttpResponse(zip_bytes, content_type="application/zip")
+        resp["Content-Disposition"] = f'attachment; filename="DS_{num}.zip"'
+        return resp
+
+
+class SupportDocumentSendEmailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, document_id):
+        company, _, _ = resolve_portal_company(request)
+        doc = SupportDocument.objects.select_related("supplier__contact").filter(
+            id=document_id, company=company, environment=company.environment
+        ).first()
+        if not doc:
+            return Response({"detail": "Documento Soporte no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+        recipient = str(request.data.get("recipient_email") or doc.supplier.contact.email or "").strip()
+        try:
+            res = send_support_document_email(doc, recipient_email=recipient)
+        except Exception as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(res)
 
 
 class SupportDocumentFileDownloadView(APIView):

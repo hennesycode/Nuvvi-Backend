@@ -264,3 +264,32 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
             attempt.error_message = exc.message
             attempt.save()
         raise AdjustmentNoteError(exc.message, code=exc.error_code or "na_matias_error", status_code=exc.status_code or 503) from exc
+
+
+def reconcile_adjustment_note(note: SupportAdjustmentNote) -> SupportAdjustmentNote:
+    """Consulta GET /documents/{uuid} antes de reintentar una Nota de Ajuste incierta."""
+    lookup_uuid = note.remote_uuid or str(note.document_uuid)
+    res = call_matias_radian(note.company, f"/documents/{lookup_uuid}", method="GET")
+    data = res.get("data") or {}
+    accepted, _, dian_msg = _is_dian_accepted(data)
+    if accepted:
+        with transaction.atomic():
+            n = SupportAdjustmentNote.objects.select_for_update().get(pk=note.pk)
+            src = SupportDocument.objects.select_for_update().get(pk=n.source_document_id)
+            n.status = SupportDocument.STATUS_VALIDATED
+            n.cuds = str(data.get("XmlDocumentKey") or n.cuds or "")
+            n.last_error = ""
+            n.save(update_fields=["status", "cuds", "last_error", "updated_at"])
+            if n.correction_type in {
+                SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION,
+                SupportAdjustmentNote.CORRECTION_SUPPLIER,
+            }:
+                src.commercial_status = SupportDocument.COMMERCIAL_CANCELLED
+            else:
+                src.commercial_status = SupportDocument.COMMERCIAL_ADJUSTED
+            src.save(update_fields=["commercial_status", "updated_at"])
+            return n
+    elif dian_msg:
+        note.last_error = dian_msg
+        note.save(update_fields=["last_error", "updated_at"])
+    return note

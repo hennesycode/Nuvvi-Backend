@@ -272,3 +272,92 @@ class SupportDocumentsModuleTestCase(TestCase):
         rev = escalate_support_document_review(grouped, user=self.user)
         self.assertTrue(rev.reference.startswith("REV-DS-"))
         self.assertEqual(FiscalReviewRequest.objects.filter(id=rev.id).count(), 1)
+
+    def test_foreign_currency_exchange_rate_rules_and_non_resident_adjustment_note(self):
+        non_sup = self._create_supplier(dni="555555055", residence="non_resident")
+        doc_fx = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(non_sup.id),
+                "operation_date": "2026-12-15",
+                "currency": "USD",
+                "exchange_rate": "4125.50",
+                "lines": [{"description": "Cloud API USD", "quantity": 1, "unit_price": 100}],
+            },
+        )
+        p_fx = build_support_document_payload(doc_fx)
+        # Regla FAD15a: currency_id raíz permanece en 272 (COP) aunque el proveedor sea extranjero/USD
+        self.assertEqual(p_fx["currency_id"], 272)
+        # Regla FAR03: base_rate == exchange_rate y exchange_rate != 1.00
+        self.assertIn("payment_exchange_rate", p_fx)
+        self.assertEqual(p_fx["payment_exchange_rate"]["exchange_rate"], 4125.5)
+        self.assertEqual(p_fx["payment_exchange_rate"]["base_rate"], 4125.5)
+
+        doc_fx.status = SupportDocument.STATUS_VALIDATED
+        doc_fx.cuds = "cuds-fx-999"
+        doc_fx.fiscal_number = "DS100"
+        doc_fx.document_number = "100"
+        doc_fx.save(update_fields=["status", "cuds", "fiscal_number", "document_number"])
+
+        na_fx = create_adjustment_note_draft(
+            company=self.company,
+            source_document_id=doc_fx.id,
+            data={
+                "correction_type": SupportAdjustmentNote.CORRECTION_PARTIAL,
+                "discrepancy_response_id": "13",
+                "discrepancy_description": "Ajuste USD",
+                "lines": [{"description": "Cloud API USD", "quantity": 1, "unit_price": 50}],
+            },
+            user=self.user,
+        )
+        na_fx_payload = build_adjustment_note_payload(na_fx)
+        self.assertEqual(na_fx_payload["operation_type_id"], 10)
+        self.assertEqual(na_fx_payload["currency_id"], 272)
+        self.assertEqual(na_fx_payload["payment_exchange_rate"]["base_rate"], 4125.5)
+
+    def test_contingency_deadline_48h_and_zip_email_delivery(self):
+        from datetime import datetime, timezone as dt_timezone
+        from apps.support_documents.services.documents import build_support_zip_bytes, send_support_document_email
+        from apps.support_documents.services.recovery import compute_ds_contingency_deadline, diagnose_support_document
+
+        # Res. 227/2025: restablecimiento 2026-12-15 14:30 Bogota -> día siguiente 00:00 + 48h = 2026-12-18 00:00 Bogota (05:00 UTC)
+        restored_utc = datetime(2026, 12, 15, 19, 30, tzinfo=dt_timezone.utc)
+        deadline = compute_ds_contingency_deadline(restored_utc)
+        self.assertEqual(deadline, datetime(2026, 12, 18, 5, 0, tzinfo=dt_timezone.utc))
+
+        sup = self._create_supplier(dni="60606060", residence="resident")
+        doc = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-15",
+                "lines": [{"description": "Soporte", "quantity": 1, "unit_price": 80000}],
+            },
+        )
+        doc.status = SupportDocument.STATUS_VERIFYING
+        doc.save(update_fields=["status"])
+        diag = diagnose_support_document(doc)
+        self.assertIn("contingency_deadline_at", diag)
+
+        doc.status = SupportDocument.STATUS_VALIDATED
+        doc.fiscal_number = "DS77"
+        doc.cuds = "cuds-zip-77"
+        doc.save(update_fields=["status", "fiscal_number", "cuds"])
+
+        from apps.support_documents.services.documents import persist_support_response_files
+        persist_support_response_files(doc, {})
+
+        zip_bytes = build_support_zip_bytes(doc)
+        self.assertGreater(len(zip_bytes), 50)
+
+        from unittest.mock import MagicMock
+
+        fake_provider = MagicMock()
+        fake_provider.send.return_value = "brevo-msg-001"
+        with patch("apps.invoicing.email_providers.get_email_provider", return_value=fake_provider):
+            res = send_support_document_email(doc, recipient_email="proveedor@example.com")
+        self.assertTrue(res["sent"])
+        self.assertEqual(res["provider_result"], "brevo-msg-001")
+        sent_payload = fake_provider.send.call_args.args[0]
+        self.assertEqual(sent_payload.to, ["proveedor@example.com"])
+        self.assertEqual(sent_payload.attachments[0].filename, "DS_DS77.zip")

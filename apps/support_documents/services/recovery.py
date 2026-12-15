@@ -1,13 +1,34 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timedelta, timezone as dt_timezone
 from typing import Any
+from zoneinfo import ZoneInfo
+
+from django.utils import timezone
 
 from apps.invoicing.models import ContingencyQueueItem, FiscalReviewRequest
 from apps.suppliers.models import SupplierProfile
 from apps.support_documents.models import SupportDocument
 
 from .configuration import evaluate_ds_readiness
+
+
+def compute_ds_contingency_deadline(restored_at: datetime | None = None) -> datetime:
+    """Plazo legal DS (Res. 227/2025 arts. 1.5.2.3.5 y 1.5.2.3.6): 48h desde el día siguiente al restablecimiento."""
+    bogota = ZoneInfo("America/Bogota")
+    base = restored_at or timezone.now()
+    local_base = base.astimezone(bogota)
+    next_day_start = datetime(
+        local_base.year,
+        local_base.month,
+        local_base.day,
+        0,
+        0,
+        0,
+        tzinfo=bogota,
+    ) + timedelta(days=1)
+    return (next_day_start + timedelta(hours=48)).astimezone(dt_timezone.utc)
 
 
 def diagnose_support_document(doc: SupportDocument) -> dict[str, Any]:
@@ -34,13 +55,18 @@ def diagnose_support_document(doc: SupportDocument) -> dict[str, Any]:
         }
 
     if doc.status in {SupportDocument.STATUS_VERIFYING, SupportDocument.STATUS_PROCESSING}:
+        deadline_iso = compute_ds_contingency_deadline(doc.updated_at).isoformat()
         return {
             "status": "reconcile_pending",
             "title": "Verificación automática de transmisión",
-            "description": "NUVVI consultará el estado del Documento Soporte ante MATIAS sin duplicar el consecutivo.",
+            "description": (
+                "NUVVI consultará el estado del Documento Soporte ante MATIAS sin duplicar el consecutivo. "
+                f"Plazo normativo DS (48h desde día siguiente): {deadline_iso[:10]}."
+            ),
             "responsible": "NUVVI",
             "action_label": "Conciliar estado",
             "can_auto_recover": True,
+            "contingency_deadline_at": deadline_iso,
         }
 
     if doc.status == SupportDocument.STATUS_REJECTED:

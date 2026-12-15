@@ -119,7 +119,7 @@ def build_support_document_payload(
         "type_document_id": 11,
         "graphic_representation": 0,
         "send_email": 0,
-        "currency_id": int(doc.currency_id or 272),
+        "currency_id": 272,  # Siempre COP en raíz (regla DIAN FAD15a); divisa destino va en payment_exchange_rate
         "notes": doc.notes or "",
         "payments": [
             {
@@ -161,13 +161,20 @@ def build_support_document_payload(
             }
             for k, v in ret_groups.items()
         ]
-    if doc.currency != "COP" and doc.exchange_rate > Decimal("0"):
+    _attach_exchange_rate(payload, doc)
+    return payload
+
+
+def _attach_exchange_rate(payload: dict[str, Any], doc: SupportDocument) -> None:
+    """Agrega payment_exchange_rate (FAR03) sin alterar currency_id=272 en raíz (FAD15a)."""
+    if doc.currency != "COP" and doc.exchange_rate > Decimal("0") and doc.exchange_rate != Decimal("1"):
+        rate = float(doc.exchange_rate)
         payload["payment_exchange_rate"] = {
             "currency_id": int(doc.currency_id),
-            "exchange_rate": float(doc.exchange_rate),
+            "exchange_rate": rate,
+            "base_rate": rate,
             "rate_date": (doc.exchange_rate_date or doc.operation_date).isoformat(),
         }
-    return payload
 
 
 def build_adjustment_note_payload(
@@ -205,7 +212,7 @@ def build_adjustment_note_payload(
         "type_document_id": 15,
         "graphic_representation": 0,
         "send_email": 0,
-        "currency_id": int(src.currency_id or 272),
+        "currency_id": 272,
         "notes": note.notes or note.discrepancy_description,
         "discrepancy_response": {
             "reference_id": src.fiscal_number or src.prefix,
@@ -238,4 +245,5 @@ def build_adjustment_note_payload(
         payload["resolution_number"] = resolution_number
     if note.prefix:
         payload["prefix"] = note.prefix
+    _attach_exchange_rate(payload, src)
     return payload

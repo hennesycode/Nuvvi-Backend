@@ -141,3 +141,59 @@ def persist_support_response_files(doc: SupportDocument, response_data: dict[str
 
 def read_support_file_bytes(doc_file: SupportDocumentFile) -> bytes:
     return get_document_storage().get(doc_file.storage_key)
+
+
+def build_support_zip_bytes(doc: SupportDocument) -> bytes:
+    """Empaqueta en ZIP los archivos fiscales disponibles del Documento Soporte."""
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for f in doc.files.all():
+            try:
+                zf.writestr(f.file_name, read_support_file_bytes(f))
+            except Exception:
+                continue
+    return buf.getvalue()
+
+
+def send_support_document_email(doc: SupportDocument, *, recipient_email: str) -> dict[str, Any]:
+    """Envía representación y contenedor ZIP del Documento Soporte mediante el proveedor Brevo/SMTP."""
+    from django.conf import settings
+
+    from apps.invoicing.email_providers import EmailAttachment, EmailMessagePayload, get_email_provider
+
+    clean_to = str(recipient_email or "").strip()
+    if not clean_to:
+        raise ValueError("Indica un correo de destino válido.")
+
+    zip_bytes = build_support_zip_bytes(doc)
+    num = doc.fiscal_number or doc.prefix or str(doc.id)[:8]
+    subject = f"Documento Soporte Electrónico {num} · {doc.company.legal_name}"
+    html_body = render_support_document_html(doc)
+    text_body = (
+        f"Documento Soporte Electrónico {num}\n"
+        f"Emisor: {doc.company.legal_name}\n"
+        f"CUDS: {doc.cuds or 'Pendiente'}\n"
+        f"Total: {doc.total_fiscal}"
+    )
+    payload = EmailMessagePayload(
+        to=[clean_to],
+        subject=subject,
+        html_body=html_body,
+        text_body=text_body,
+        from_email=str(getattr(settings, "EMAIL_FROM_ADDRESS", "") or "").strip(),
+        from_name=str(getattr(settings, "EMAIL_FROM_NAME", "") or doc.company.legal_name or "NUVVI").strip(),
+        reply_to=str(getattr(settings, "EMAIL_REPLY_TO", "") or doc.company.email or "").strip(),
+        attachments=(
+            EmailAttachment(
+                filename=f"DS_{num}.zip",
+                content=zip_bytes,
+                mime_type="application/zip",
+            ),
+        ),
+    )
+    provider = get_email_provider()
+    result = provider.send(payload)
+    return {"sent": True, "to": clean_to, "provider_result": result}
