@@ -168,7 +168,7 @@ def _note_doc_payload(doc: ElectronicNoteDocument) -> dict:
         "size_bytes": doc.size_bytes,
         "sha256": doc.sha256,
         "created_at": doc.created_at,
-        "signed_path": f"/api/invoicing/note-documents/{doc.pk}/file/?token={token}",
+        "signed_path": f"/invoicing/note-documents/{doc.pk}/file/?token={token}",
     }
 
 
