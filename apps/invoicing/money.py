@@ -353,20 +353,20 @@ def build_matias_money(result, sources):
                 tax_totals.append(
                     {
                         "tax_id": tax["tax_id"],
-                        "tax_amount": float(tax["amount"]),
-                        "taxable_amount": 0,
-                        "percent": 0,
-                        "per_unit_amount": float(tax["per_unit_amount"]),
-                        "base_unit_measure": float(line["quantity"]),
+                        "tax_amount": f"{tax['amount']:.2f}",
+                        "taxable_amount": "0.00",
+                        "percent": "0.00",
+                        "per_unit_amount": f"{tax['per_unit_amount']:.4f}",
+                        "base_unit_measure": f"{line['quantity']:f}",
                     }
                 )
             else:
                 tax_totals.append(
                     {
                         "tax_id": tax["tax_id"],
-                        "tax_amount": float(tax["amount"]),
-                        "taxable_amount": float(tax["taxable_base"]),
-                        "percent": float(tax["rate"]),
+                        "tax_amount": f"{tax['amount']:.2f}",
+                        "taxable_amount": f"{tax['taxable_base']:.2f}",
+                        "percent": f"{tax['rate']:.2f}",
                     }
                 )
         item = {
@@ -390,9 +390,9 @@ def build_matias_money(result, sources):
     document_taxes = [
         {
             "tax_id": group["tax_id"],
-            "tax_amount": float(group["amount"]),
-            "taxable_amount": float(group["taxable_base"]),
-            "percent": float(group["rate"]) if group["kind"] == LINE_KIND_PERCENT else 0,
+            "tax_amount": f"{group['amount']:.2f}",
+            "taxable_amount": f"{group['taxable_base']:.2f}",
+            "percent": f"{group['rate']:.2f}" if group["kind"] == LINE_KIND_PERCENT else "0.00",
         }
         for group in result["tax_groups"]
     ]

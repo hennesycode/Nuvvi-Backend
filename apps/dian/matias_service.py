@@ -805,12 +805,14 @@ def validate_preparation_payload(document_type, payload):
         raise ValueError("Preparación bloqueada: falta verificar el esquema UBL y los endpoints de este documento con MATIAS/DIAN.")
     if document_type.startswith("payroll"):
         raise ValueError("La preparación de nómina está bloqueada hasta validar el esquema UBL de nómina con MATIAS/DIAN.")
-    required_fields = {"type_document_id", "customer", "payment_form", "payment_method", "legal_monetary_totals", "invoice_lines"}
+    required_fields = {"type_document_id", "payments", "lines", "legal_monetary_totals"}
     missing_fields = sorted(required_fields - payload.keys())
     if missing_fields:
         raise ValueError("Payload DIAN incompleto. Faltan campos obligatorios: " + ", ".join(missing_fields))
-    if not isinstance(payload.get("customer"), dict) or not isinstance(payload.get("invoice_lines"), list) or not payload["invoice_lines"]:
-        raise ValueError("El payload DIAN requiere un cliente y al menos una línea de detalle válidos.")
+    if not isinstance(payload.get("lines"), list) or not payload["lines"]:
+        raise ValueError("El payload DIAN requiere al menos una línea de detalle válida.")
+    if not isinstance(payload.get("payments"), list) or not payload["payments"]:
+        raise ValueError("El payload DIAN requiere al menos un medio de pago válido.")
 
 
 def require_paid_subscription_access(subscription, *, at, company, module):

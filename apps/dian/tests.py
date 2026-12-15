@@ -149,9 +149,9 @@ class MatiasDocumentationContractTests(SimpleTestCase):
         with self.assertRaisesMessage(ValueError, "Faltan campos obligatorios"):
             validate_preparation_payload("invoice", {"type_document_id": 1})
         payload = {
-            "type_document_id": 1, "customer": {"identification": "1"},
-            "payment_form": 1, "payment_method": 1,
-            "legal_monetary_totals": {}, "invoice_lines": [{"id": 1}],
+            "type_document_id": 7, "customer": {"dni": "1"},
+            "payments": [{"payment_method_id": 1, "means_payment_id": 10, "value_paid": "100.00"}],
+            "legal_monetary_totals": {}, "lines": [{"id": 1}],
         }
         validate_preparation_payload("invoice", payload)
         with self.assertRaisesMessage(ValueError, "nómina está bloqueada"):

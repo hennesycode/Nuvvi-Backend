@@ -722,3 +722,42 @@ class RadianAdminOverviewView(APIView):
                 "companies": rows,
             }
         )
+
+
+class RadianReceptionsExportZipView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        company, _, _ = resolve_portal_company(request)
+        from .services.matias_client import call_matias_radian
+
+        try:
+            res = call_matias_radian(
+                company,
+                "/events/document-receptions/export-zip",
+                method="POST",
+                payload=request.data if isinstance(request.data, dict) else {},
+                timeout=30,
+            )
+        except RadianIntegrationError as exc:
+            return _handle_radian_error(exc)
+        return Response(res.get("data") or {}, status=res.get("status_code") or 200)
+
+
+class RadianReceptionsExportZipStatusView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, export_id):
+        company, _, _ = resolve_portal_company(request)
+        from .services.matias_client import call_matias_radian
+
+        try:
+            res = call_matias_radian(
+                company,
+                f"/events/document-receptions/export-zip/{export_id}",
+                method="GET",
+                timeout=20,
+            )
+        except RadianIntegrationError as exc:
+            return _handle_radian_error(exc)
+        return Response(res.get("data") or {}, status=res.get("status_code") or 200)

@@ -99,7 +99,12 @@ def create_adjustment_note_draft(
         qty = Decimal(str(l.get("quantity") or "1"))
         price = Decimal(str(l.get("unit_price") or "0"))
         ext = q2(qty * price)
-        t_amt = q2(l.get("tax_amount") or "0")
+        if l.get("tax_amount") is not None:
+            t_amt = q2(l.get("tax_amount") or "0")
+        elif l.get("tax_percent") is not None:
+            t_amt = q2(ext * Decimal(str(l.get("tax_percent") or "0")) / Decimal("100"))
+        else:
+            t_amt = Decimal("0.00")
         r_amt = q2(l.get("retention_amount") or "0")
         subtotal += ext
         tax_total += t_amt
@@ -163,8 +168,12 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
 
     with transaction.atomic():
         locked = SupportAdjustmentNote.objects.select_for_update().select_related("source_document").get(pk=note.pk)
-        if locked.status in {SupportDocument.STATUS_VALIDATED, SupportDocument.STATUS_PROCESSING}:
-            raise AdjustmentNoteError("La Nota de Ajuste ya fue validada o está en proceso.", code="already_processed", status_code=409)
+        if locked.status in {
+            SupportDocument.STATUS_VALIDATED,
+            SupportDocument.STATUS_PROCESSING,
+            SupportDocument.STATUS_VERIFYING,
+        }:
+            raise AdjustmentNoteError("La Nota de Ajuste ya fue validada, está en proceso o verificando.", code="already_processed", status_code=409)
 
         cfg = get_or_create_ds_config(locked.company)
         is_patch_retry = bool(locked.status == SupportDocument.STATUS_REJECTED and locked.remote_uuid)
@@ -173,7 +182,7 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
         payload = build_adjustment_note_payload(
             locked,
             resolution_number=cfg.na_resolution_number or cfg.ds_resolution_number,
-            idempotency_key=str(locked.document_uuid if is_patch_retry else idem_key),
+            idempotency_key=str(locked.document_uuid),
         )
         locked.status = SupportDocument.STATUS_PROCESSING
         locked.last_error = ""
@@ -210,6 +219,8 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
             attempt.status = "accepted"
             attempt.http_status = 200
             attempt.save()
+            from apps.support_documents.services.documents import persist_support_response_files
+            persist_support_response_files(n, {"uuid": str(n.document_uuid), "XmlDocumentKey": sim_cuds})
             return n
 
     endpoint = (
@@ -252,6 +263,9 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
             attempt.http_status = res.get("status_code")
             attempt.response_payload = data
             attempt.save()
+            if accepted:
+                from apps.support_documents.services.documents import persist_support_response_files
+                persist_support_response_files(n, data)
             return n
     except RadianIntegrationError as exc:
         with transaction.atomic():
@@ -267,19 +281,36 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
 
 
 def reconcile_adjustment_note(note: SupportAdjustmentNote) -> SupportAdjustmentNote:
-    """Consulta GET /documents/{uuid} antes de reintentar una Nota de Ajuste incierta."""
+    """Consulta estado en MATIAS (dataRecord/shipping_history) antes de reintentar una Nota de Ajuste incierta."""
+    from apps.dian.matias_service import decrypt_secret
+    from apps.dian.fiscal_engine import query_matias_status
+    from apps.radian.services.matias_client import resolve_matias_context
+    from apps.support_documents.services.documents import persist_support_response_files
+
+    conn, link = resolve_matias_context(note.company)
+    token = decrypt_secret(conn.encrypted_access_token)
     lookup_uuid = note.remote_uuid or str(note.document_uuid)
-    res = call_matias_radian(note.company, f"/documents/{lookup_uuid}", method="GET")
-    data = res.get("data") or {}
-    accepted, _, dian_msg = _is_dian_accepted(data)
-    if accepted:
+    q_res = query_matias_status(
+        conn,
+        token=token,
+        client_uuid=(link.matias_client_uuid if link else "") or "",
+        lookup_uuid=lookup_uuid,
+        track_id=note.cuds if note.cuds else "",
+    )
+    classification = q_res["classification"]
+    extracted = q_res["extracted"]
+    data = extracted["primary"]
+    if classification == "accepted":
         with transaction.atomic():
             n = SupportAdjustmentNote.objects.select_for_update().get(pk=note.pk)
             src = SupportDocument.objects.select_for_update().get(pk=n.source_document_id)
             n.status = SupportDocument.STATUS_VALIDATED
-            n.cuds = str(data.get("XmlDocumentKey") or n.cuds or "")
+            n.remote_uuid = extracted["shipping_history_uuid"] or n.remote_uuid
+            n.cuds = extracted["cufe"] or n.cuds
+            if extracted["fiscal_number"] and not n.fiscal_number:
+                n.fiscal_number = extracted["fiscal_number"]
             n.last_error = ""
-            n.save(update_fields=["status", "cuds", "last_error", "updated_at"])
+            n.save(update_fields=["status", "remote_uuid", "cuds", "fiscal_number", "last_error", "updated_at"])
             if n.correction_type in {
                 SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION,
                 SupportAdjustmentNote.CORRECTION_SUPPLIER,
@@ -288,8 +319,12 @@ def reconcile_adjustment_note(note: SupportAdjustmentNote) -> SupportAdjustmentN
             else:
                 src.commercial_status = SupportDocument.COMMERCIAL_ADJUSTED
             src.save(update_fields=["commercial_status", "updated_at"])
-            return n
-    elif dian_msg:
+        persist_support_response_files(n, data)
+        return n
+    if classification == "rejected":
+        dian_msg = str((extracted["fiscal"] or {}).get("StatusMessage") or data.get("message") or "Nota de Ajuste rechazada.")
+        note.status = SupportDocument.STATUS_REJECTED
+        note.remote_uuid = extracted["shipping_history_uuid"] or note.remote_uuid
         note.last_error = dian_msg
-        note.save(update_fields=["last_error", "updated_at"])
+        note.save(update_fields=["status", "remote_uuid", "last_error", "updated_at"])
     return note

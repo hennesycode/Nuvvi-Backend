@@ -3,6 +3,8 @@ from django.urls import path
 from .views import (
     AdjustmentNoteEmitView,
     AdjustmentNoteListCreateView,
+    SupportAdjustmentNoteSendEmailView,
+    SupportAdjustmentNoteZipDownloadView,
     SupportDocumentAdminOverviewView,
     SupportDocumentCloneView,
     SupportDocumentConfigView,
@@ -33,5 +35,7 @@ urlpatterns = [
     path("operations/group/", WeeklyOperationsGroupView.as_view(), name="ds-operations-group"),
     path("adjustment-notes/", AdjustmentNoteListCreateView.as_view(), name="ds-na-list-create"),
     path("adjustment-notes/<uuid:note_id>/emit/", AdjustmentNoteEmitView.as_view(), name="ds-na-emit"),
+    path("adjustment-notes/<uuid:note_id>/zip/", SupportAdjustmentNoteZipDownloadView.as_view(), name="ds-na-zip"),
+    path("adjustment-notes/<uuid:note_id>/send-email/", SupportAdjustmentNoteSendEmailView.as_view(), name="ds-na-send-email"),
     path("admin/overview/", SupportDocumentAdminOverviewView.as_view(), name="ds-admin-overview"),
 ]

@@ -111,7 +111,8 @@ def reserve_resources(invoice):
         invoice = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
         if invoice.status == SalesInvoice.STATUS_VALIDATED:
             raise EmissionError("La factura ya está validada.", code="invoice_final")
-        if invoice.inventory_state != "confirmed" and invoice.inventory_state != "reserved":
+        skip_inventory = bool((invoice.customer_snapshot or {}).get("skip_inventory_deduction"))
+        if invoice.inventory_state != "confirmed" and invoice.inventory_state != "reserved" and not skip_inventory:
             if not invoice.location_id:
                 raise EmissionError("La factura no tiene ubicación de salida.", code="location_required")
             quantities: dict[int, Decimal] = {}
@@ -262,25 +263,10 @@ def _extract_fiscal_number(data):
 
 
 def _response_classification(response):
-    data = response.get("data") if isinstance(response.get("data"), dict) else {}
-    fiscal = data.get("response") if isinstance(data.get("response"), dict) else None
-    status = response.get("status_code") or 0
-    code = str(data.get("error_code") or data.get("code") or (fiscal or {}).get("StatusCode") or "")
-    if response.get("error_type") == "TIMEOUT" or status in (0, 409, 500, 502, 503, 504):
-        return "uncertain", code, data
-    if status in (400, 404):
-        return "uncertain", code or "UUID_ALREADY_USED", data
-    if status == 422:
-        return "rejected", code or "VALIDATION_ERROR", data
-    if fiscal and fiscal.get("IsValid") == "true" and str(fiscal.get("StatusCode")) == "00":
-        return "accepted", code or "00", data
-    if fiscal and str(fiscal.get("StatusCode")) == "98":
-        return "uncertain", "98", data
-    if fiscal and fiscal.get("IsValid") == "false":
-        return "rejected", code or "DIAN_REJECTED", data
-    if not response.get("ok"):
-        return "uncertain", code, data
-    return "uncertain", code or "UNCONFIRMED", data
+    from apps.dian.fiscal_engine import classify_matias_response
+
+    classification, code, extracted = classify_matias_response(response)
+    return classification, code, extracted["primary"], extracted
 
 
 def _apply_accepted(invoice, attempt, data, actor=None):
@@ -452,12 +438,25 @@ def process_attempt(attempt_id, actor=None):
             release_resources(invoice)
             return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
         query = urlencode({"client_uuid": link.matias_client_uuid})
+        prior_rejected_uuid = (
+            invoice.emission_attempts.filter(
+                status=InvoiceEmissionAttempt.STATUS_REJECTED,
+            )
+            .exclude(matias_uuid="")
+            .order_by("-attempt_number")
+            .values_list("matias_uuid", flat=True)
+            .first()
+            or ""
+        )
+        is_patch_retry = bool(prior_rejected_uuid)
+        endpoint = f"/auto-increment/invoices/{prior_rejected_uuid}?{query}" if is_patch_retry else f"/auto-increment/invoices?{query}"
+        method = "PATCH" if is_patch_retry else "POST"
         SalesInvoice.objects.filter(pk=invoice.pk).update(status=SalesInvoice.STATUS_SENDING, sent_at=timezone.now(), updated_at=timezone.now())
         try:
             response = matias_request(
                 connection,
-                f"/auto-increment/invoices?{query}",
-                method="POST",
+                endpoint,
+                method=method,
                 token=token,
                 payload=preparation.payload,
                 timeout=25,
@@ -471,12 +470,14 @@ def process_attempt(attempt_id, actor=None):
                 "data": {},
                 "error": "Fallo de comunicación con el proveedor.",
             }
-    classification, code, data = _response_classification(response)
-    fiscal = data.get("response") if isinstance(data.get("response"), dict) else {}
+    classification, code, data, extracted = _response_classification(response)
+    fiscal = extracted["fiscal"] or {}
+    remote_uuid = extracted["shipping_history_uuid"] or str(data.get("uuid") or "")
+    zip_key = extracted["zip_key"]
     InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
         http_status=response.get("status_code"),
         provider_code=code,
-        matias_uuid=str(data.get("uuid") or ""),
+        matias_uuid=remote_uuid,
         dian_status_code=str(fiscal.get("StatusCode") or ""),
         message=str(data.get("message") or fiscal.get("StatusMessage") or response.get("error") or "")[:2000],
         response_summary={
@@ -484,11 +485,22 @@ def process_attempt(attempt_id, actor=None):
             "StatusCode": fiscal.get("StatusCode"),
             "StatusMessage": fiscal.get("StatusMessage"),
             "IsValid": fiscal.get("IsValid"),
-            "uuid": data.get("uuid"),
-            "warning_codes": [w.get("code") for w in data.get("warnings", []) if isinstance(w, dict)],
+            "uuid": remote_uuid,
+            "zip_key": zip_key,
+            "warning_codes": extracted["warning_codes"],
         },
         updated_at=timezone.now(),
     )
+    if classification == "zip_pending" and zip_key:
+        SalesInvoice.objects.filter(pk=invoice.pk).update(
+            status=SalesInvoice.STATUS_UNCERTAIN,
+            last_error="Enviada al set de pruebas DIAN (ZipKey pendiente de verificación).",
+            updated_at=timezone.now(),
+        )
+        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+            status=InvoiceEmissionAttempt.STATUS_UNCERTAIN, updated_at=timezone.now()
+        )
+        return reconcile_attempt(attempt.pk, actor=actor)
     if classification == "accepted":
         _apply_accepted(invoice, attempt, data, actor=actor)
         if not attempt.simulated:
@@ -608,6 +620,8 @@ def start_emission(invoice, preparation, *, actor=None, simulate=False, simulati
 
 
 def reconcile_attempt(attempt_id, actor=None):
+    from apps.dian.fiscal_engine import query_matias_status
+
     attempt = InvoiceEmissionAttempt.objects.select_related("invoice", "company").get(pk=attempt_id)
     invoice = attempt.invoice
     if invoice.status == SalesInvoice.STATUS_VALIDATED:
@@ -617,15 +631,33 @@ def reconcile_attempt(attempt_id, actor=None):
         return attempt
     connection, link = _connection(attempt.company)
     token = decrypt_secret(connection.encrypted_access_token)
+    zip_key = str((attempt.response_summary or {}).get("zip_key") or "")
+    track_id = invoice.cufe if attempt.dian_status_code == "98" and invoice.cufe else ""
     lookup = attempt.matias_uuid or str(attempt.document_uuid)
-    query = urlencode({"client_uuid": link.matias_client_uuid})
-    response = matias_request(connection, f"/documents/{lookup}?{query}", token=token, timeout=20)
-    classification, code, data = _response_classification(response)
+    q_res = query_matias_status(
+        connection,
+        token=token,
+        client_uuid=link.matias_client_uuid,
+        lookup_uuid=lookup,
+        track_id=track_id,
+        zip_key=zip_key,
+    )
+    classification = q_res["classification"]
+    extracted = q_res["extracted"]
+    data = extracted["primary"]
     if classification == "accepted":
         _apply_accepted(invoice, attempt, data, actor=actor)
-        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(status=InvoiceEmissionAttempt.STATUS_VALIDATED, updated_at=timezone.now())
+        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+            status=InvoiceEmissionAttempt.STATUS_VALIDATED,
+            matias_uuid=extracted["shipping_history_uuid"] or attempt.matias_uuid,
+            updated_at=timezone.now(),
+        )
     elif classification == "rejected":
         release_resources(invoice)
         SalesInvoice.objects.filter(pk=invoice.pk).update(status=SalesInvoice.STATUS_REJECTED, updated_at=timezone.now())
-        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(status=InvoiceEmissionAttempt.STATUS_REJECTED, updated_at=timezone.now())
+        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+            status=InvoiceEmissionAttempt.STATUS_REJECTED,
+            matias_uuid=extracted["shipping_history_uuid"] or attempt.matias_uuid,
+            updated_at=timezone.now(),
+        )
     return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)

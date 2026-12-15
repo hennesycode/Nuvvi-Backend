@@ -285,6 +285,41 @@ class SupportDocumentSendEmailView(APIView):
         return Response(res)
 
 
+class SupportAdjustmentNoteZipDownloadView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, note_id):
+        company, _, _ = resolve_portal_company(request)
+        note = SupportAdjustmentNote.objects.filter(
+            id=note_id, company=company, environment=company.environment
+        ).first()
+        if not note:
+            return Response({"detail": "Nota de Ajuste no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        zip_bytes = build_support_zip_bytes(note)
+        num = note.fiscal_number or note.prefix or str(note.id)[:8]
+        resp = HttpResponse(zip_bytes, content_type="application/zip")
+        resp["Content-Disposition"] = f'attachment; filename="NA_{num}.zip"'
+        return resp
+
+
+class SupportAdjustmentNoteSendEmailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, note_id):
+        company, _, _ = resolve_portal_company(request)
+        note = SupportAdjustmentNote.objects.select_related("source_document__supplier__contact").filter(
+            id=note_id, company=company, environment=company.environment
+        ).first()
+        if not note:
+            return Response({"detail": "Nota de Ajuste no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        recipient = str(request.data.get("recipient_email") or note.source_document.supplier.contact.email or "").strip()
+        try:
+            res = send_support_document_email(note, recipient_email=recipient)
+        except Exception as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(res)
+
+
 class SupportDocumentFileDownloadView(APIView):
     permission_classes = [IsAuthenticated]
 

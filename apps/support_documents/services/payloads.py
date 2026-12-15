@@ -186,8 +186,13 @@ def build_adjustment_note_payload(
     """Payload oficial MATIAS UBL 2.1 para POST /auto-increment/adjustment-notes (type_document_id=15)."""
     src = note.source_document
     src_date = (src.issue_date.date() if src.issue_date else src.operation_date).isoformat()
-    lines_payload = [
-        {
+    tax_groups: dict[str, dict[str, Decimal]] = defaultdict(
+        lambda: {"tax_amount": Decimal("0.00"), "taxable_amount": Decimal("0.00")}
+    )
+    taxable_total = Decimal("0.00")
+    lines_payload = []
+    for line in note.lines.all():
+        line_item: dict[str, Any] = {
             "invoiced_quantity": f"{line.quantity:.2f}",
             "quantity_units_id": "1093",
             "line_extension_amount": f"{line.line_extension_amount:.2f}",
@@ -203,8 +208,27 @@ def build_adjustment_note_payload(
                 "description_code": "1",
             },
         }
-        for line in note.lines.all()
-    ]
+        line_tax_amt = Decimal(str(getattr(line, "tax_amount", 0) or 0))
+        if hasattr(line, "tax_percent") and getattr(line, "tax_percent") is not None:
+            line_tax_pct = Decimal(str(getattr(line, "tax_percent") or 0))
+        elif line_tax_amt > Decimal("0.00") and line.line_extension_amount > Decimal("0.00"):
+            line_tax_pct = (line_tax_amt * Decimal("100") / line.line_extension_amount).quantize(Decimal("0.01"))
+        else:
+            line_tax_pct = Decimal("0.00")
+        if line_tax_amt > Decimal("0.00") or line_tax_pct > Decimal("0.00"):
+            pct_key = f"{line_tax_pct:.2f}"
+            tax_groups[pct_key]["tax_amount"] += line_tax_amt
+            tax_groups[pct_key]["taxable_amount"] += line.line_extension_amount
+            taxable_total += line.line_extension_amount
+            line_item["tax_totals"] = [
+                {
+                    "tax_id": "1",
+                    "tax_amount": f"{line_tax_amt:.2f}",
+                    "taxable_amount": f"{line.line_extension_amount:.2f}",
+                    "percent": pct_key,
+                }
+            ]
+        lines_payload.append(line_item)
 
     payload: dict[str, Any] = {
         "uuid": str(idempotency_key or note.document_uuid),
@@ -236,11 +260,21 @@ def build_adjustment_note_payload(
         "lines": lines_payload,
         "legal_monetary_totals": {
             "line_extension_amount": f"{note.subtotal_amount:.2f}",
-            "tax_exclusive_amount": f"{note.subtotal_amount:.2f}",
+            "tax_exclusive_amount": f"{(taxable_total if tax_groups else note.subtotal_amount):.2f}",
             "tax_inclusive_amount": f"{note.total_fiscal:.2f}",
             "payable_amount": f"{note.total_fiscal:.2f}",
         },
     }
+    if tax_groups:
+        payload["tax_totals"] = [
+            {
+                "tax_id": "1",
+                "tax_amount": f"{v['tax_amount']:.2f}",
+                "taxable_amount": f"{v['taxable_amount']:.2f}",
+                "percent": k,
+            }
+            for k, v in tax_groups.items()
+        ]
     if resolution_number:
         payload["resolution_number"] = resolution_number
     if note.prefix:

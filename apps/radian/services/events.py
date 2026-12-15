@@ -277,7 +277,7 @@ def send_tacit_acceptance_034(
         if goods_receipt_date:
             payload["goods_receipt_date"] = goods_receipt_date
 
-        event, _ = RadianEvent.objects.select_for_update().get_or_create(
+        event, created = RadianEvent.objects.select_for_update().get_or_create(
             document=locked_doc,
             event_code=RadianEvent.CODE_034,
             defaults={
@@ -287,6 +287,12 @@ def send_tacit_acceptance_034(
                 "notes": (notes or "")[:200],
             },
         )
+        if not created:
+            if event.status == RadianEvent.STATUS_ACCEPTED:
+                raise RadianIntegrationError("La aceptación tácita 034 ya fue aceptada.", error_code="already_accepted", status_code=409)
+            event.status = RadianEvent.STATUS_PROCESSING
+            event.notes = (notes or event.notes or "")[:200]
+            event.save(update_fields=["status", "notes", "updated_at"])
         attempt = RadianEventAttempt.objects.create(
             event=event,
             attempt_number=event.attempts.count() + 1,
@@ -294,35 +300,67 @@ def send_tacit_acceptance_034(
             request_payload=payload,
         )
 
-    res = call_matias_radian(
-        company,
-        f"/events/tacit-acceptance/{locked_doc.cufe_cude}",
-        method="POST",
-        payload=payload,
-        timeout=45,
-    )
-    data = res.get("data") or {}
-    with transaction.atomic():
-        ev = RadianEvent.objects.select_for_update().get(pk=event.pk)
-        doc_ref = RadianDocument.objects.select_for_update().get(pk=locked_doc.pk)
-        ev.status = RadianEvent.STATUS_ACCEPTED
-        ev.event_number = str(data.get("event_number") or ev.event_number or "")
-        ev.cude = str(data.get("cude") or ev.cude or "")
-        ev.event_at = timezone.now()
-        ev.dian_response_payload = data
-        ev.dian_status_message = str(data.get("note") or data.get("message") or "Aceptación tácita registrada.")
-        ev.save()
-
-        attempt.http_status = res.get("status_code")
-        attempt.outcome = "accepted"
-        attempt.response_payload = data
-        attempt.save(update_fields=["http_status", "outcome", "response_payload"])
-
-        _record_event_usage(company, config.environment, doc_ref, ev)
-        doc_ref.radian_state = compute_document_radian_state(doc_ref)
-        doc_ref.save(update_fields=["radian_state", "updated_at"])
-        sync_document_deadline(doc_ref)
-        return ev
+    try:
+        res = call_matias_radian(
+            company,
+            f"/events/tacit-acceptance/{locked_doc.cufe_cude}",
+            method="POST",
+            payload=payload,
+            timeout=45,
+        )
+        data = res.get("data") or {}
+        accepted = _is_dian_accepted_response(data)
+        inner = data.get("data") if isinstance(data.get("data"), dict) else data
+        dian_code = str(inner.get("StatusCode") or "")
+        dian_msg = str(inner.get("StatusMessage") or data.get("message") or "")
+        with transaction.atomic():
+            ev = RadianEvent.objects.select_for_update().get(pk=event.pk)
+            doc_ref = RadianDocument.objects.select_for_update().get(pk=locked_doc.pk)
+            if accepted or not dian_code:
+                ev.status = RadianEvent.STATUS_ACCEPTED
+                ev.event_number = str(data.get("event_number") or ev.event_number or "")
+                ev.cude = str(data.get("cude") or ev.cude or "")
+                ev.event_at = timezone.now()
+                ev.dian_response_payload = data
+                ev.dian_status_message = str(data.get("note") or data.get("message") or "Aceptación tácita registrada.")
+                ev.save()
+                attempt.http_status = res.get("status_code")
+                attempt.outcome = "accepted"
+                attempt.response_payload = data
+                attempt.save(update_fields=["http_status", "outcome", "response_payload"])
+                _record_event_usage(company, config.environment, doc_ref, ev)
+            else:
+                ev.status = RadianEvent.STATUS_REJECTED
+                ev.dian_response_payload = data
+                ev.dian_status_code = dian_code
+                ev.dian_status_message = dian_msg or "Aceptación tácita rechazada."
+                ev.save()
+                attempt.http_status = res.get("status_code")
+                attempt.outcome = "rejected"
+                attempt.error_code = dian_code
+                attempt.error_message = ev.dian_status_message
+                attempt.response_payload = data
+                attempt.save()
+            doc_ref.radian_state = compute_document_radian_state(doc_ref)
+            doc_ref.save(update_fields=["radian_state", "updated_at"])
+            sync_document_deadline(doc_ref)
+            return ev
+    except RadianIntegrationError as exc:
+        is_uncertain = exc.status_code in {0, 409, 500, 502, 503, 504}
+        with transaction.atomic():
+            ev = RadianEvent.objects.select_for_update().get(pk=event.pk)
+            ev.status = RadianEvent.STATUS_UNKNOWN if is_uncertain else RadianEvent.STATUS_REJECTED
+            ev.dian_status_code = exc.error_code or ""
+            ev.dian_status_message = exc.message
+            ev.dian_response_payload = exc.payload or {}
+            ev.save(update_fields=["status", "dian_status_code", "dian_status_message", "dian_response_payload", "updated_at"])
+            attempt.http_status = exc.status_code or None
+            attempt.outcome = "unknown" if is_uncertain else "rejected"
+            attempt.error_code = exc.error_code or "radian_034_error"
+            attempt.error_message = exc.message
+            attempt.response_payload = exc.payload or {}
+            attempt.save()
+        raise
 
 
 def cancel_pending_event(company: Company, event: RadianEvent) -> RadianEvent:

@@ -41,6 +41,8 @@ from .models import (
     MatiasWebhookSubscription,
     PaperContingencyInvoice,
     SalesInvoice,
+    SalesInvoiceLine,
+    SalesInvoicePayment,
 )
 
 
@@ -401,6 +403,8 @@ class MatiasWebhookView(APIView):
                         ContingencyEngine.mark_regularized_for_document(note=note)
                         FiscalHealthMonitor.record_success(FiscalServiceState.SERVICE_DIAN, note.company.environment)
 
+                event.processing_status = MatiasWebhookEvent.STATUS_PROCESSED
+            elif event_type.startswith("email.") or event_type == "bulk.batch.completed":
                 event.processing_status = MatiasWebhookEvent.STATUS_PROCESSED
             else:
                 event.processing_status = MatiasWebhookEvent.STATUS_IGNORED
@@ -788,6 +792,32 @@ class MatiasWebhookSubscriptionView(APIView):
         matias_webhook_id = (request.data.get("matias_webhook_id") or "").strip()[:120]
 
         conn = get_connection(company.environment)
+        if conn and conn.enabled and callback_url and not matias_webhook_id:
+            try:
+                from apps.companies.models import CompanyProviderLink
+                from apps.dian.encryption import decrypt_secret
+                from apps.dian.matias_service import matias_request
+
+                link = CompanyProviderLink.objects.filter(
+                    company=company, environment=company.environment, provider="matias"
+                ).first()
+                if link and link.matias_client_uuid and conn.encrypted_access_token:
+                    token = decrypt_secret(conn.encrypted_access_token)
+                    reg_res = matias_request(
+                        conn,
+                        f"/webhooks?client_uuid={link.matias_client_uuid}",
+                        method="POST",
+                        token=token,
+                        payload={"name": name, "url": callback_url, "events": events},
+                        timeout=15,
+                    )
+                    if reg_res.get("ok") and isinstance(reg_res.get("data"), dict):
+                        reg_data = reg_res["data"].get("data") or reg_res["data"]
+                        if isinstance(reg_data, dict):
+                            matias_webhook_id = str(reg_data.get("id") or matias_webhook_id)[:120]
+                            raw_secret = str(reg_data.get("secret") or raw_secret).strip()
+            except Exception:
+                pass
         sub = MatiasWebhookSubscription.objects.create(
             company=company,
             connection=conn,
@@ -887,6 +917,26 @@ class PaperContingencyRegularizeView(APIView):
                 total=paper.total,
                 currency=paper.currency,
                 created_by=request.user,
+            )
+            SalesInvoiceLine.objects.create(
+                invoice=invoice,
+                position=1,
+                product_name=f"Regularización contingencia Tipo 03 ({paper.contingency_prefix}{paper.contingency_number})",
+                description=paper.reason or "Transcripción factura contingencia en papel",
+                quantity=Decimal("1.000"),
+                unit_price=paper.subtotal,
+                net_unit_price=paper.subtotal,
+                gross_amount=paper.subtotal,
+                discount_amount=Decimal("0.00"),
+                net_amount=paper.subtotal,
+                tax_amount=paper.tax_amount,
+                total=paper.total,
+            )
+            SalesInvoicePayment.objects.create(
+                invoice=invoice,
+                payment_method_id=1,
+                means_payment_id=10,
+                value_paid=paper.total,
             )
             paper.electronic_invoice = invoice
             paper.status = PaperContingencyInvoice.STATUS_LINKED

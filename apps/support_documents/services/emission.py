@@ -98,7 +98,7 @@ def emit_support_document(
         payload = build_support_document_payload(
             locked,
             resolution_number=cfg.ds_resolution_number or locked.resolution_number,
-            idempotency_key=str(locked.document_uuid if is_patch_retry else idem_key),
+            idempotency_key=str(locked.document_uuid),
         )
         payload_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
@@ -215,19 +215,46 @@ def emit_support_document(
 
 
 def reconcile_support_document(doc: SupportDocument) -> SupportDocument:
-    """Consulta GET /documents/{uuid} antes de cualquier reintento para evitar duplicados."""
+    """Consulta estado en MATIAS (unificando dataRecord/shipping_history) antes de reintentar."""
+    from apps.dian.fiscal_engine import query_matias_status
+    from apps.radian.services.matias_client import resolve_matias_context
+    from apps.dian.matias_service import decrypt_secret
+
+    conn, link = resolve_matias_context(doc.company)
+    token = decrypt_secret(conn.encrypted_access_token)
     lookup_uuid = doc.remote_uuid or str(doc.document_uuid)
-    res = call_matias_radian(doc.company, f"/documents/{lookup_uuid}", method="GET")
-    data = res.get("data") or {}
-    accepted, _, dian_msg = _is_dian_accepted(data)
-    if accepted:
-        doc.status = SupportDocument.STATUS_VALIDATED
-        doc.cuds = str(data.get("XmlDocumentKey") or doc.cuds or "")
-        doc.issue_date = doc.issue_date or timezone.now()
-        doc.last_error = ""
-        doc.save(update_fields=["status", "cuds", "issue_date", "last_error", "updated_at"])
-        persist_support_response_files(doc, data)
-    elif dian_msg:
-        doc.last_error = dian_msg
-        doc.save(update_fields=["last_error", "updated_at"])
+    q_res = query_matias_status(
+        conn,
+        token=token,
+        client_uuid=(link.matias_client_uuid if link else "") or "",
+        lookup_uuid=lookup_uuid,
+        track_id=doc.cuds if doc.cuds else "",
+    )
+    classification = q_res["classification"]
+    extracted = q_res["extracted"]
+    data = extracted["primary"]
+    if classification == "accepted":
+        with transaction.atomic():
+            locked = SupportDocument.objects.select_for_update().get(pk=doc.pk)
+            locked.status = SupportDocument.STATUS_VALIDATED
+            locked.remote_uuid = extracted["shipping_history_uuid"] or locked.remote_uuid
+            locked.cuds = extracted["cufe"] or locked.cuds
+            if extracted["fiscal_number"] and not locked.fiscal_number:
+                locked.fiscal_number = extracted["fiscal_number"]
+            locked.issue_date = locked.issue_date or timezone.now()
+            locked.last_error = ""
+            locked.save(update_fields=["status", "remote_uuid", "cuds", "fiscal_number", "issue_date", "last_error", "updated_at"])
+            balance = _active_balance(locked.company)
+            if balance and balance.committed_documents > 0:
+                balance.committed_documents = max(0, balance.committed_documents - 1)
+                balance.consumed_documents += 1
+                balance.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
+        persist_support_response_files(locked, data)
+        return locked
+    if classification == "rejected":
+        msg = str((extracted["fiscal"] or {}).get("StatusMessage") or data.get("message") or "Documento Soporte rechazado.")
+        doc.status = SupportDocument.STATUS_REJECTED
+        doc.remote_uuid = extracted["shipping_history_uuid"] or doc.remote_uuid
+        doc.last_error = msg
+        doc.save(update_fields=["status", "remote_uuid", "last_error", "updated_at"])
     return doc

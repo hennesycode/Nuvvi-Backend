@@ -222,6 +222,11 @@ def process_note_attempt(attempt_id, actor=None):
     if attempt.status in (ElectronicNoteEmissionAttempt.STATUS_VALIDATED, ElectronicNoteEmissionAttempt.STATUS_REJECTED):
         return attempt
 
+    prior_rejected = note.emission_attempts.filter(
+        status=ElectronicNoteEmissionAttempt.STATUS_REJECTED
+    ).exists()
+    was_rejected = note.status == ElectronicNote.STATUS_REJECTED or prior_rejected
+
     attempt.status = ElectronicNoteEmissionAttempt.STATUS_SENDING
     attempt.save(update_fields=["status", "updated_at"])
     ElectronicNote.objects.filter(pk=note.pk).update(status=ElectronicNote.STATUS_SENDING, issued_at=note.issued_at or timezone.now(), updated_at=timezone.now())
@@ -245,7 +250,7 @@ def process_note_attempt(attempt_id, actor=None):
     token = decrypt_secret(connection.encrypted_access_token)
     client_uuid = (link.matias_client_uuid if link else "") or ""
 
-    is_retry_patch = bool(note.matias_uuid and note.status == ElectronicNote.STATUS_REJECTED)
+    is_retry_patch = bool(note.matias_uuid and was_rejected)
     base_path = "/auto-increment/credit-notes" if note.note_type == ElectronicNote.TYPE_CREDIT else "/auto-increment/debit-notes"
     endpoint = f"{base_path}/{note.matias_uuid}" if is_retry_patch else base_path
     method = "PATCH" if is_retry_patch else "POST"
@@ -286,15 +291,20 @@ def process_note_attempt(attempt_id, actor=None):
         )
         return reconcile_note_attempt(attempt.pk, actor=actor)
 
-    classification, _code, parsed = _response_classification(res)
+    from apps.dian.fiscal_engine import classify_matias_response
+
+    classification, _code, extracted = classify_matias_response(res)
+    parsed = extracted["primary"]
     msg = str(
-        (parsed.get("response") or {}).get("StatusMessage")
+        (extracted["fiscal"] or {}).get("StatusMessage")
         or parsed.get("message")
         or res.get("error")
         or ""
     )
+    if extracted["fiscal"] and extracted["fiscal"].get("StatusCode"):
+        attempt.dian_status_code = str(extracted["fiscal"].get("StatusCode"))[:10]
     if classification == "accepted":
-        _apply_note_accepted(note, attempt, data, actor=actor)
+        _apply_note_accepted(note, attempt, parsed, actor=actor)
         if not attempt.simulated:
             from .contingency_monitor import FiscalHealthMonitor
             from .contingency_queue import ContingencyEngine
@@ -375,26 +385,29 @@ def reconcile_note_attempt(attempt_id, actor=None):
     token = decrypt_secret(connection.encrypted_access_token)
     client_uuid = (link.matias_client_uuid if link else "") or ""
 
-    query = urlencode({"client_uuid": client_uuid}) if client_uuid else ""
-    if note.zip_key or attempt.zip_key:
-        track = note.zip_key or attempt.zip_key
-        ep = f"/status/zip/{track}"
-        res = matias_request(connection, f"{ep}?{query}" if query else ep, method="POST", token=token, timeout=20)
-    else:
-        lookup = note.matias_uuid or attempt.matias_uuid or str(attempt.idempotency_key)
-        ep = f"/documents/{lookup}"
-        res = matias_request(connection, f"{ep}?{query}" if query else ep, method="GET", token=token, timeout=20)
+    from apps.dian.fiscal_engine import query_matias_status
 
-    data = res.get("data") if isinstance(res.get("data"), dict) else {}
-    classification, _code, parsed = _response_classification(res)
+    q_res = query_matias_status(
+        connection,
+        token=token,
+        client_uuid=client_uuid,
+        lookup_uuid=note.matias_uuid or attempt.matias_uuid or str(note.id),
+        track_id=note.cude if attempt.dian_status_code == "98" and note.cude else "",
+        zip_key=note.zip_key or attempt.zip_key,
+    )
+    res = q_res["response"]
+    classification = q_res["classification"]
+    extracted = q_res["extracted"]
+    parsed = extracted["primary"]
+    data = extracted["raw"]
     msg = str(
-        (parsed.get("response") or {}).get("StatusMessage")
+        (extracted["fiscal"] or {}).get("StatusMessage")
         or parsed.get("message")
         or res.get("error")
         or ""
     )
     if classification == "accepted":
-        _apply_note_accepted(note, attempt, data, actor=actor)
+        _apply_note_accepted(note, attempt, parsed, actor=actor)
     elif classification == "rejected":
         release_note_quota(note)
         attempt.status = ElectronicNoteEmissionAttempt.STATUS_REJECTED
@@ -452,7 +465,7 @@ def start_note_emission(note: ElectronicNote, *, actor=None, simulate: bool = Fa
     idem_key = uuid.uuid4()
     payload = build_note_matias_payload(
         locked,
-        idempotency_key=str(idem_key),
+        idempotency_key=str(locked.id),
         resolution_number=res_info.get("resolution_number", ""),
     )
     attempt = ElectronicNoteEmissionAttempt.objects.create(

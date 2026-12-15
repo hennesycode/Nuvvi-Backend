@@ -400,10 +400,12 @@ def build_payload(invoice, resolution, *, document_uuid, graphic_representation=
     from django.conf import settings
 
     own_pdf = bool(getattr(settings, "NUVVI_PDF_ENGINE_ENABLED", True))
+    snap = invoice.customer_snapshot or {}
+    is_type_03 = snap.get("contingency_type") == "03"
     payload = {
         "uuid": str(document_uuid),
         "resolution_number": resolution["resolution_number"],
-        "type_document_id": DOCUMENT_TYPE_INVOICE,
+        "type_document_id": 9 if is_type_03 else DOCUMENT_TYPE_INVOICE,
         "operation_type_id": OPERATION_STANDARD,
         "lines": matias_money["lines"],
         "payments": payments,
@@ -413,6 +415,12 @@ def build_payload(invoice, resolution, *, document_uuid, graphic_representation=
         "graphic_representation": 0 if own_pdf else (1 if graphic_representation else 0),
         "send_email": 0,
     }
+    if is_type_03 and snap.get("contingency_number"):
+        payload["additional_document_reference"] = {
+            "id": f"{snap.get('contingency_prefix') or ''}{snap.get('contingency_number')}",
+            "issue_date": str(snap.get("original_issued_at") or "")[:10] or timezone.now().date().isoformat(),
+            "document_type_code": "03",
+        }
     if resolution.get("prefix"):
         payload["prefix"] = resolution["prefix"]
     if not _is_consumer_final(invoice):

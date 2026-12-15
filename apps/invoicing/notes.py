@@ -73,7 +73,14 @@ def get_note_catalogs(company) -> dict:
             corr_ep = f"/correction-notes?{query}" if query else "/correction-notes"
             corr = matias_request(connection, corr_ep, method="GET", token=token, timeout=10)
             if corr.get("ok") and isinstance(corr.get("data"), dict):
-                rows = corr["data"].get("data") or corr["data"].get("correction_notes") or []
+                raw_corr = corr["data"]
+                data_records = raw_corr.get("dataRecords") if isinstance(raw_corr.get("dataRecords"), dict) else {}
+                rows = (
+                    data_records.get("data")
+                    or raw_corr.get("data")
+                    or raw_corr.get("correction_notes")
+                    or []
+                )
                 if isinstance(rows, list) and rows:
                     parsed_credit = [
                         {"id": str(r.get("id") or r.get("code")), "code": str(r.get("code") or r.get("id")), "name": str(r.get("name") or "")}
@@ -611,16 +618,16 @@ def build_note_matias_payload(note: ElectronicNote, *, idempotency_key: str = ""
                 "value_paid": f"{Decimal(str(note.total)):.2f}",
             }
         ],
-        "customer": _build_customer(note),
         "lines": matias_money["lines"],
         "legal_monetary_totals": matias_money["legal_monetary_totals"],
     }
+    customer_payload = _build_customer(note)
+    if str(customer_payload.get("dni") or "") != "222222222222":
+        payload["customer"] = customer_payload
     if resolution_number:
         payload["resolution_number"] = str(resolution_number)
     if note.prefix:
         payload["prefix"] = note.prefix
-    if note.number:
-        payload["document_number"] = str(note.number)
     if matias_money.get("tax_totals"):
         payload["tax_totals"] = matias_money["tax_totals"]
     return payload

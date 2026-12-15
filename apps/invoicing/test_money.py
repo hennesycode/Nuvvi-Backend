@@ -110,7 +110,7 @@ class MoneyEngineTests(SimpleTestCase):
         self.assertEqual(item["allowance_charges"][0]["amount"], "10000.00")
         self.assertEqual(item["allowance_charges"][0]["base_amount"], "100000.00")
         self.assertEqual(item["allowance_charges"][0]["charge_indicator"], False)
-        self.assertEqual(item["tax_totals"][0]["taxable_amount"], 90000.0)
+        self.assertEqual(item["tax_totals"][0]["taxable_amount"], "90000.00")
         self.assertEqual(payload["legal_monetary_totals"]["line_extension_amount"], "90000.00")
         self.assertEqual(payload["legal_monetary_totals"]["tax_exclusive_amount"], "90000.00")
         self.assertEqual(payload["legal_monetary_totals"]["payable_amount"], "107100.00")
