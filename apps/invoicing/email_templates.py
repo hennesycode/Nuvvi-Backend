@@ -324,3 +324,163 @@ def build_invoice_email_content(invoice, *, view_url: str = "", attachment_names
         f"Ver factura: {view_url}\n"
     )
     return html_body, text_body
+
+
+def build_note_email_subject(note) -> str:
+    """Genera el asunto DIAN oficial para Nota Crédito (91) o Nota Débito (92)."""
+    company = note.company
+    nit = "".join(ch for ch in str(company.nit or "") if ch.isdigit()) or str(company.nit or "")
+    legal_name = " ".join(str(company.legal_name or "").split())
+    number = _invoice_number(note)
+    doc_code = "91" if note.note_type == "credit" else "92"
+    brand = str(getattr(settings, "EMAIL_BRAND_NAME", "NUVVI") or "NUVVI").strip()
+    if getattr(settings, "EMAIL_DIAN_SUBJECT_FORMAT", True):
+        return f"{nit};{legal_name};{number};{doc_code};{brand}"
+    label = "Nota Crédito Electrónica" if note.note_type == "credit" else "Nota Débito Electrónica"
+    return f"{label} {number} - {legal_name} | {brand}"
+
+
+def build_note_email_content(note, *, view_url: str = "", attachment_names: tuple[str, ...] = ()) -> tuple[str, str]:
+    """Construye (html_body, text_body) responsivo y compatible con modo oscuro para Nota Crédito/Débito."""
+    company = note.company
+    is_credit = note.note_type == "credit"
+    doc_label = "Nota Crédito Electrónica" if is_credit else "Nota Débito Electrónica"
+    number = escape(_invoice_number(note))
+    customer_name = escape(note.customer_name or "Cliente")
+    company_name = escape(company.legal_name or "Emisor")
+    company_nit = escape(str(company.nit or ""))
+    brand_name = escape(str(getattr(settings, "EMAIL_BRAND_NAME", "NUVVI") or "NUVVI").strip())
+    logo_url = escape(str(getattr(settings, "EMAIL_BRAND_LOGO_URL", "https://nuvvi.cloud/logo-favicon-nuvvi.png") or "").strip())
+
+    if not view_url:
+        base_front = str(getattr(settings, "FRONTEND_PUBLIC_URL", "https://nuvvi.cloud") or "https://nuvvi.cloud").rstrip("/")
+        path = "notas-credito" if is_credit else "notas-debito"
+        view_url = f"{base_front}/app/facturacion/{path}?note={note.pk}"
+    safe_view_url = escape(view_url)
+
+    issued_dt = note.validated_at or note.issued_at or timezone.now()
+    local_dt = timezone.localtime(issued_dt) if timezone.is_aware(issued_dt) else issued_dt
+    date_label = local_dt.strftime("%d/%m/%Y")
+    total_amount = Decimal(str(note.total or 0))
+    subtotal_gross = Decimal(str(note.subtotal_gross or note.subtotal_net or 0))
+    cude = escape(note.cude or "Disponible en el XML adjunto")
+
+    if attachment_names:
+        att_html = "".join(f'<p style="margin:0 0 4px 0;font-size:13px;color:#102F4B;">• <strong>{escape(n)}</strong></p>' for n in attachment_names)
+        att_text = "\n".join(f"  * {n}" for n in attachment_names)
+    else:
+        att_html = '<p style="margin:0 0 4px 0;font-size:13px;color:#526E85;">• Representación gráfica y documento electrónico disponibles en el portal.</p>'
+        att_text = "  * Disponible en el portal."
+
+    logo_img_html = (
+        f'<img src="{logo_url}" alt="{brand_name}" width="40" height="40" style="display:block;width:40px;height:40px;border-radius:10px;object-fit:contain;" />'
+        if logo_url
+        else f'<span style="color:#246FC1;font-size:20px;font-weight:800;line-height:40px;">{brand_name[:1]}</span>'
+    )
+
+    html_body = f"""<!DOCTYPE html>
+<html lang="es" xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="supported-color-schemes" content="light dark" />
+  <title>{doc_label} {number} - {brand_name}</title>
+  <style type="text/css">
+    :root {{ color-scheme: light dark; supported-color-schemes: light dark; }}
+    body {{ margin:0 !important; padding:0 !important; width:100% !important; background-color:#F4F9FD; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif; color:#102F4B; }}
+    @media (prefers-color-scheme: dark) {{
+      body, .dark-outer {{ background-color:#0F1115 !important; color:#F1F5F9 !important; }}
+      .dark-card {{ background-color:#181B20 !important; border-color:#2A303B !important; }}
+      .dark-soft {{ background-color:#20242B !important; border-color:#2D3440 !important; }}
+      .dark-text {{ color:#F8FAFC !important; }}
+      .dark-muted {{ color:#94A3B8 !important; }}
+    }}
+  </style>
+</head>
+<body class="dark-outer" style="margin:0;padding:0;background-color:#F4F9FD;">
+  <table role="presentation" class="dark-outer" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F4F9FD;">
+    <tr>
+      <td align="center" style="padding:20px 10px;">
+        <table role="presentation" class="dark-card" width="620" cellspacing="0" cellpadding="0" border="0" style="width:620px;max-width:620px;background-color:#FFFFFF;border:1px solid #D9ECFA;border-radius:20px;overflow:hidden;">
+          <tr>
+            <td class="dark-card" style="background-color:#FFFFFF;border-bottom:2px solid #246FC1;padding:20px 28px;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
+                <tr>
+                  <td align="left" valign="middle">
+                    <table role="presentation" cellspacing="0" cellpadding="0" border="0">
+                      <tr>
+                        <td style="width:40px;height:40px;">{logo_img_html}</td>
+                        <td style="padding-left:12px;">
+                          <span class="dark-text" style="color:#102F4B;font-size:20px;font-weight:800;display:block;line-height:22px;">{brand_name}</span>
+                          <span class="dark-muted" style="color:#526E85;font-size:11px;font-weight:600;display:block;line-height:14px;">{doc_label} DIAN</span>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                  <td align="right" valign="middle">
+                    <span style="display:inline-block;background-color:#D8F5EB;color:#137959;font-size:11px;font-weight:700;padding:6px 12px;border-radius:999px;">&#10003; Validada DIAN</span>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:26px 28px 14px 28px;">
+              <h1 class="dark-text" style="margin:0 0 8px 0;font-size:21px;font-weight:800;color:#102F4B;">Hola, {customer_name}</h1>
+              <p class="dark-muted" style="margin:0;font-size:14px;line-height:22px;color:#526E85;">
+                <strong class="dark-text" style="color:#102F4B;">{company_name}</strong> (NIT {company_nit}) ha emitido y validado ante la DIAN la {doc_label.lower()} <strong>{number}</strong> asociada a la factura <strong>{escape(note.source_invoice_number)}</strong>.
+              </p>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:0 28px 18px 28px;">
+              <table role="presentation" class="dark-soft" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F8FCFF;border:1px solid #D9ECFA;border-radius:16px;">
+                <tr>
+                  <td style="padding:16px 20px;">
+                    <p style="margin:0 0 6px 0;font-size:11px;font-weight:700;text-transform:uppercase;color:#6C8398;">{doc_label}</p>
+                    <p class="dark-text" style="margin:0 0 4px 0;font-size:20px;font-weight:800;color:#102F4B;">{number} · {escape(_format_cop(total_amount))}</p>
+                    <p class="dark-muted" style="margin:0;font-size:12px;color:#526E85;">Fecha: {date_label} · Motivo ({escape(note.correction_code)}): {escape(note.correction_name)}</p>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td align="center" style="padding:4px 28px 20px 28px;">
+              <a href="{safe_view_url}" style="display:inline-block;background-color:#246FC1;color:#FFFFFF;font-size:15px;font-weight:800;text-decoration:none;padding:13px 30px;border-radius:12px;">Ver y descargar documento</a>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:0 28px 22px 28px;">
+              <table role="presentation" class="dark-soft" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F8FCFF;border:1px solid #E4F0FA;border-radius:14px;">
+                <tr>
+                  <td style="padding:14px 18px;">
+                    <p style="margin:0 0 6px 0;font-size:11px;font-weight:800;text-transform:uppercase;color:#6C8398;">Archivos adjuntos</p>
+                    {att_html}
+                    <p style="margin:10px 0 4px 0;font-size:11px;font-weight:800;text-transform:uppercase;color:#6C8398;">CUDE</p>
+                    <p style="margin:0;font-family:'Courier New',monospace;font-size:11px;word-break:break-all;color:#526E85;">{cude}</p>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"""
+
+    text_body = (
+        f"Hola {note.customer_name or 'Cliente'},\n\n"
+        f"{company.legal_name} (NIT {company.nit}) ha emitido la {doc_label} {_invoice_number(note)} "
+        f"asociada a la factura {note.source_invoice_number}.\n"
+        f"Motivo ({note.correction_code}): {note.correction_name}\n"
+        f"Subtotal: {_format_cop(subtotal_gross)}\n"
+        f"Total: {_format_cop(total_amount)}\n"
+        f"CUDE: {note.cude or 'Disponible en el XML adjunto'}\n\n"
+        f"Archivos adjuntos:\n{att_text}\n\n"
+        f"Ver documento: {view_url}\n"
+    )
+    return html_body, text_body

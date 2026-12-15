@@ -31,9 +31,25 @@ from .views import (
     PlatformTemplatesView,
     SalesInvoiceViewSet,
 )
+from .views_notes import (
+    ElectronicNoteViewSet,
+    InvoiceNotesContextView,
+    NoteCatalogsView,
+    NoteDeliveriesView,
+    NoteDocumentFileView,
+    NoteDocumentRecoverView,
+    NoteDocumentsView,
+    NoteEmailSendView,
+    NoteEmissionStatusView,
+    NoteInventoryReconfirmView,
+    NoteIssueView,
+    NoteReconcileView,
+    NoteSummaryView,
+)
 
 router = DefaultRouter()
 router.register("invoices", SalesInvoiceViewSet, basename="sales-invoice")
+router.register("notes", ElectronicNoteViewSet, basename="electronic-note")
 
 urlpatterns = [
     path("summary/", InvoiceSummaryView.as_view(), name="invoice-summary"),
@@ -63,4 +79,16 @@ urlpatterns = [
     path("company/templates/assign/", CompanyTemplateAssignView.as_view(), name="company-templates-assign"),
     path("company/templates/<str:template_id>/preview/", CompanyTemplatePreviewView.as_view(), name="company-template-preview"),
     path("company/logo/sync/", CompanyLogoSyncView.as_view(), name="company-logo-sync"),
+    path("notes-summary/", NoteSummaryView.as_view(), name="note-summary"),
+    path("notes-catalogs/", NoteCatalogsView.as_view(), name="note-catalogs"),
+    path("invoices/<uuid:invoice_id>/notes-context/", InvoiceNotesContextView.as_view(), name="invoice-notes-context"),
+    path("notes/<uuid:note_id>/issue/", NoteIssueView.as_view(), name="note-issue"),
+    path("notes/<uuid:note_id>/emission/", NoteEmissionStatusView.as_view(), name="note-emission"),
+    path("notes/<uuid:note_id>/reconcile/", NoteReconcileView.as_view(), name="note-reconcile"),
+    path("notes/<uuid:note_id>/reconfirm-inventory/", NoteInventoryReconfirmView.as_view(), name="note-reconfirm-inventory"),
+    path("notes/<uuid:note_id>/documents/", NoteDocumentsView.as_view(), name="note-documents"),
+    path("notes/<uuid:note_id>/documents/recover/", NoteDocumentRecoverView.as_view(), name="note-documents-recover"),
+    path("note-documents/<uuid:document_id>/file/", NoteDocumentFileView.as_view(), name="note-document-file"),
+    path("notes/<uuid:note_id>/send-email/", NoteEmailSendView.as_view(), name="note-send-email"),
+    path("notes/<uuid:note_id>/emails/", NoteDeliveriesView.as_view(), name="note-emails"),
 ] + router.urls

@@ -1,16 +1,15 @@
 """Motor propio de renderizado PDF (Playwright + Chromium) en formato Carta."""
 from __future__ import annotations
 
-from .pdf_templates import TEMPLATE_VERSION, build_invoice_pdf_html
+from .pdf_templates import TEMPLATE_VERSION, build_invoice_pdf_html, build_note_pdf_html
 
 
 class PdfRenderError(Exception):
     pass
 
 
-def render_invoice_pdf(invoice, *, attempt=None) -> tuple[bytes, str]:
-    """Genera los bytes del PDF en formato Carta usando HTML5/CSS y Chromium."""
-    html = build_invoice_pdf_html(invoice, attempt=attempt)
+def render_html_to_pdf(html: str) -> bytes:
+    """Convierte HTML5/CSS a PDF formato Carta usando Playwright + Chromium."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -39,4 +38,14 @@ def render_invoice_pdf(invoice, *, attempt=None) -> tuple[bytes, str]:
 
     if not pdf_bytes or not pdf_bytes.startswith(b"%PDF"):
         raise PdfRenderError("Chromium no devolvió un archivo PDF válido.")
-    return pdf_bytes, TEMPLATE_VERSION
+    return pdf_bytes
+
+
+def render_invoice_pdf(invoice, *, attempt=None) -> tuple[bytes, str]:
+    """Genera los bytes del PDF en formato Carta usando HTML5/CSS y Chromium."""
+    return render_html_to_pdf(build_invoice_pdf_html(invoice, attempt=attempt)), TEMPLATE_VERSION
+
+
+def render_note_pdf(note, *, attempt=None) -> tuple[bytes, str]:
+    """Genera los bytes del PDF en formato Carta para Nota Crédito o Nota Débito."""
+    return render_html_to_pdf(build_note_pdf_html(note, attempt=attempt)), TEMPLATE_VERSION

@@ -1,0 +1,386 @@
+"""Emisión electrónica, idempotencia, conciliación y devolución de inventario para Notas Crédito/Débito."""
+from __future__ import annotations
+
+from decimal import Decimal
+import uuid
+
+from django.conf import settings
+from django.db import transaction
+from django.db.models import F
+from django.utils import timezone
+
+from apps.billing.models import DocumentUsageRecord, SubscriptionModuleBalance
+from apps.dian.matias_service import decrypt_secret
+from apps.inventory import stock_services
+from apps.inventory.models import StockMovement
+
+from .documents import _raw_request
+from .emission import (
+    _active_balance,
+    _connection,
+    _extract_fiscal_number,
+    _response_classification,
+    emission_enabled_for,
+)
+from .fiscal import FiscalError
+from .models import ElectronicNote, ElectronicNoteEmissionAttempt
+from .notes import build_note_matias_payload
+from .notes_documents import auto_send_note_email, recover_note_documents
+
+
+def reserve_note_quota(note: ElectronicNote):
+    with transaction.atomic():
+        locked = ElectronicNote.objects.select_for_update().get(pk=note.pk)
+        if locked.status in (ElectronicNote.STATUS_SENDING, ElectronicNote.STATUS_PENDING, ElectronicNote.STATUS_VALIDATED):
+            raise FiscalError("La nota ya está en proceso o validada.", code="already_emitted", status_code=409)
+
+        if locked.quota_state != ElectronicNote.QUOTA_RESERVED:
+            balance = _active_balance(locked.company)
+            if not balance:
+                raise FiscalError("La empresa no tiene cupo de documentos disponible.", code="quota_missing", status_code=402)
+            if balance.consumed_documents + balance.committed_documents + 1 > balance.quota:
+                raise FiscalError("Cupo insuficiente para emitir la nota electrónica.", code="quota_exhausted", status_code=402)
+            balance.committed_documents += 1
+            balance.save(update_fields=["committed_documents", "updated_at"])
+            locked.quota_state = ElectronicNote.QUOTA_RESERVED
+
+        locked.status = ElectronicNote.STATUS_PREPARED
+        locked.last_error = ""
+        locked.rejection_reason = ""
+        locked.save(update_fields=["quota_state", "status", "last_error", "rejection_reason", "updated_at"])
+        return locked
+
+
+def release_note_quota(note: ElectronicNote):
+    with transaction.atomic():
+        locked = ElectronicNote.objects.select_for_update().get(pk=note.pk)
+        if locked.quota_state == ElectronicNote.QUOTA_RESERVED:
+            balance = _active_balance(locked.company)
+            if balance:
+                balance.committed_documents = max(balance.committed_documents - 1, 0)
+                balance.save(update_fields=["committed_documents", "updated_at"])
+            locked.quota_state = ElectronicNote.QUOTA_RELEASED
+            locked.save(update_fields=["quota_state", "updated_at"])
+
+
+def _consume_note_quota(note: ElectronicNote):
+    if note.quota_state == ElectronicNote.QUOTA_CONSUMED:
+        return
+    balance = _active_balance(note.company)
+    if balance:
+        if note.quota_state == ElectronicNote.QUOTA_RESERVED:
+            balance.committed_documents = max(balance.committed_documents - 1, 0)
+        balance.consumed_documents += 1
+        balance.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
+    note.quota_state = ElectronicNote.QUOTA_CONSUMED
+
+
+def confirm_note_inventory(note: ElectronicNote, actor=None) -> ElectronicNote:
+    """Registra entrada física al inventario solo cuando la Nota Crédito tiene devolución física confirmada."""
+    note = ElectronicNote.objects.get(pk=note.pk)
+    if note.note_type != ElectronicNote.TYPE_CREDIT or not note.physical_return:
+        return note
+    if note.inventory_state == ElectronicNote.INVENTORY_CONFIRMED:
+        return note
+    if not note.location_id:
+        ElectronicNote.objects.filter(pk=note.pk).update(
+            inventory_state=ElectronicNote.INVENTORY_FAILED,
+            last_error="Falta ubicación para registrar devolución física.",
+            updated_at=timezone.now(),
+        )
+        return ElectronicNote.objects.get(pk=note.pk)
+
+    grouped: dict[int, Decimal] = {}
+    for line in note.lines.all():
+        if line.variant_id and Decimal(str(line.quantity or 0)) > Decimal("0"):
+            grouped[line.variant_id] = grouped.get(line.variant_id, Decimal("0.000")) + Decimal(str(line.quantity))
+    if not grouped:
+        ElectronicNote.objects.filter(pk=note.pk).update(
+            inventory_state=ElectronicNote.INVENTORY_NA,
+            updated_at=timezone.now(),
+        )
+        return ElectronicNote.objects.get(pk=note.pk)
+
+    key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"note-stock:{note.id}"))
+    existing = StockMovement.objects.filter(company=note.company, idempotency_key=key).first()
+    if existing and existing.status == StockMovement.CONFIRMED:
+        ElectronicNote.objects.filter(pk=note.pk).update(
+            inventory_received=True,
+            inventory_state=ElectronicNote.INVENTORY_CONFIRMED,
+            inventory_movement_id=existing.pk,
+            updated_at=timezone.now(),
+        )
+        return ElectronicNote.objects.get(pk=note.pk)
+
+    with transaction.atomic():
+        locked = ElectronicNote.objects.select_for_update().get(pk=note.pk)
+        movement = stock_services.create_draft(
+            company=note.company,
+            actor=actor or note.created_by,
+            data={
+                "movement_type": StockMovement.IN,
+                "reason": "Devolución nota crédito",
+                "reference": note.fiscal_number or str(note.id),
+                "observations": f"Devolución física por NC {note.display_number} (Factura {note.source_invoice_number})",
+                "idempotency_key": key,
+                "lines": [
+                    {"variant": variant_id, "location": note.location_id, "quantity": qty}
+                    for variant_id, qty in grouped.items()
+                ],
+            },
+        )
+        if movement.status == StockMovement.DRAFT:
+            stock_services.confirm(
+                company=note.company,
+                tenant=note.company.tenant,
+                movement_id=movement.pk,
+                actor=actor or note.created_by,
+                audit=lambda _m: None,
+            )
+        locked.inventory_received = True
+        locked.inventory_state = ElectronicNote.INVENTORY_CONFIRMED
+        locked.inventory_movement_id = movement.pk
+        locked.save(update_fields=["inventory_received", "inventory_state", "inventory_movement_id", "updated_at"])
+        return locked
+
+
+def _apply_note_accepted(note: ElectronicNote, attempt: ElectronicNoteEmissionAttempt, data: dict, actor=None):
+    response = data.get("response") or {}
+    cude = str(data.get("XmlDocumentKey") or response.get("XmlDocumentKey") or attempt.cude or "")
+    fiscal_number = _extract_fiscal_number(data) or note.fiscal_number or note.display_number
+    now = timezone.now()
+    with transaction.atomic():
+        locked = ElectronicNote.objects.select_for_update().get(pk=note.pk)
+        locked.status = ElectronicNote.STATUS_VALIDATED
+        locked.cude = cude
+        locked.matias_uuid = str(data.get("uuid") or locked.matias_uuid or "")
+        locked.zip_key = str(data.get("ZipKey") or locked.zip_key or "")
+        locked.fiscal_number = fiscal_number
+        locked.validated_at = locked.validated_at or now
+        locked.last_error = ""
+        locked.rejection_reason = ""
+        _consume_note_quota(locked)
+        locked.save()
+        attempt.status = ElectronicNoteEmissionAttempt.STATUS_VALIDATED
+        attempt.cude = cude
+        attempt.matias_uuid = locked.matias_uuid
+        attempt.zip_key = locked.zip_key
+        attempt.fiscal_number = fiscal_number
+        attempt.response_summary = {
+            "IsValid": response.get("IsValid"),
+            "StatusCode": response.get("StatusCode"),
+            "StatusDescription": response.get("StatusDescription"),
+            "StatusMessage": response.get("StatusMessage"),
+            "XmlDocumentKey": cude,
+            "qr_dian": (data.get("qr") or {}).get("qrDian") if isinstance(data.get("qr"), dict) else "",
+            "qr_data": (data.get("qr") or {}).get("data") if isinstance(data.get("qr"), dict) else "",
+        }
+        attempt.message = str(response.get("StatusMessage") or data.get("message") or "Validada por la DIAN.")
+        attempt.save()
+
+    if locked.note_type == ElectronicNote.TYPE_CREDIT and locked.physical_return:
+        try:
+            confirm_note_inventory(locked, actor=actor)
+        except Exception as exc:  # noqa: BLE001 - la nota sigue validada aunque falle inventario local
+            ElectronicNote.objects.filter(pk=locked.pk).update(
+                inventory_state=ElectronicNote.INVENTORY_FAILED,
+                last_error=f"Validada DIAN; error al registrar devolución: {exc}"[:400],
+                updated_at=timezone.now(),
+            )
+
+    if not attempt.simulated:
+        try:
+            recover_note_documents(locked)
+            auto_send_note_email(locked, actor=actor)
+        except Exception:  # noqa: BLE001
+            pass
+    return locked
+
+
+def _simulated_note_response(attempt: ElectronicNoteEmissionAttempt, note: ElectronicNote) -> dict:
+    prefix = "NC" if note.note_type == ElectronicNote.TYPE_CREDIT else "ND"
+    fiscal_number = note.fiscal_number or f"{prefix}{attempt.attempt_number:04d}"
+    cude = uuid.uuid5(uuid.NAMESPACE_URL, f"sim-note:{note.id}:{attempt.attempt_number}").hex * 2
+    return {
+        "uuid": str(attempt.idempotency_key),
+        "message": "Simulación local exitosa.",
+        "XmlDocumentKey": cude[:96],
+        "response": {
+            "IsValid": "true",
+            "StatusCode": "00",
+            "StatusDescription": "Procesado Correctamente (Simulado).",
+            "StatusMessage": f"Nota {fiscal_number} autorizada en modo simulador.",
+            "XmlDocumentKey": cude[:96],
+        },
+        "fiscal_number": fiscal_number,
+    }
+
+
+def process_note_attempt(attempt_id, actor=None):
+    attempt = ElectronicNoteEmissionAttempt.objects.select_related("note", "note__company").get(pk=attempt_id)
+    note = attempt.note
+    if attempt.status in (ElectronicNoteEmissionAttempt.STATUS_VALIDATED, ElectronicNoteEmissionAttempt.STATUS_REJECTED):
+        return attempt
+
+    attempt.status = ElectronicNoteEmissionAttempt.STATUS_SENDING
+    attempt.save(update_fields=["status", "updated_at"])
+    ElectronicNote.objects.filter(pk=note.pk).update(status=ElectronicNote.STATUS_SENDING, issued_at=note.issued_at or timezone.now(), updated_at=timezone.now())
+
+    if attempt.simulated:
+        sim_data = _simulated_note_response(attempt, note)
+        note.fiscal_number = sim_data["fiscal_number"]
+        note.save(update_fields=["fiscal_number"])
+        _apply_note_accepted(note, attempt, sim_data, actor=actor)
+        return attempt
+
+    connection, link = _connection(note.company)
+    if not connection or not connection.enabled:
+        release_note_quota(note)
+        attempt.status = ElectronicNoteEmissionAttempt.STATUS_FAILED
+        attempt.message = "No hay conexión MATIAS activa para el ambiente de la empresa."
+        attempt.save(update_fields=["status", "message", "updated_at"])
+        ElectronicNote.objects.filter(pk=note.pk).update(status=ElectronicNote.STATUS_REJECTED, last_error=attempt.message, updated_at=timezone.now())
+        return attempt
+
+    token = decrypt_secret(connection.encrypted_access_token)
+    client_uuid = (link.matias_client_uuid if link else "") or ""
+
+    is_retry_patch = bool(note.matias_uuid and note.status == ElectronicNote.STATUS_REJECTED)
+    base_path = "/auto-increment/credit-notes" if note.note_type == ElectronicNote.TYPE_CREDIT else "/auto-increment/debit-notes"
+    endpoint = f"{base_path}/{note.matias_uuid}" if is_retry_patch else base_path
+    method = "PATCH" if is_retry_patch else "POST"
+
+    res = _raw_request(
+        connection,
+        endpoint,
+        method=method,
+        payload=attempt.request_payload,
+        token=token,
+        client_uuid=client_uuid,
+    )
+    status_code = int(res.get("status_code") or 0)
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+
+    # Soporte para DIAN Habilitación (SendTestSetAsync / ZipKey)
+    if res.get("ok") and data.get("ZipKey") and not data.get("response"):
+        zip_key = str(data["ZipKey"])
+        attempt.zip_key = zip_key
+        attempt.cude = str(data.get("XmlDocumentKey") or "")
+        attempt.status = ElectronicNoteEmissionAttempt.STATUS_SENDING
+        attempt.message = "Enviada al set de pruebas DIAN (ZipKey pendiente de verificación)."
+        attempt.save(update_fields=["zip_key", "cude", "status", "message", "updated_at"])
+        ElectronicNote.objects.filter(pk=note.pk).update(
+            status=ElectronicNote.STATUS_PENDING, zip_key=zip_key, cude=attempt.cude, updated_at=timezone.now()
+        )
+        return reconcile_note_attempt(attempt.pk, actor=actor)
+
+    classification, _code, parsed = _response_classification(res)
+    msg = str(
+        (parsed.get("response") or {}).get("StatusMessage")
+        or parsed.get("message")
+        or res.get("error")
+        or ""
+    )
+    if classification == "accepted":
+        _apply_note_accepted(note, attempt, data, actor=actor)
+        return attempt
+
+    if classification == "rejected" or status_code == 422:
+        release_note_quota(note)
+        attempt.status = ElectronicNoteEmissionAttempt.STATUS_REJECTED
+        attempt.matias_uuid = str(data.get("uuid") or attempt.matias_uuid or "")
+        attempt.message = msg[:500]
+        attempt.response_summary = data.get("response") or data
+        attempt.save(update_fields=["status", "matias_uuid", "message", "response_summary", "updated_at"])
+        ElectronicNote.objects.filter(pk=note.pk).update(
+            status=ElectronicNote.STATUS_REJECTED,
+            matias_uuid=attempt.matias_uuid,
+            rejection_reason=msg[:500],
+            last_error=msg[:500],
+            updated_at=timezone.now(),
+        )
+        return attempt
+
+    # Ambiguo / 409 / 500 / 503 / timeout -> conservar reserva y marcar incierta
+    attempt.status = ElectronicNoteEmissionAttempt.STATUS_UNCERTAIN
+    attempt.matias_uuid = str(data.get("uuid") or attempt.matias_uuid or "")
+    attempt.message = msg[:500]
+    attempt.save(update_fields=["status", "matias_uuid", "message", "updated_at"])
+    ElectronicNote.objects.filter(pk=note.pk).update(
+        status=ElectronicNote.STATUS_UNCERTAIN,
+        matias_uuid=attempt.matias_uuid,
+        last_error=msg[:500],
+        updated_at=timezone.now(),
+    )
+    return attempt
+
+
+def reconcile_note_attempt(attempt_id, actor=None):
+    attempt = ElectronicNoteEmissionAttempt.objects.select_related("note", "note__company").get(pk=attempt_id)
+    note = attempt.note
+    if attempt.simulated or note.status == ElectronicNote.STATUS_VALIDATED:
+        return attempt
+
+    connection, link = _connection(note.company)
+    if not connection or not connection.enabled:
+        return attempt
+    token = decrypt_secret(connection.encrypted_access_token)
+    client_uuid = (link.matias_client_uuid if link else "") or ""
+
+    if note.zip_key or attempt.zip_key:
+        track = note.zip_key or attempt.zip_key
+        res = _raw_request(connection, f"/status/zip/{track}", method="POST", token=token, client_uuid=client_uuid)
+    else:
+        lookup = note.matias_uuid or attempt.matias_uuid or str(attempt.idempotency_key)
+        res = _raw_request(connection, f"/documents/{lookup}", method="GET", token=token, client_uuid=client_uuid)
+
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    classification, _code, parsed = _response_classification(res)
+    msg = str(
+        (parsed.get("response") or {}).get("StatusMessage")
+        or parsed.get("message")
+        or res.get("error")
+        or ""
+    )
+    if classification == "accepted":
+        _apply_note_accepted(note, attempt, data, actor=actor)
+    elif classification == "rejected":
+        release_note_quota(note)
+        attempt.status = ElectronicNoteEmissionAttempt.STATUS_REJECTED
+        attempt.message = msg[:500]
+        attempt.save(update_fields=["status", "message", "updated_at"])
+        ElectronicNote.objects.filter(pk=note.pk).update(
+            status=ElectronicNote.STATUS_REJECTED, rejection_reason=msg[:500], last_error=msg[:500], updated_at=timezone.now()
+        )
+    return attempt
+
+
+def start_note_emission(note: ElectronicNote, *, actor=None, simulate: bool = False):
+    if not simulate and not emission_enabled_for(note.company):
+        raise FiscalError(
+            "La emisión electrónica en este ambiente está deshabilitada en la configuración del servidor.",
+            code="emission_disabled",
+            status_code=403,
+        )
+    locked = reserve_note_quota(note)
+    attempt_num = (locked.emission_attempts.order_by("-attempt_number").values_list("attempt_number", flat=True).first() or 0) + 1
+    idem_key = uuid.uuid4()
+    payload = build_note_matias_payload(locked, idempotency_key=str(idem_key))
+    attempt = ElectronicNoteEmissionAttempt.objects.create(
+        company=locked.company,
+        environment=locked.environment,
+        note=locked,
+        attempt_number=attempt_num,
+        idempotency_key=idem_key,
+        status=ElectronicNoteEmissionAttempt.STATUS_QUEUED,
+        request_payload=payload,
+        simulated=simulate,
+        created_by=actor,
+    )
+    if getattr(settings, "CELERY_EAGER", False):
+        process_note_attempt(attempt.pk, actor=actor)
+    else:
+        from .tasks import process_note_emission_attempt
+
+        transaction.on_commit(lambda: process_note_emission_attempt.delay(str(attempt.pk)))
+    return attempt

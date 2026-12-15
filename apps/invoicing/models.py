@@ -510,3 +510,290 @@ class InvoiceVisualConfig(models.Model):
 
     def __str__(self):
         return f"{self.company_id} · {self.environment} · {self.template_name or 'sin plantilla'}"
+
+
+class ElectronicNote(models.Model):
+    """Nota Crédito (91) o Nota Débito (92) electrónica vinculada a una SalesInvoice validada."""
+
+    TYPE_CREDIT = "credit"
+    TYPE_DEBIT = "debit"
+    TYPE_CHOICES = [
+        (TYPE_CREDIT, "Nota crédito"),
+        (TYPE_DEBIT, "Nota débito"),
+    ]
+
+    ADJUSTMENT_FULL_CANCELLATION = "full_cancellation"
+    ADJUSTMENT_RETURN = "return"
+    ADJUSTMENT_DISCOUNT = "discount"
+    ADJUSTMENT_PRICE_ADJUSTMENT = "price_adjustment"
+    ADJUSTMENT_DEBIT_VALUE = "debit_value"
+    ADJUSTMENT_CHOICES = [
+        (ADJUSTMENT_FULL_CANCELLATION, "Anulación total"),
+        (ADJUSTMENT_RETURN, "Devolución"),
+        (ADJUSTMENT_DISCOUNT, "Descuento posterior"),
+        (ADJUSTMENT_PRICE_ADJUSTMENT, "Ajuste de precio"),
+        (ADJUSTMENT_DEBIT_VALUE, "Cargo / diferencia de valor"),
+    ]
+
+    STATUS_DRAFT = "draft"
+    STATUS_PREPARED = "prepared"
+    STATUS_SENDING = "sending"
+    STATUS_PENDING = "pending"
+    STATUS_VALIDATED = "validated"
+    STATUS_REJECTED = "rejected"
+    STATUS_UNCERTAIN = "uncertain"
+    STATUS_CHOICES = [
+        (STATUS_DRAFT, "Borrador"),
+        (STATUS_PREPARED, "Preparada"),
+        (STATUS_SENDING, "Enviando"),
+        (STATUS_PENDING, "Pendiente"),
+        (STATUS_VALIDATED, "Validada"),
+        (STATUS_REJECTED, "Rechazada"),
+        (STATUS_UNCERTAIN, "Incierta"),
+    ]
+
+    INVENTORY_NA = "not_applicable"
+    INVENTORY_PENDING = "pending"
+    INVENTORY_CONFIRMED = "confirmed"
+    INVENTORY_FAILED = "failed"
+    INVENTORY_CHOICES = [
+        (INVENTORY_NA, "No aplica"),
+        (INVENTORY_PENDING, "Pendiente de recepción"),
+        (INVENTORY_CONFIRMED, "Confirmado"),
+        (INVENTORY_FAILED, "Error de inventario"),
+    ]
+
+    QUOTA_NONE = "none"
+    QUOTA_RESERVED = "reserved"
+    QUOTA_CONSUMED = "consumed"
+    QUOTA_RELEASED = "released"
+    QUOTA_CHOICES = [
+        (QUOTA_NONE, "Sin reserva"),
+        (QUOTA_RESERVED, "Reservado"),
+        (QUOTA_CONSUMED, "Consumido"),
+        (QUOTA_RELEASED, "Liberado"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="electronic_notes")
+    environment = models.CharField(max_length=20, default="sandbox")
+    note_type = models.CharField(max_length=16, choices=TYPE_CHOICES)
+    adjustment_kind = models.CharField(max_length=32, choices=ADJUSTMENT_CHOICES, default=ADJUSTMENT_RETURN)
+    source_invoice = models.ForeignKey(SalesInvoice, on_delete=models.PROTECT, related_name="electronic_notes")
+    source_invoice_number = models.CharField(max_length=60, blank=True, default="")
+    source_invoice_prefix = models.CharField(max_length=20, blank=True, default="")
+    source_invoice_date = models.DateField(null=True, blank=True)
+    source_invoice_cufe = models.CharField(max_length=128, blank=True, default="")
+
+    customer = models.ForeignKey("contacts.CommercialContact", on_delete=models.SET_NULL, null=True, blank=True, related_name="electronic_notes")
+    customer_name = models.CharField(max_length=200, blank=True, default="")
+    customer_dni = models.CharField(max_length=40, blank=True, default="")
+    customer_snapshot = models.JSONField(default=dict, blank=True)
+
+    correction_code = models.CharField(max_length=16, blank=True, default="")
+    correction_name = models.CharField(max_length=200, blank=True, default="")
+    operation_type_id = models.PositiveIntegerField(default=12)
+    notes = models.TextField(blank=True, default="")
+
+    physical_return = models.BooleanField(default=False)
+    location = models.ForeignKey("inventory.StorageLocation", on_delete=models.SET_NULL, null=True, blank=True, related_name="electronic_notes")
+    inventory_received = models.BooleanField(default=False)
+    inventory_movement_id = models.UUIDField(null=True, blank=True)
+    inventory_state = models.CharField(max_length=24, choices=INVENTORY_CHOICES, default=INVENTORY_NA)
+
+    currency = models.CharField(max_length=10, default="COP")
+    subtotal_gross = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    line_discount_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    global_discount_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    subtotal_net = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    tax_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    withholding_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_DRAFT)
+    prefix = models.CharField(max_length=20, blank=True, default="")
+    number = models.PositiveIntegerField(null=True, blank=True)
+    fiscal_number = models.CharField(max_length=60, blank=True, default="")
+    cude = models.CharField(max_length=128, blank=True, default="")
+    client_uuid = models.UUIDField(default=uuid.uuid4, editable=False)
+    matias_uuid = models.CharField(max_length=80, blank=True, default="")
+    zip_key = models.CharField(max_length=80, blank=True, default="")
+    track_id = models.CharField(max_length=80, blank=True, default="")
+    quota_state = models.CharField(max_length=20, choices=QUOTA_CHOICES, default=QUOTA_NONE)
+    last_error = models.TextField(blank=True, default="")
+    rejection_reason = models.TextField(blank=True, default="")
+
+    version = models.PositiveIntegerField(default=1)
+    created_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="created_electronic_notes")
+    issued_at = models.DateTimeField(null=True, blank=True)
+    validated_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "invoicing_electronic_note"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["company", "environment", "note_type", "status"], name="inv_note_co_env_type_st_idx"),
+            models.Index(fields=["source_invoice", "status"], name="inv_note_src_status_idx"),
+            models.Index(fields=["company", "fiscal_number"], name="inv_note_co_fiscal_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "client_uuid"], name="inv_note_unique_client_uuid"),
+        ]
+
+    @property
+    def display_number(self):
+        return self.fiscal_number or (f"{self.prefix}{self.number}" if self.number else "Borrador")
+
+    def __str__(self):
+        return f"{self.get_note_type_display()} {self.display_number} ({self.source_invoice_number})"
+
+
+class ElectronicNoteLine(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    note = models.ForeignKey(ElectronicNote, on_delete=models.CASCADE, related_name="lines")
+    source_line = models.ForeignKey(SalesInvoiceLine, on_delete=models.SET_NULL, null=True, blank=True, related_name="note_lines")
+    position = models.PositiveIntegerField(default=0)
+    variant = models.ForeignKey("inventory.ProductVariant", on_delete=models.SET_NULL, null=True, blank=True, related_name="electronic_note_lines")
+    product = models.ForeignKey("inventory.Product", on_delete=models.SET_NULL, null=True, blank=True, related_name="electronic_note_lines")
+    product_name = models.CharField(max_length=255)
+    variant_sku = models.CharField(max_length=120, blank=True, default="")
+    description = models.TextField(blank=True, default="")
+    unit_id = models.CharField(max_length=40, blank=True, default="")
+    unit_code = models.CharField(max_length=40, blank=True, default="")
+    unit_name = models.CharField(max_length=80, blank=True, default="")
+    quantity = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal("1.000"))
+    unit_price = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    net_unit_price = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    price_includes_tax = models.BooleanField(default=False)
+    discount_type = models.CharField(max_length=16, blank=True, default="")
+    discount_value = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    discount_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    global_discount_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    subtotal = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    tax_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+
+    class Meta:
+        db_table = "invoicing_electronic_note_line"
+        ordering = ["position", "id"]
+
+    @property
+    def gross_amount(self):
+        return (self.subtotal or Decimal("0.00")) + (self.discount_amount or Decimal("0.00"))
+
+    @property
+    def net_amount(self):
+        return self.subtotal or Decimal("0.00")
+
+    @property
+    def tax_amount(self):
+        return self.tax_total or Decimal("0.00")
+
+
+class ElectronicNoteLineTax(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    line = models.ForeignKey(ElectronicNoteLine, on_delete=models.CASCADE, related_name="taxes")
+    tax_id = models.CharField(max_length=40)
+    code = models.CharField(max_length=40, blank=True, default="")
+    name = models.CharField(max_length=120, blank=True, default="")
+    kind = models.CharField(max_length=16, default="percent")
+    rate = models.DecimalField(max_digits=12, decimal_places=4, default=Decimal("0.0000"))
+    taxable_base = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+
+    class Meta:
+        db_table = "invoicing_electronic_note_line_tax"
+
+
+class ElectronicNoteEmissionAttempt(models.Model):
+    STATUS_QUEUED = "queued"
+    STATUS_SENDING = "sending"
+    STATUS_VALIDATED = "validated"
+    STATUS_REJECTED = "rejected"
+    STATUS_UNCERTAIN = "uncertain"
+    STATUS_FAILED = "failed"
+    STATUS_CHOICES = [
+        (STATUS_QUEUED, "En cola"),
+        (STATUS_SENDING, "Enviando"),
+        (STATUS_VALIDATED, "Validada"),
+        (STATUS_REJECTED, "Rechazada"),
+        (STATUS_UNCERTAIN, "Incierta"),
+        (STATUS_FAILED, "Fallida"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="note_emission_attempts")
+    environment = models.CharField(max_length=20, default="sandbox")
+    note = models.ForeignKey(ElectronicNote, on_delete=models.CASCADE, related_name="emission_attempts")
+    attempt_number = models.PositiveIntegerField(default=1)
+    idempotency_key = models.UUIDField(default=uuid.uuid4, editable=False)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_QUEUED)
+    matias_uuid = models.CharField(max_length=80, blank=True, default="")
+    zip_key = models.CharField(max_length=80, blank=True, default="")
+    fiscal_number = models.CharField(max_length=60, blank=True, default="")
+    cude = models.CharField(max_length=128, blank=True, default="")
+    request_payload = models.JSONField(default=dict, blank=True)
+    response_summary = models.JSONField(default=dict, blank=True)
+    message = models.TextField(blank=True, default="")
+    simulated = models.BooleanField(default=False)
+    created_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "invoicing_electronic_note_attempt"
+        ordering = ["-attempt_number", "-created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["note", "attempt_number"], name="inv_note_attempt_unique_num"),
+            models.UniqueConstraint(fields=["company", "idempotency_key"], name="inv_note_attempt_unique_idem"),
+        ]
+
+
+class ElectronicNoteDocument(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="note_documents")
+    environment = models.CharField(max_length=20, default="sandbox")
+    note = models.ForeignKey(ElectronicNote, on_delete=models.CASCADE, related_name="documents")
+    document_type = models.CharField(max_length=32, choices=InvoiceDocument.TYPE_CHOICES)
+    status = models.CharField(max_length=20, choices=InvoiceDocument.STATUS_CHOICES, default=InvoiceDocument.STATUS_PENDING)
+    source = models.CharField(max_length=32, choices=InvoiceDocument.SOURCE_CHOICES, default=InvoiceDocument.SOURCE_LOCAL)
+    version = models.PositiveIntegerField(default=1)
+    storage_key = models.CharField(max_length=500, blank=True, default="")
+    name = models.CharField(max_length=255, blank=True, default="")
+    mime_type = models.CharField(max_length=120, blank=True, default="application/octet-stream")
+    size_bytes = models.PositiveIntegerField(default=0)
+    sha256 = models.CharField(max_length=64, blank=True, default="")
+    provider_identifier = models.CharField(max_length=160, blank=True, default="")
+    integrity_status = models.CharField(max_length=20, default=InvoiceDocument.INTEGRITY_PENDING)
+    verified_at = models.DateTimeField(null=True, blank=True)
+    error = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "invoicing_electronic_note_document"
+        ordering = ["-version", "-created_at"]
+        indexes = [
+            models.Index(fields=["note", "document_type", "status"], name="inv_note_doc_type_st_idx"),
+        ]
+
+
+class ElectronicNoteEmailDelivery(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="note_email_deliveries")
+    environment = models.CharField(max_length=20, default="sandbox")
+    note = models.ForeignKey(ElectronicNote, on_delete=models.CASCADE, related_name="email_deliveries")
+    recipients = models.JSONField(default=list, blank=True)
+    attempt = models.PositiveIntegerField(default=1)
+    status = models.CharField(max_length=20, choices=InvoiceEmailDelivery.STATUS_CHOICES, default=InvoiceEmailDelivery.STATUS_PENDING)
+    provider_message_id = models.CharField(max_length=200, blank=True, default="")
+    error = models.TextField(blank=True, default="")
+    sent_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "invoicing_electronic_note_email_delivery"
+        ordering = ["-attempt", "-created_at"]

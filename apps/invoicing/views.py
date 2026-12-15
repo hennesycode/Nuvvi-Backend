@@ -534,6 +534,27 @@ class InvoiceDetailView(InvoicePortalMixin, APIView):
         payload["documents"] = document_availability(invoice)
         payload["deliveries"] = serialize_deliveries(invoice)
         payload["activity"] = _invoice_activity(invoice)
+        from .notes import invoice_adjustment_summary
+
+        payload["commercial_summary"] = invoice_adjustment_summary(invoice)
+        payload["related_notes"] = [
+            {
+                "id": str(n.pk),
+                "note_type": n.note_type,
+                "note_type_label": n.get_note_type_display(),
+                "adjustment_kind": n.adjustment_kind,
+                "display_number": n.display_number,
+                "fiscal_number": n.fiscal_number,
+                "correction_code": n.correction_code,
+                "correction_name": n.correction_name,
+                "total": str(n.total),
+                "status": n.status,
+                "cude": n.cude,
+                "validated_at": n.validated_at,
+                "created_at": n.created_at,
+            }
+            for n in invoice.electronic_notes.order_by("-created_at")
+        ]
         payload["attempt"] = {
             "id": str(attempt.pk),
             "status": attempt.status,

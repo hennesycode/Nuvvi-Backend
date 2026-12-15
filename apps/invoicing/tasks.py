@@ -24,6 +24,22 @@ def reconcile_emission_attempt(attempt_id):
     return str(attempt_id)
 
 
+@shared_task(name="invoicing.process_note_emission_attempt")
+def process_note_emission_attempt(attempt_id):
+    from .notes_emission import process_note_attempt
+
+    process_note_attempt(str(attempt_id))
+    return str(attempt_id)
+
+
+@shared_task(name="invoicing.reconcile_note_emission_attempt")
+def reconcile_note_emission_attempt(attempt_id):
+    from .notes_emission import reconcile_note_attempt
+
+    reconcile_note_attempt(str(attempt_id))
+    return str(attempt_id)
+
+
 @shared_task(name="invoicing.recover_invoice_documents")
 def recover_invoice_documents_task(invoice_id, regenerate=False):
     from .documents import recover_invoice_documents

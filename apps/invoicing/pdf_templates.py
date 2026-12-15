@@ -996,3 +996,263 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
   </div>
 </body>
 </html>"""
+
+
+def build_note_pdf_html(note, *, attempt=None) -> str:
+    """Construye HTML5 Carta (Letter) para Nota Crédito (91) o Nota Débito (92) electrónica."""
+    company = note.company
+    visual = InvoiceVisualConfig.objects.filter(company=company, environment=note.environment).first()
+    colors = (visual.colors if visual else None) or {}
+    tconf = (visual.template_config if visual else None) or {}
+
+    primary = escape(str(colors.get("primary") or "#102F4B"))
+    accent = escape(str(colors.get("accent") or "#246FC1"))
+    nuvvi_logo = _nuvvi_logo_data_uri()
+    company_logo = str(visual.logo_url or "").strip() if visual else ""
+
+    summary = (attempt.response_summary if attempt else None) or {}
+    cude = str(note.cude or summary.get("XmlDocumentKey") or "").strip()
+    qr_dian = _dian_qr_url(note, cude, summary)
+    qr_data = str(summary.get("qr_data") or "").strip()
+    qr_svg = _qr_markup(qr_dian, qr_data)
+
+    is_credit = note.note_type == "credit"
+    doc_title = "Nota Crédito Electrónica" if is_credit else "Nota Débito Electrónica"
+    number = escape(note.fiscal_number or note.display_number or str(note.pk))
+    lines = list(note.lines.prefetch_related("taxes").order_by("position", "id"))
+    tax_groups = _tax_groups(lines)
+
+    snapshot = note.customer_snapshot or {}
+    customer_name = escape(note.customer_name or "Consumidor final")
+    customer_dni = escape(_format_buyer_id(note, snapshot))
+    customer_email = escape(str(snapshot.get("email") or "—"))
+    customer_phone = escape(str(snapshot.get("mobile") or snapshot.get("phone") or "—"))
+    city_name = str(snapshot.get("city_name") or "").strip()
+    dept_name = str(snapshot.get("department_name") or "").strip()
+    addr_parts = [str(snapshot.get("address") or "").strip(), city_name, dept_name]
+    customer_address = escape(", ".join(p for p in addr_parts if p) or "—")
+
+    nit_full = f"{company.nit}-{company.verification_digit}" if company.verification_digit else str(company.nit)
+    regime_label = company.accounting_regime_name or "Régimen tributario según RUT"
+    resp_label = _fiscal_responsibility_label(company)
+
+    discounts_total = Decimal(str(note.line_discount_total or 0)) + Decimal(str(note.global_discount_total or 0))
+    subtotal_gross = Decimal(str(note.subtotal_gross or note.subtotal_net or 0))
+    subtotal_net = Decimal(str(note.subtotal_net or 0))
+
+    line_rows_html = []
+    for idx, line in enumerate(lines, start=1):
+        line_taxes = list(line.taxes.all())
+        tax_label = ", ".join(
+            _format_rate(t.rate) if t.kind == "percent" else _format_cop(t.amount)
+            for t in line_taxes
+        ) or "0%"
+        line_disc = Decimal(str(line.discount_amount or 0)) + Decimal(str(line.global_discount_amount or 0))
+        unit_label = line.unit_name or line.unit_code or "Unidad"
+        line_rows_html.append(
+            f"""
+            <tr>
+              <td style="text-align:center;">{idx}</td>
+              <td style="font-family:monospace;font-size:9px;">{escape(line.variant_sku or '—')}</td>
+              <td>
+                <div style="font-weight:700;color:#0F172A;">{escape(line.product_name)}</div>
+                {f'<div style="font-size:9px;color:#475569;">{escape(line.description)}</div>' if line.description and line.description != line.product_name else ''}
+              </td>
+              <td style="text-align:center;">{escape(unit_label)}</td>
+              <td style="text-align:right;">{escape(_format_qty(line.quantity))}</td>
+              <td style="text-align:right;">{escape(_format_cop(line.unit_price))}</td>
+              <td style="text-align:right;">{escape(_format_cop(line_disc))}</td>
+              <td style="text-align:center;">{escape(tax_label)}</td>
+              <td style="text-align:right;font-weight:700;">{escape(_format_cop(line.total))}</td>
+            </tr>
+            """
+        )
+
+    tax_rows_html = []
+    if tax_groups:
+        for grp in tax_groups:
+            rate_str = _format_rate(grp["rate"]) if grp["kind"] == "percent" else "Fijo"
+            base_name = str(grp["name"] or "Impuesto").split()[0]
+            lbl = f"{base_name} {rate_str}" if grp["kind"] == "percent" else str(grp["name"])
+            tax_rows_html.append(
+                f'<tr><td>{escape(lbl)}</td><td style="text-align:right;">{escape(_format_cop(grp["taxable_base"]))}</td><td style="text-align:right;">{escape(_format_cop(grp["amount"]))}</td></tr>'
+            )
+    else:
+        tax_rows_html.append('<tr><td>Sin impuestos aplicables (Exento / Excluido)</td><td style="text-align:right;">$ 0</td><td style="text-align:right;">$ 0</td></tr>')
+
+    notes_text = escape(str(note.notes or ""))
+    footer_note = escape(str(tconf.get("footer_note") or ""))
+    is_sandbox = note.environment != "production"
+    manufacturer_name = escape(
+        str(getattr(settings, "NUVVI_SOFTWARE_MANUFACTURER_NAME", "Maria Paula Ramirez Ortegon") or "Maria Paula Ramirez Ortegon")
+    )
+    manufacturer_nit = escape(
+        str(getattr(settings, "NUVVI_SOFTWARE_MANUFACTURER_NIT", "1006116883") or "1006116883").strip()
+    )
+    total_words = escape(amount_to_words_cop(note.total))
+    inv_date_str = note.source_invoice_date.strftime("%d/%m/%Y") if note.source_invoice_date else "—"
+
+    emitter_logo_html = (
+        f'<img src="{escape(company_logo)}" alt="Logo emisor" />'
+        if company_logo
+        else f'<span style="font-size:18px;font-weight:800;color:{primary};">{escape(_initials(company.legal_name))}</span>'
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="nuvvi-template-version" content="{TEMPLATE_VERSION}" />
+  <title>{doc_title} {number}</title>
+  <style>
+    @page {{
+      size: letter;
+      margin: 10mm 11mm 14mm 11mm;
+      @bottom-left {{ content: "Software de facturación: NUVVI · Representación gráfica"; font-size: 8px; color: #64748B; }}
+      @bottom-right {{ content: "Página " counter(page) " de " counter(pages); font-size: 8px; font-weight: 700; color: #334155; }}
+    }}
+    * {{ box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+    body {{ margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #0F172A; font-size: 10.5px; line-height: 1.4; background: #FFFFFF; }}
+    .page {{ width: 100%; max-width: 194mm; margin: 0 auto; }}
+    .header {{ display: flex; justify-content: space-between; align-items: stretch; gap: 14px; border-bottom: 2.5px solid {primary}; padding-bottom: 11px; margin-bottom: 11px; }}
+    .emitter-box {{ flex: 1.45; display: flex; gap: 11px; align-items: flex-start; }}
+    .logo-frame {{ width: 56px; height: 56px; border: 1.5px solid #CBD5E1; border-radius: 10px; padding: 4px; display: flex; align-items: center; justify-content: center; background: #F8FCFF; flex-shrink: 0; }}
+    .logo-frame img {{ max-width: 100%; max-height: 100%; object-fit: contain; }}
+    .doc-box {{ flex: 0.95; border: 1.5px solid {primary}; border-radius: 10px; padding: 9px 12px; background: #F8FCFF; text-align: right; display: flex; flex-direction: column; justify-content: space-between; }}
+    .grid-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 11px; }}
+    .card {{ border: 1px solid #CBD5E1; border-radius: 8px; padding: 9px 11px; background: #FFFFFF; }}
+    .card-soft {{ background: #F8FCFF; }}
+    .card-title {{ font-size: 9px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.6px; color: {accent}; margin: 0 0 5px 0; }}
+    .kv {{ margin: 2px 0; font-size: 9.8px; color: #1E293B; }}
+    table.items {{ width: 100%; border-collapse: collapse; margin-bottom: 6px; }}
+    table.items thead th {{ background: {primary}; color: #FFFFFF; font-size: 9px; font-weight: 700; text-transform: uppercase; padding: 6px; text-align: left; border: 1px solid {primary}; }}
+    table.items tbody td {{ padding: 6px; border: 1px solid #E2E8F0; font-size: 9.5px; vertical-align: top; }}
+    table.items tbody tr:nth-child(even) {{ background: #F8FAFC; }}
+    .summary-wrap {{ display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 10px; margin: 10px 0; break-inside: avoid; }}
+    table.tax-tbl {{ width: 100%; border-collapse: collapse; font-size: 9.2px; }}
+    table.tax-tbl th {{ text-align: left; font-size: 8.5px; color: #475569; border-bottom: 1px solid #CBD5E1; padding: 3px 4px; }}
+    table.tax-tbl td {{ padding: 4px; border-bottom: 1px solid #F1F5F9; }}
+    .totals-card {{ border: 1.5px solid {primary}; border-radius: 9px; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; }}
+    .totals-body {{ padding: 9px 12px; }}
+    .tot-line {{ display: flex; justify-content: space-between; font-size: 10px; padding: 2.5px 0; }}
+    .tot-grand {{ background: {primary}; color: #FFFFFF; padding: 9px 12px; display: flex; justify-content: space-between; align-items: center; font-weight: 800; font-size: 14px; }}
+    .fiscal-footer {{ border: 1.5px solid #94A3B8; border-radius: 10px; padding: 10px 12px; background: #F8FCFF; display: flex; gap: 12px; align-items: center; break-inside: avoid; }}
+    .qr-box {{ width: 108px; height: 108px; border: 1px solid #CBD5E1; border-radius: 6px; background: #FFFFFF; padding: 4px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }}
+    .qr-box svg, .qr-img {{ width: 98px; height: 98px; display: block; }}
+    .cufe-val {{ font-family: "Courier New", Courier, monospace; font-size: 9.5px; line-height: 1.45; word-break: break-all; background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 4px; padding: 5px 7px; margin: 0 0 6px 0; }}
+    .software-footer {{ margin-top: 8px; border: 1px solid #CBD5E1; border-radius: 8px; padding: 7px 11px; background: #FFFFFF; display: flex; justify-content: space-between; align-items: center; font-size: 9px; color: #334155; break-inside: avoid; }}
+    .software-brand {{ display: flex; align-items: center; gap: 7px; }}
+    .software-brand img {{ width: 18px; height: 18px; object-fit: contain; }}
+  </style>
+</head>
+<body>
+  <div class="page">
+    <div class="header">
+      <div class="emitter-box">
+        <div class="logo-frame">{emitter_logo_html}</div>
+        <div>
+          <p style="margin:0 0 2px 0;font-size:9px;font-weight:700;text-transform:uppercase;color:{accent};">Emisor / Facturador Electrónico</p>
+          <h1 style="margin:0 0 4px 0;font-size:15px;font-weight:800;color:{primary};">{escape(company.legal_name)}</h1>
+          <p style="margin:0;font-size:9.5px;color:#334155;">
+            <strong>NIT:</strong> {escape(nit_full)} · <strong>Régimen:</strong> {escape(regime_label)}<br/>
+            <strong>Responsabilidades:</strong> {escape(resp_label)}<br/>
+            <strong>Dirección:</strong> {escape(company.address or '—')} · <strong>Tel:</strong> {escape(company.mobile or company.phone or '—')} · <strong>Correo:</strong> {escape(company.email)}
+          </p>
+        </div>
+      </div>
+      <div class="doc-box">
+        <div>
+          <p style="margin:0;font-size:9.5px;font-weight:800;text-transform:uppercase;color:{accent};">{doc_title}</p>
+          <p style="margin:4px 0;font-size:18px;font-weight:800;color:{primary};">{number}</p>
+        </div>
+        <div>
+          <span style="display:inline-block;background:#D8F5EB;color:#137959;font-size:9px;font-weight:800;padding:3px 8px;border-radius:999px;">&#10003; Validada DIAN</span>
+          {f'<div><span style="display:inline-block;margin-top:4px;background:#FEF3C7;color:#92400E;font-size:8.5px;font-weight:800;padding:2px 7px;border-radius:4px;">AMBIENTE DE PRUEBAS · SIN VALIDEZ FISCAL</span></div>' if is_sandbox else ''}
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <p class="card-title">Datos del adquiriente</p>
+        <p class="kv"><strong>Razón social / Nombre:</strong> {customer_name}</p>
+        <p class="kv"><strong>Identificación:</strong> {customer_dni}</p>
+        <p class="kv"><strong>Dirección:</strong> {customer_address}</p>
+        <p class="kv"><strong>Teléfono:</strong> {customer_phone} · <strong>Correo:</strong> {customer_email}</p>
+      </div>
+      <div class="card card-soft">
+        <p class="card-title">Referencia fiscal y motivo DIAN</p>
+        <p class="kv"><strong>Factura referenciada:</strong> {escape(note.source_invoice_number)} · <strong>Fecha factura:</strong> {escape(inv_date_str)}</p>
+        <p class="kv"><strong>Motivo oficial ({escape(note.correction_code)}):</strong> {escape(note.correction_name)}</p>
+        <p class="kv"><strong>Generación:</strong> {escape(_format_dt(note.issued_at))} · <strong>Validación:</strong> {escape(_format_dt(note.validated_at))}</p>
+        <p class="kv" style="font-size:8.5px;word-break:break-all;"><strong>CUFE factura original:</strong> {escape(note.source_invoice_cufe or '—')}</p>
+      </div>
+    </div>
+
+    <table class="items">
+      <thead>
+        <tr>
+          <th style="width:26px;text-align:center;">#</th>
+          <th style="width:72px;">Código</th>
+          <th>Descripción del ajuste / concepto</th>
+          <th style="width:58px;text-align:center;">Unidad</th>
+          <th style="width:46px;text-align:right;">Cant.</th>
+          <th style="width:74px;text-align:right;">Vr. Unit.</th>
+          <th style="width:62px;text-align:right;">Desc.</th>
+          <th style="width:48px;text-align:center;">Imp.</th>
+          <th style="width:80px;text-align:right;">Total</th>
+        </tr>
+      </thead>
+      <tbody>{"".join(line_rows_html)}</tbody>
+    </table>
+    <p style="font-size:9px;color:#475569;margin:0 0 8px 0;">Total de líneas / ítems: {len(lines)}</p>
+
+    <div class="summary-wrap">
+      <div class="card">
+        <p class="card-title">Discriminación de impuestos</p>
+        <table class="tax-tbl">
+          <thead><tr><th>Tributo / Tarifa</th><th style="text-align:right;">Base gravable</th><th style="text-align:right;">Valor impuesto</th></tr></thead>
+          <tbody>{"".join(tax_rows_html)}</tbody>
+        </table>
+      </div>
+      <div class="totals-card">
+        <div class="totals-body">
+          <p class="card-title">Totales de la nota</p>
+          <div class="tot-line"><span>Subtotal bruto</span><strong>{escape(_format_cop(subtotal_gross))}</strong></div>
+          <div class="tot-line"><span>Descuentos</span><strong>{escape(_format_cop(-discounts_total) if discounts_total > 0 else "$ 0")}</strong></div>
+          <div class="tot-line"><span>Subtotal neto</span><strong>{escape(_format_cop(subtotal_net))}</strong></div>
+          <div class="tot-line"><span>Total impuestos</span><strong>{escape(_format_cop(note.tax_total))}</strong></div>
+          <div style="font-size:8.8px;color:#334155;margin-top:5px;"><strong>Valor en letras:</strong> {total_words}</div>
+        </div>
+        <div class="tot-grand">
+          <span>Total {doc_title.split()[0]} {doc_title.split()[1]}</span>
+          <span>{escape(_format_cop(note.total))}</span>
+        </div>
+      </div>
+    </div>
+
+    {f'<div style="border:1px solid #CBD5E1;border-radius:6px;padding:7px 10px;margin-bottom:9px;font-size:9.3px;"><strong>Observaciones:</strong> {notes_text}</div>' if notes_text else ''}
+
+    <div class="fiscal-footer">
+      <div class="qr-box">{qr_svg}</div>
+      <div style="flex:1;min-width:0;">
+        <p style="font-size:9px;font-weight:800;text-transform:uppercase;color:{primary};margin:0 0 2px 0;">CUDE (Código Único de Documento Electrónico)</p>
+        <p class="cufe-val">{escape(cude or 'No disponible')}</p>
+        <p style="font-size:9px;color:#334155;margin:0;">
+          Representación gráfica de {doc_title} generada conforme a la Resolución DIAN 000165 de 2023 / 000227 de 2025.
+          {f' Consulta oficial DIAN: {escape(qr_dian)}' if qr_dian else ''}
+          {f' · {footer_note}' if footer_note else ''}
+        </p>
+      </div>
+    </div>
+
+    <div class="software-footer">
+      <div class="software-brand">
+        {f'<img src="{nuvvi_logo}" alt="NUVVI" />' if nuvvi_logo else ''}
+        <span><strong>Software de facturación:</strong> NUVVI · <strong>Fabricante:</strong> {manufacturer_name}{f' · <strong>NIT:</strong> {manufacturer_nit}' if manufacturer_nit else ''}</span>
+      </div>
+      <span>Representación gráfica · Formato Carta</span>
+    </div>
+  </div>
+</body>
+</html>"""
