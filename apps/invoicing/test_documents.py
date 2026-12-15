@@ -171,10 +171,11 @@ class DocumentPipelineTests(TestCase):
         result = recover_invoice_documents(self.invoice)
         self.assertFalse(result["simulated"])
         types = set(self.invoice.documents.values_list("document_type", flat=True))
-        self.assertEqual(types, {"pdf", "xml", "attached_document"})
+        self.assertEqual(types, {"pdf", "xml", "attached_document", "zip"})
         pdf = self.invoice.documents.get(document_type="pdf")
         self.assertEqual(pdf.mime_type, "application/pdf")
         self.assertEqual(document_availability(self.invoice)["pdf"]["available"], True)
+        self.assertEqual(document_availability(self.invoice)["zip"]["available"], True)
 
     @patch("apps.invoicing.documents._raw_request", return_value={"ok": False, "status_code": 502, "content_type": "", "content": b"", "error": "down"})
     def test_recovery_failure_does_not_change_fiscal_status(self, _raw):
@@ -460,9 +461,35 @@ class EmailDeliveryTests(DocumentPipelineTests):
         self.assertIn("size: letter", html)
         self.assertIn("Software de facturación", html)
         self.assertIn("Fabricante:", html)
+        self.assertIn("Maria Paula Ramirez Ortegon", html)
+        self.assertIn("1006116883", html)
+        self.assertNotIn("Plantilla nuvvi-carta-v2", html)
         self.assertIn("Total de líneas / ítems", html)
         self.assertIn("Valor en letras", html)
         self.assertIn("catalogo-vpfe-hab.dian.gov.co", html)
+
+    def test_dian_zip_packages_nuvvi_pdf_and_attached_xml(self):
+        import io
+        import zipfile
+        from apps.invoicing.documents import build_invoice_dian_zip
+        from apps.invoicing.notifications import _collect_invoice_attachments
+
+        att_buf = io.BytesIO()
+        with zipfile.ZipFile(att_buf, "w") as zf:
+            zf.writestr("adFEV900.xml", b"<AttachedDocument><ID>FEV900</ID></AttachedDocument>")
+
+        store_document(self.invoice, InvoiceDocument.TYPE_PDF, b"%PDF-1.4 nuvvi", mime_type="application/pdf")
+        store_document(self.invoice, InvoiceDocument.TYPE_ATTACHED_DOCUMENT, att_buf.getvalue(), mime_type="application/zip")
+
+        zip_doc = build_invoice_dian_zip(self.invoice)
+        self.assertIsNotNone(zip_doc)
+        attachments = _collect_invoice_attachments(self.invoice)
+        self.assertEqual(len(attachments), 1)
+        expected_num = self.invoice.fiscal_number or self.invoice.display_number
+        self.assertEqual(attachments[0].filename, f"Factura_{expected_num}.zip")
+        with zipfile.ZipFile(io.BytesIO(attachments[0].content), "r") as zf:
+            names = set(zf.namelist())
+        self.assertEqual(names, {f"Factura_{expected_num}.pdf", "adFEV900.xml"})
 
     def test_recover_documents_uses_local_nuvvi_pdf_engine(self):
         with patch("apps.invoicing.pdf_renderer.render_invoice_pdf", return_value=(b"%PDF-1.4\nnuvvi", "nuvvi-carta-v1")) as pdf_mock, patch(

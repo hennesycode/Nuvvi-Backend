@@ -11,6 +11,7 @@ from .document_storage import get_document_storage
 from .documents import (
     DocumentError,
     _latest_attempt,
+    build_invoice_dian_zip,
     latest_document,
     recover_invoice_documents,
 )
@@ -105,7 +106,22 @@ def _collect_invoice_attachments(invoice) -> list[EmailAttachment]:
         xml_doc = xml_doc or latest_document(invoice, InvoiceDocument.TYPE_XML)
 
     storage = get_document_storage()
-    number = (invoice.fiscal_number or invoice.display_number or str(invoice.pk)).strip()
+    number = (invoice.fiscal_number or invoice.display_number or str(invoice.pk)).strip().replace("/", "-")
+    zip_doc = latest_document(invoice, InvoiceDocument.TYPE_ZIP) or build_invoice_dian_zip(invoice)
+    if zip_doc and zip_doc.storage_key:
+        try:
+            zip_bytes = storage.get(zip_doc.storage_key)
+        except Exception:  # noqa: BLE001
+            zip_bytes = b""
+        if zip_bytes:
+            return [
+                EmailAttachment(
+                    filename=f"Factura_{number}.zip",
+                    content=zip_bytes,
+                    mime_type="application/zip",
+                )
+            ]
+
     attachments: list[EmailAttachment] = []
     candidates = [(pdf_doc, "pdf", f"{number}.pdf")]
     if attached_doc:

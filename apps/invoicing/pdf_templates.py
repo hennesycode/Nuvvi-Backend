@@ -237,6 +237,64 @@ def _tax_groups(lines) -> list[dict]:
     return list(groups.values())
 
 
+_DIAN_FISCAL_RESPONSIBILITIES = {
+    "O-13": "Gran contribuyente",
+    "O-15": "Autorretenedor de renta",
+    "O-23": "Agente retenedor de IVA",
+    "O-47": "Régimen Simple de Tributación",
+    "R-99-PN": "No aplica - Otros",
+}
+
+_DIAN_ID_TYPES = {
+    "11": "RC",
+    "1": "RC",
+    "12": "TI",
+    "2": "TI",
+    "13": "CC",
+    "3": "CC",
+    "21": "TE",
+    "4": "TE",
+    "22": "CE",
+    "5": "CE",
+    "31": "NIT",
+    "6": "NIT",
+    "41": "Pasaporte",
+    "7": "Pasaporte",
+    "42": "Doc. extranjero",
+    "8": "Doc. extranjero",
+    "50": "NIT otro país",
+    "9": "NIT otro país",
+    "91": "NUIP",
+}
+
+
+def _fiscal_responsibility_label(company) -> str:
+    code = str(getattr(company, "fiscal_regime_code", "") or "").strip().upper()
+    name = str(getattr(company, "fiscal_regime_name", "") or "").strip()
+    mapped = _DIAN_FISCAL_RESPONSIBILITIES.get(code)
+    if mapped and code != "R-99-PN":
+        return f"{mapped} ({code})"
+    if name and name.lower() not in {"no aplica - otros", "no aplica – otros", "r-99-pn"}:
+        return f"{name} ({code})" if code else name
+    if mapped:
+        return f"{mapped} ({code})" if code else mapped
+    return name or code or "Según RUT"
+
+
+def _format_buyer_id(invoice, snapshot: dict) -> str:
+    raw_code = str(
+        snapshot.get("identity_document_code")
+        or snapshot.get("identity_document_id")
+        or ""
+    ).strip()
+    id_type = _DIAN_ID_TYPES.get(raw_code, str(snapshot.get("identity_document_name") or raw_code).strip())
+    dni = str(invoice.customer_dni or "222222222222").strip()
+    dv = str(snapshot.get("verification_digit") or "").strip()
+    if id_type == "NIT" and dv and "-" not in dni:
+        dni = f"{dni}-{dv}"
+    return f"{id_type} {dni}".strip() if id_type else dni
+
+
 def _dian_qr_url(invoice, cufe: str, summary: dict) -> str:
     raw_qr = str(summary.get("qr_dian") or "").strip()
     if invoice.environment == "production":
@@ -275,8 +333,7 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
 
     snapshot = invoice.customer_snapshot or {}
     customer_name = escape(invoice.customer_name or "Consumidor final")
-    id_type = str(snapshot.get("identity_document_code") or snapshot.get("identity_document_name") or "").strip()
-    customer_dni = escape(f"{id_type} {invoice.customer_dni}".strip() if id_type else str(invoice.customer_dni or "222222222222"))
+    customer_dni = escape(_format_buyer_id(invoice, snapshot))
     customer_email = escape(str(snapshot.get("email") or "—"))
     customer_phone = escape(str(snapshot.get("mobile") or snapshot.get("phone") or "—"))
     city_name = str(snapshot.get("city_name") or "").strip()
@@ -286,8 +343,9 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
 
     nit_full = f"{company.nit}-{company.verification_digit}" if company.verification_digit else str(company.nit)
     regime_label = company.accounting_regime_name or "Régimen tributario según RUT"
-    resp_label = company.fiscal_regime_name or "Según RUT"
-    payment_terms = "Crédito" if invoice.payment_terms == "credit" else "Contado"
+    resp_label = _fiscal_responsibility_label(company)
+    is_credit = invoice.payment_terms == "credit"
+    payment_terms = "Crédito" if is_credit else "Contado"
 
     discounts_total = Decimal(str(invoice.line_discount_total or 0)) + Decimal(str(invoice.global_discount_total or 0))
     subtotal_gross = Decimal(str(invoice.subtotal_gross or invoice.subtotal_net or 0))
@@ -342,21 +400,46 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
         )
 
     payment_rows_html = []
+    credit_days = None
+    credit_due = getattr(invoice, "due_date", None)
     if payments:
         for pay in payments:
             extra = []
             if pay.duration_days:
                 extra.append(f"Plazo {pay.duration_days} días")
+                if credit_days is None:
+                    credit_days = pay.duration_days
             if pay.due_date:
                 extra.append(f"Vence {pay.due_date.strftime('%d/%m/%Y')}")
+                if credit_due is None:
+                    credit_due = pay.due_date
             suffix = f" · {' · '.join(extra)}" if extra else ""
             payment_rows_html.append(
                 f'<div class="pay-row"><span>{escape(pay.means_payment_name or "Pago")}{escape(suffix)}</span><strong>{escape(_format_cop(pay.value_paid))}</strong></div>'
             )
     else:
+        extra = []
+        if is_credit and credit_due:
+            base_date = (invoice.issued_at.date() if invoice.issued_at else timezone.localdate())
+            days_diff = max((credit_due - base_date).days, 0)
+            credit_days = days_diff
+            extra.append(f"Plazo {days_diff} días")
+            extra.append(f"Vence {credit_due.strftime('%d/%m/%Y')}")
+        suffix = f" · {' · '.join(extra)}" if extra else ""
         payment_rows_html.append(
-            f'<div class="pay-row"><span>{payment_terms}</span><strong>{escape(_format_cop(invoice.total))}</strong></div>'
+            f'<div class="pay-row"><span>{payment_terms}{escape(suffix)}</span><strong>{escape(_format_cop(invoice.total))}</strong></div>'
         )
+
+    if is_credit and credit_due and credit_days is None:
+        base_date = (invoice.issued_at.date() if invoice.issued_at else timezone.localdate())
+        credit_days = max((credit_due - base_date).days, 0)
+
+    payment_meta_parts = [f"<strong>Forma pago:</strong> {payment_terms}"]
+    if is_credit and credit_days is not None:
+        payment_meta_parts.append(f"<strong>Plazo:</strong> {credit_days} días")
+    if is_credit and credit_due:
+        payment_meta_parts.append(f"<strong>Vence:</strong> {credit_due.strftime('%d/%m/%Y')}")
+    payment_meta_html = " · ".join(payment_meta_parts)
 
     bank_info = escape(str(tconf.get("bank_info") or ""))
     footer_note = escape(str(tconf.get("footer_note") or ""))
@@ -367,8 +450,12 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
     res_rango = f"{res['range_from']} al {res['range_up']}" if res["range_from"] and res["range_up"] else "Autorizado"
     is_sandbox = invoice.environment != "production"
 
-    manufacturer_name = escape(str(getattr(settings, "NUVVI_SOFTWARE_MANUFACTURER_NAME", "NUVVI S.A.S.") or "NUVVI S.A.S."))
-    manufacturer_nit = escape(str(getattr(settings, "NUVVI_SOFTWARE_MANUFACTURER_NIT", "") or "").strip())
+    manufacturer_name = escape(
+        str(getattr(settings, "NUVVI_SOFTWARE_MANUFACTURER_NAME", "Maria Paula Ramirez Ortegon") or "Maria Paula Ramirez Ortegon")
+    )
+    manufacturer_nit = escape(
+        str(getattr(settings, "NUVVI_SOFTWARE_MANUFACTURER_NIT", "1006116883") or "1006116883").strip()
+    )
     total_words = escape(amount_to_words_cop(invoice.total))
 
     emitter_logo_html = (
@@ -381,6 +468,7 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
 <html lang="es">
 <head>
   <meta charset="UTF-8" />
+  <meta name="nuvvi-template-version" content="{TEMPLATE_VERSION}" />
   <title>Factura Electrónica {number}</title>
   <style>
     @page {{
@@ -691,8 +779,8 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
       break-inside: avoid;
     }}
     .qr-box {{
-      width: 94px;
-      height: 94px;
+      width: 108px;
+      height: 108px;
       border: 1px solid #CBD5E1;
       border-radius: 6px;
       background: #FFFFFF;
@@ -703,8 +791,8 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
       flex-shrink: 0;
     }}
     .qr-box svg, .qr-img {{
-      width: 84px;
-      height: 84px;
+      width: 98px;
+      height: 98px;
       display: block;
     }}
     .qr-fallback {{
@@ -727,20 +815,21 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
     }}
     .cufe-val {{
       font-family: "Courier New", Courier, monospace;
-      font-size: 9px;
+      font-size: 9.5px;
+      line-height: 1.45;
       word-break: break-all;
       color: #0F172A;
       background: #FFFFFF;
       border: 1px solid #E2E8F0;
       border-radius: 4px;
-      padding: 4px 6px;
-      margin: 0 0 5px 0;
+      padding: 5px 7px;
+      margin: 0 0 6px 0;
     }}
     .legal-note {{
-      font-size: 8.5px;
-      color: #475569;
+      font-size: 9px;
+      color: #334155;
       margin: 0;
-      line-height: 1.35;
+      line-height: 1.4;
     }}
     .software-footer {{
       margin-top: 8px;
@@ -810,7 +899,7 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
         <p class="kv"><strong>Resolución DIAN:</strong> {escape(res['resolution_number'])} · <strong>Fecha aut.:</strong> {escape(res_auth_date)}</p>
         <p class="kv"><strong>Prefijo / Rango:</strong> {escape(res['prefix'] or 'Sin prefijo')} ({escape(res_rango)}) · <strong>Vigencia:</strong> {escape(res_vigencia)}</p>
         <p class="kv"><strong>Fecha y hora generación:</strong> {escape(_format_dt(invoice.issued_at))}</p>
-        <p class="kv"><strong>Validación DIAN:</strong> {escape(_format_dt(invoice.validated_at))} · <strong>Forma pago:</strong> {payment_terms}</p>
+        <p class="kv"><strong>Validación DIAN:</strong> {escape(_format_dt(invoice.validated_at))} · {payment_meta_html}</p>
       </div>
     </div>
 
@@ -902,7 +991,7 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
           {f' · <strong>NIT:</strong> {manufacturer_nit}' if manufacturer_nit else ''}
         </span>
       </div>
-      <span>Plantilla {TEMPLATE_VERSION} · Carta</span>
+      <span>Representación gráfica · Formato Carta</span>
     </div>
   </div>
 </body>

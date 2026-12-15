@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import ssl
 import urllib.error
 import urllib.request
+import zipfile
 from urllib.parse import quote, urlencode, urljoin, urlparse
 
 from django.conf import settings
@@ -517,7 +519,73 @@ def recover_invoice_documents(invoice, *, actor=None, regenerate=False):
         except Exception as exc:  # noqa: BLE001 - no debe romper el flujo fiscal
             _record_failure(invoice, document_type, "No se pudo recuperar el documento.", source=source)
             results.append({"type": document_type, "status": "failed", "error": str(exc)[:200]})
+
+    zip_doc = build_invoice_dian_zip(invoice)
+    if zip_doc:
+        results.append({"type": InvoiceDocument.TYPE_ZIP, "status": "available", "document_id": str(zip_doc.pk)})
     return {"simulated": False, "documents": results}
+
+
+def build_invoice_dian_zip(invoice: SalesInvoice) -> InvoiceDocument | None:
+    """Empaqueta el PDF personalizado de NUVVI y el AttachedDocument/XML en un único ZIP DIAN."""
+    pdf_doc = latest_document(invoice, InvoiceDocument.TYPE_PDF)
+    attached_doc = latest_document(invoice, InvoiceDocument.TYPE_ATTACHED_DOCUMENT)
+    xml_doc = latest_document(invoice, InvoiceDocument.TYPE_XML)
+    if not pdf_doc or (not attached_doc and not xml_doc):
+        return None
+
+    storage = get_document_storage()
+    try:
+        pdf_bytes = storage.get(pdf_doc.storage_key)
+    except Exception:  # noqa: BLE001
+        return None
+    if not pdf_bytes:
+        return None
+
+    number = (invoice.fiscal_number or invoice.display_number or str(invoice.pk)).strip().replace("/", "-")
+    buf = io.BytesIO()
+    has_xml_entry = False
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"Factura_{number}.pdf", pdf_bytes)
+        if attached_doc and attached_doc.storage_key:
+            try:
+                att_bytes = storage.get(attached_doc.storage_key)
+            except Exception:  # noqa: BLE001
+                att_bytes = b""
+            if att_bytes:
+                if att_bytes.startswith(b"PK"):
+                    try:
+                        with zipfile.ZipFile(io.BytesIO(att_bytes), "r") as src_zip:
+                            for entry in src_zip.namelist():
+                                if entry.lower().endswith(".xml"):
+                                    zf.writestr(entry.split("/")[-1], src_zip.read(entry))
+                                    has_xml_entry = True
+                    except zipfile.BadZipFile:
+                        pass
+                elif att_bytes.lstrip().startswith(b"<"):
+                    zf.writestr(f"ad_{number}.xml", att_bytes)
+                    has_xml_entry = True
+        if not has_xml_entry and xml_doc and xml_doc.storage_key:
+            try:
+                xml_bytes = storage.get(xml_doc.storage_key)
+            except Exception:  # noqa: BLE001
+                xml_bytes = b""
+            if xml_bytes:
+                zf.writestr(f"{number}.xml", xml_bytes)
+                has_xml_entry = True
+
+    if not has_xml_entry:
+        return None
+
+    document, _created = store_document(
+        invoice,
+        InvoiceDocument.TYPE_ZIP,
+        buf.getvalue(),
+        mime_type="application/zip",
+        provider_identifier=f"Factura_{number}.zip",
+        source=InvoiceDocument.SOURCE_LOCAL,
+    )
+    return document
 
 
 def schedule_document_recovery(invoice, *, attempt=None, regenerate=False):
@@ -547,6 +615,7 @@ def document_availability(invoice):
         InvoiceDocument.TYPE_PDF,
         InvoiceDocument.TYPE_XML,
         InvoiceDocument.TYPE_ATTACHED_DOCUMENT,
+        InvoiceDocument.TYPE_ZIP,
     ):
         document = latest_document(invoice, document_type)
         failed = (
