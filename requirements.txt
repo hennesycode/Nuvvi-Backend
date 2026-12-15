@@ -17,3 +17,5 @@ cryptography>=42.0
 Pillow>=11.0
 boto3>=1.35
 packaging>=24.0
+playwright>=1.49
+qrcode>=8.0

@@ -397,6 +397,9 @@ def build_payload(invoice, resolution, *, document_uuid, graphic_representation=
                 "value_paid": f"{invoice.total:.2f}",
             }
         ]
+    from django.conf import settings
+
+    own_pdf = bool(getattr(settings, "NUVVI_PDF_ENGINE_ENABLED", True))
     payload = {
         "uuid": str(document_uuid),
         "resolution_number": resolution["resolution_number"],
@@ -406,8 +409,9 @@ def build_payload(invoice, resolution, *, document_uuid, graphic_representation=
         "payments": payments,
         "legal_monetary_totals": matias_money["legal_monetary_totals"],
         "tax_totals": matias_money["tax_totals"],
-        "graphic_representation": 1 if graphic_representation else 0,
-        "send_email": 1 if send_email else 0,
+        # Cuando NUVVI genera su propio PDF y envía sus correos, MATIAS opera solo como motor fiscal.
+        "graphic_representation": 0 if own_pdf else (1 if graphic_representation else 0),
+        "send_email": 0,
     }
     if resolution.get("prefix"):
         payload["prefix"] = resolution["prefix"]

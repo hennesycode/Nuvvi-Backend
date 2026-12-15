@@ -28,9 +28,11 @@ def reconcile_emission_attempt(attempt_id):
 def recover_invoice_documents_task(invoice_id, regenerate=False):
     from .documents import recover_invoice_documents
     from .models import SalesInvoice
+    from .notifications import auto_send_invoice_email
 
     invoice = SalesInvoice.objects.get(pk=invoice_id)
     recover_invoice_documents(invoice, regenerate=regenerate)
+    auto_send_invoice_email(invoice)
     return str(invoice_id)
 
 

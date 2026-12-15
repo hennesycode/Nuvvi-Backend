@@ -285,6 +285,7 @@ def _response_classification(response):
 
 def _apply_accepted(invoice, attempt, data, actor=None):
     fiscal = data.get("response") or {}
+    qr = data.get("qr") if isinstance(data.get("qr"), dict) else {}
     cufe = str(data.get("XmlDocumentKey") or fiscal.get("XmlDocumentKey") or "")
     number = _extract_fiscal_number(data)
     with transaction.atomic():
@@ -312,6 +313,8 @@ def _apply_accepted(invoice, attempt, data, actor=None):
             "StatusMessage": fiscal.get("StatusMessage"),
             "IsValid": fiscal.get("IsValid"),
             "XmlDocumentKey": cufe,
+            "qr_dian": str(qr.get("qrDian") or ""),
+            "qr_data": str(qr.get("data") or ""),
         },
         updated_at=timezone.now(),
     )

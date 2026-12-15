@@ -121,8 +121,27 @@ MATIAS_SANDBOX_EMISSION_ENABLED = env.bool("MATIAS_SANDBOX_EMISSION_ENABLED", de
 MATIAS_PRODUCTION_EMISSION_ENABLED = env.bool("MATIAS_PRODUCTION_EMISSION_ENABLED", default=False)
 # Recuperación documental automática tras la aceptación fiscal.
 INVOICE_DOCUMENT_AUTO_RECOVERY = env.bool("INVOICE_DOCUMENT_AUTO_RECOVERY", default=False)
+NUVVI_PDF_ENGINE_ENABLED = env.bool("NUVVI_PDF_ENGINE_ENABLED", default=True)
 INVOICE_DOCUMENT_URL_TTL = env.int("INVOICE_DOCUMENT_URL_TTL", default=300)
 MATIAS_DOCUMENT_ALLOWED_HOSTS = env("MATIAS_DOCUMENT_ALLOWED_HOSTS", default="")
+
+# Correo transaccional propio (Brevo por defecto, extensible a SMTP u otros)
+EMAIL_DELIVERY_PROVIDER = env("EMAIL_DELIVERY_PROVIDER", default="brevo")
+BREVO_API_KEY = env("BREVO_API_KEY", default="")
+EMAIL_FROM_ADDRESS = env("EMAIL_FROM_ADDRESS", default="facturacion@nuvvi.cloud")
+EMAIL_FROM_NAME = env("EMAIL_FROM_NAME", default="NUVVI Facturación Electrónica")
+EMAIL_REPLY_TO = env("EMAIL_REPLY_TO", default="")
+EMAIL_BRAND_NAME = env("EMAIL_BRAND_NAME", default="NUVVI")
+EMAIL_BRAND_LOGO_URL = env("EMAIL_BRAND_LOGO_URL", default="https://nuvvi.cloud/logo-favicon-nuvvi.png")
+FRONTEND_PUBLIC_URL = env("FRONTEND_PUBLIC_URL", default="https://nuvvi.cloud")
+EMAIL_DIAN_SUBJECT_FORMAT = env.bool("EMAIL_DIAN_SUBJECT_FORMAT", default=True)
+EMAIL_AUTO_SEND_ON_VALIDATION = env.bool("EMAIL_AUTO_SEND_ON_VALIDATION", default=False)
+EMAIL_HOST = env("EMAIL_HOST", default="")
+EMAIL_PORT = env.int("EMAIL_PORT", default=587)
+EMAIL_HOST_USER = env("EMAIL_HOST_USER", default="")
+EMAIL_HOST_PASSWORD = env("EMAIL_HOST_PASSWORD", default="")
+EMAIL_USE_TLS = env.bool("EMAIL_USE_TLS", default=True)
+EMAIL_USE_SSL = env.bool("EMAIL_USE_SSL", default=False)
 
 # Custom User model
 AUTH_USER_MODEL = "accounts.User"

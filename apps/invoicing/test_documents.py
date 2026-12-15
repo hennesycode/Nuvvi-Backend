@@ -151,6 +151,7 @@ class DocumentPipelineTests(TestCase):
         self.assertTrue(result["simulated"])
         self.assertFalse(self.invoice.documents.exists())
 
+    @override_settings(NUVVI_PDF_ENGINE_ENABLED=False)
     @patch("apps.invoicing.documents._download_external")
     @patch("apps.invoicing.documents._raw_request")
     def test_recovery_parses_and_stores_pdf_xml_and_attached(self, raw_request, download):
@@ -378,6 +379,99 @@ class EmailDeliveryTests(DocumentPipelineTests):
         self.assertEqual(response.status_code, 202)
         self.assertTrue(response.data["created"])
         self.assertEqual(response.data["delivery"]["status"], "pending")
+
+    def test_dian_subject_and_responsive_html_template(self):
+        from apps.invoicing.email_templates import build_invoice_email_content, build_invoice_email_subject
+
+        subject = build_invoice_email_subject(self.invoice)
+        self.assertIn(self.company.nit, subject)
+        self.assertIn("FEV900", subject)
+        self.assertIn(";01;NUVVI", subject)
+        html_body, text_body = build_invoice_email_content(
+            self.invoice,
+            attachment_names=("FEV900.pdf", "ad_FEV900.zip"),
+        )
+        self.assertIn("logo-favicon-nuvvi.png", html_body)
+        self.assertIn("FEV900.pdf", html_body)
+        self.assertIn("ad_FEV900.zip", html_body)
+        self.assertIn("FEV900", text_body)
+
+    def test_brevo_provider_sends_with_api_key_and_attachments(self):
+        from apps.invoicing.email_providers import BrevoEmailProvider, EmailAttachment, EmailMessagePayload
+
+        provider = BrevoEmailProvider(api_key="xkeysib-test-key")
+        captured = {}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _n=-1):
+                return b'{"messageId":"<brevo-msg-1@nuvvi.cloud>"}'
+
+        def fake_urlopen(req, timeout=20):
+            captured["url"] = req.full_url
+            captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return FakeResp()
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            msg_id = provider.send(
+                EmailMessagePayload(
+                    to=["cliente@example.com"],
+                    subject="900123456;Empresa;FEV900;01;NUVVI",
+                    html_body="<p>Factura</p>",
+                    text_body="Factura",
+                    from_email="facturacion@nuvvi.cloud",
+                    from_name="NUVVI",
+                    attachments=(EmailAttachment("FEV900.pdf", b"%PDF-1.4", "application/pdf"),),
+                )
+            )
+        self.assertEqual(msg_id, "<brevo-msg-1@nuvvi.cloud>")
+        self.assertEqual(captured["url"], "https://api.brevo.com/v3/smtp/email")
+        self.assertEqual(captured["headers"]["api-key"], "xkeysib-test-key")
+        self.assertEqual(captured["body"]["attachment"][0]["name"], "FEV900.pdf")
+
+    def test_matias_payload_never_requests_provider_email(self):
+        from apps.invoicing.fiscal import build_payload
+
+        payload = build_payload(
+            self.invoice,
+            {"resolution_number": "18760000001", "prefix": "FEV"},
+            document_uuid=self.invoice.document_uuid,
+            graphic_representation=True,
+            send_email=True,
+        )
+        self.assertEqual(payload["graphic_representation"], 0)
+        self.assertEqual(payload["send_email"], 0)
+
+    def test_nuvvi_carta_pdf_html_contains_all_dian_fields(self):
+        from apps.invoicing.pdf_templates import TEMPLATE_VERSION, build_invoice_pdf_html
+
+        html = build_invoice_pdf_html(self.invoice)
+        self.assertIn("Factura Electrónica de Venta", html)
+        self.assertIn("FEV900", html)
+        self.assertIn(self.company.nit, html)
+        self.assertIn(self.invoice.cufe, html)
+        self.assertIn(TEMPLATE_VERSION, html)
+        self.assertIn("size: letter", html)
+
+    def test_recover_documents_uses_local_nuvvi_pdf_engine(self):
+        with patch("apps.invoicing.pdf_renderer.render_invoice_pdf", return_value=(b"%PDF-1.4\nnuvvi", "nuvvi-carta-v1")) as pdf_mock, patch(
+            "apps.invoicing.documents._fetch_xml", return_value=(b"<Invoice/>", "FEV900", "application/xml")
+        ), patch(
+            "apps.invoicing.documents._fetch_attached", return_value=(b"PK\x03\x04zip", "FEV900", "application/zip")
+        ):
+            res = recover_invoice_documents(self.invoice)
+        pdf_mock.assert_called_once()
+        self.assertEqual(res["documents"][0]["type"], "pdf")
+        self.assertEqual(res["documents"][0]["status"], "available")
+        pdf_doc = self.invoice.documents.filter(document_type="pdf").first()
+        self.assertEqual(pdf_doc.source, InvoiceDocument.SOURCE_LOCAL)
+        self.assertEqual(pdf_doc.provider_identifier, "nuvvi-carta-v1")
 
 
 class BrandingAndMembershipTests(TestCase):

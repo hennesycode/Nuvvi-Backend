@@ -5,11 +5,30 @@ import json
 import re
 from urllib.parse import quote, urlencode
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
-from .documents import DocumentError, _context, _json_or_none, _raw_request, _track_ids, _latest_attempt
-from .models import InvoiceEmailDelivery, SalesInvoice
+from .document_storage import get_document_storage
+from .documents import (
+    DocumentError,
+    _context,
+    _json_or_none,
+    _latest_attempt,
+    _raw_request,
+    _track_ids,
+    latest_document,
+    recover_invoice_documents,
+)
+from .email_providers import (
+    EmailAttachment,
+    EmailMessagePayload,
+    EmailProviderError,
+    get_email_provider,
+    get_email_provider_name,
+)
+from .email_templates import build_invoice_email_content, build_invoice_email_subject
+from .models import InvoiceDocument, InvoiceEmailDelivery, SalesInvoice
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -76,7 +95,56 @@ def create_delivery(invoice, recipients, *, actor=None, force=False):
     return delivery, True
 
 
-def _provider_send(invoice, recipients):
+def _collect_invoice_attachments(invoice) -> list[EmailAttachment]:
+    attempt = _latest_attempt(invoice)
+    if attempt and attempt.simulated:
+        return []
+    pdf_doc = latest_document(invoice, InvoiceDocument.TYPE_PDF)
+    attached_doc = latest_document(invoice, InvoiceDocument.TYPE_ATTACHED_DOCUMENT)
+    xml_doc = latest_document(invoice, InvoiceDocument.TYPE_XML)
+    if not pdf_doc or (not attached_doc and not xml_doc):
+        try:
+            recover_invoice_documents(invoice)
+        except Exception:  # noqa: BLE001 - best-effort antes de adjuntar
+            pass
+        pdf_doc = pdf_doc or latest_document(invoice, InvoiceDocument.TYPE_PDF)
+        attached_doc = attached_doc or latest_document(invoice, InvoiceDocument.TYPE_ATTACHED_DOCUMENT)
+        xml_doc = xml_doc or latest_document(invoice, InvoiceDocument.TYPE_XML)
+
+    storage = get_document_storage()
+    number = (invoice.fiscal_number or invoice.display_number or str(invoice.pk)).strip()
+    attachments: list[EmailAttachment] = []
+    for doc, fallback_ext in (
+        (pdf_doc, "pdf"),
+        (attached_doc or xml_doc, "zip"),
+    ):
+        if not doc or not doc.storage_key:
+            continue
+        try:
+            content = storage.get(doc.storage_key)
+        except Exception:  # noqa: BLE001
+            continue
+        if not content:
+            continue
+        ext = fallback_ext
+        if doc.mime_type == "application/xml" or content.lstrip().startswith(b"<"):
+            ext = "xml"
+        elif content.startswith(b"PK"):
+            ext = "zip"
+        elif content.startswith(b"%PDF"):
+            ext = "pdf"
+        filename = f"{number}.{ext}" if ext == "pdf" else f"ad_{number}.{ext}"
+        attachments.append(
+            EmailAttachment(
+                filename=filename,
+                content=content,
+                mime_type=doc.mime_type or "application/octet-stream",
+            )
+        )
+    return attachments
+
+
+def _matias_provider_send(invoice, recipients):
     connection, _link, token = _context(invoice.company)
     attempt = _latest_attempt(invoice)
     track_ids = _track_ids(invoice, attempt)
@@ -103,9 +171,70 @@ def _provider_send(invoice, recipients):
                 return InvoiceEmailDelivery.STATUS_UNCERTAIN, track_id, last_error
             return InvoiceEmailDelivery.STATUS_FAILED, track_id, last_error
         if isinstance(data, dict) and data.get("success") is False:
-            last_error = str(data.get("message") or "MATIAS no confirmó el envío.")[:500]
+            last_error = str(data.get("message") or "El proveedor no confirmó el envío.")[:500]
             return InvoiceEmailDelivery.STATUS_FAILED, track_id, last_error
     return InvoiceEmailDelivery.STATUS_SENT, track_id, ""
+
+
+def _provider_send(invoice, recipients):
+    if get_email_provider_name() == "matias":
+        return _matias_provider_send(invoice, recipients)
+
+    attachments = _collect_invoice_attachments(invoice)
+    subject = build_invoice_email_subject(invoice)
+    html_body, text_body = build_invoice_email_content(
+        invoice,
+        attachment_names=tuple(item.filename for item in attachments),
+    )
+    from_email = str(getattr(settings, "EMAIL_FROM_ADDRESS", "") or "").strip()
+    from_name = str(getattr(settings, "EMAIL_FROM_NAME", "") or invoice.company.legal_name or "NUVVI").strip()
+    reply_to = str(getattr(settings, "EMAIL_REPLY_TO", "") or invoice.company.email or "").strip()
+    payload = EmailMessagePayload(
+        to=list(recipients),
+        subject=subject,
+        html_body=html_body,
+        text_body=text_body,
+        from_email=from_email,
+        from_name=from_name,
+        reply_to=reply_to,
+        attachments=tuple(attachments),
+    )
+    try:
+        provider = get_email_provider()
+        message_id = provider.send(payload)
+        return InvoiceEmailDelivery.STATUS_SENT, message_id or provider.name, ""
+    except EmailProviderError as exc:
+        status = InvoiceEmailDelivery.STATUS_UNCERTAIN if exc.transient else InvoiceEmailDelivery.STATUS_FAILED
+        return status, "", str(exc)[:500]
+
+
+def auto_send_invoice_email(invoice, *, actor=None):
+    """Envía automáticamente el correo tras validar si está habilitado y hay correo del cliente."""
+    if not getattr(settings, "EMAIL_AUTO_SEND_ON_VALIDATION", False):
+        return None
+    if invoice.status != SalesInvoice.STATUS_VALIDATED:
+        return None
+    attempt = _latest_attempt(invoice)
+    if attempt and attempt.simulated:
+        return None
+    if invoice.email_deliveries.filter(
+        status__in=[
+            InvoiceEmailDelivery.STATUS_PENDING,
+            InvoiceEmailDelivery.STATUS_REQUESTED,
+            InvoiceEmailDelivery.STATUS_SENT,
+        ]
+    ).exists():
+        return None
+    snapshot = invoice.customer_snapshot or {}
+    if snapshot.get("consumer_final"):
+        return None
+    raw_email = str(snapshot.get("email") or "").strip().lower()
+    if not raw_email or not EMAIL_RE.match(raw_email):
+        return None
+    delivery, created = create_delivery(invoice, [raw_email], actor=actor)
+    if created:
+        return send_delivery(delivery.pk)
+    return delivery
 
 
 def send_delivery(delivery_id):

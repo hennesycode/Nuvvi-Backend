@@ -420,12 +420,38 @@ def recover_invoice_documents(invoice, *, actor=None, regenerate=False):
     if not track_ids:
         raise DocumentError("La factura no tiene identificador fiscal para recuperar documentos.", code="track_id_missing")
     source = _source_for(invoice.environment)
+    own_pdf = bool(getattr(settings, "NUVVI_PDF_ENGINE_ENABLED", True))
     results = []
-    for document_type, fetcher in (
-        (InvoiceDocument.TYPE_PDF, lambda: _fetch_pdf(connection, token, track_ids, regenerate=regenerate)),
+
+    if own_pdf:
+        from .pdf_renderer import PdfRenderError, render_invoice_pdf
+
+        try:
+            pdf_bytes, template_version = render_invoice_pdf(invoice, attempt=attempt)
+            document, _created = store_document(
+                invoice,
+                InvoiceDocument.TYPE_PDF,
+                pdf_bytes,
+                mime_type="application/pdf",
+                provider_identifier=template_version,
+                source=InvoiceDocument.SOURCE_LOCAL,
+            )
+            results.append({"type": InvoiceDocument.TYPE_PDF, "status": "available", "document_id": str(document.pk)})
+        except PdfRenderError as exc:
+            _record_failure(invoice, InvoiceDocument.TYPE_PDF, str(exc), source=InvoiceDocument.SOURCE_LOCAL)
+            results.append({"type": InvoiceDocument.TYPE_PDF, "status": "failed", "error": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            _record_failure(invoice, InvoiceDocument.TYPE_PDF, "No se pudo generar el PDF local.", source=InvoiceDocument.SOURCE_LOCAL)
+            results.append({"type": InvoiceDocument.TYPE_PDF, "status": "failed", "error": str(exc)[:200]})
+
+    fetchers = [
         (InvoiceDocument.TYPE_XML, lambda: _fetch_xml(connection, token, track_ids)),
         (InvoiceDocument.TYPE_ATTACHED_DOCUMENT, lambda: _fetch_attached(connection, token, track_ids)),
-    ):
+    ]
+    if not own_pdf:
+        fetchers.insert(0, (InvoiceDocument.TYPE_PDF, lambda: _fetch_pdf(connection, token, track_ids, regenerate=regenerate)))
+
+    for document_type, fetcher in fetchers:
         try:
             content, provider_id, mime = fetcher()
             document, _created = store_document(
