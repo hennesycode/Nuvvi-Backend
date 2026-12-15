@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+from unittest.mock import patch
+
+from django.contrib.auth import get_user_model
+from django.test import TestCase, override_settings
+from rest_framework.test import APIClient
+
+from apps.companies.models import Company, CompanyProviderLink
+from apps.contacts.models import CommercialContact
+from apps.dian.matias_service import encrypt_secret
+from apps.dian.models import MatiasConnection
+from apps.invoicing.models import FiscalReviewRequest
+from apps.suppliers.models import SupplierProfile
+from apps.suppliers.serializers import SupplierWriteSerializer
+from apps.support_documents.models import SupportAdjustmentNote, SupportDocument
+from apps.support_documents.services.adjustment_notes import (
+    AdjustmentNoteError,
+    create_adjustment_note_draft,
+    emit_adjustment_note,
+)
+from apps.support_documents.services.calculations import SupportCalculationError, compute_support_document_totals
+from apps.support_documents.services.drafts import (
+    SupportDraftError,
+    clone_support_document,
+    delete_support_document_draft,
+    save_support_document_draft,
+)
+from apps.support_documents.services.emission import emit_support_document
+from apps.support_documents.services.payloads import build_adjustment_note_payload, build_support_document_payload
+from apps.support_documents.services.recovery import escalate_support_document_review
+from apps.support_documents.services.weekly_accumulation import (
+    group_operations_into_support_document,
+    last_colombian_business_day_of_week,
+    register_weekly_operation,
+)
+from apps.tenants.models import Tenant, TenantUser
+
+User = get_user_model()
+
+
+@override_settings(DOCUMENTS_LOCAL_ROOT="/tmp/nuvvi_ds_test_docs")
+class SupportDocumentsModuleTestCase(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email="ds-qa@nuvvi.local",
+            password="Password123!",
+            first_name="QA",
+            last_name="Soporte",
+        )
+        self.tenant = Tenant.objects.create(name="Tenant DS QA", status=Tenant.Status.ACTIVE)
+        TenantUser.objects.create(tenant=self.tenant, user=self.user, role=TenantUser.Role.OWNER, is_active=True)
+        self.company = Company.objects.create(
+            tenant=self.tenant,
+            owner_user=self.user,
+            legal_name="EMPRESA DS QA S.A.S.",
+            trade_name="DS QA",
+            nit="900123456",
+            verification_digit="7",
+            email="compras@dsqa.co",
+            environment="sandbox",
+        )
+        MatiasConnection.objects.create(
+            environment="sandbox",
+            base_url="https://sandbox-api.matias-api.com/api/ubl2.1",
+            encrypted_access_token=encrypt_secret("pat-sandbox-ds"),
+        )
+        CompanyProviderLink.objects.create(
+            company=self.company,
+            provider=CompanyProviderLink.PROVIDER_MATIAS,
+            environment="sandbox",
+            matias_client_uuid="22222222-2222-4222-8222-222222222222",
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+    def _create_supplier(self, *, dni="1063279307", residence="resident", obligation="not_obligated"):
+        payload = {
+            "dni": dni,
+            "company_name": "PROVEEDOR QA" if residence == "resident" else "FOREIGN VENDOR LLC",
+            "tax_residence": residence,
+            "invoicing_obligation": obligation,
+            "email": f"prov-{dni}@test.co",
+            "country_id": "45" if residence == "resident" else "239",
+            "country_name": "Colombia" if residence == "resident" else "Estados Unidos",
+            "city_id": "149" if residence == "resident" else "",
+            "city_name": "Bogotá" if residence == "resident" else "VIRGINIA",
+            "address": "Calle 1 # 2-3" if residence == "resident" else "NORTE DE VIRGINIA H10",
+            "postal_code": "110111",
+            "classification_confirmed": True,
+        }
+        ser = SupplierWriteSerializer(data=payload)
+        self.assertTrue(ser.is_valid(), ser.errors)
+        return ser.save_for_company(company=self.company, user=self.user)
+
+    def test_supplier_reuses_existing_customer_contact_and_blocks_obligated(self):
+        CommercialContact.objects.create(
+            tenant=self.tenant,
+            contact_type=CommercialContact.TYPE_CUSTOMER,
+            identity_document_id="3",
+            dni="777888999",
+            company_name="TERCERO MIXTO",
+            email="mixto@test.co",
+        )
+        sup = self._create_supplier(dni="777888999", obligation="obligated")
+        sup.contact.refresh_from_db()
+        self.assertEqual(sup.contact.contact_type, CommercialContact.TYPE_BOTH)
+        self.assertEqual(CommercialContact.objects.filter(tenant=self.tenant, dni="777888999").count(), 1)
+
+        with self.assertRaises(SupportDraftError) as ctx:
+            save_support_document_draft(
+                company=self.company,
+                data={
+                    "supplier_id": str(sup.id),
+                    "lines": [{"description": "Servicio", "quantity": 1, "unit_price": 100000}],
+                },
+            )
+        self.assertEqual(ctx.exception.code, "supplier_obligated_to_invoice")
+
+    def test_calculations_block_reteica_and_keep_payable_amount_fiscal(self):
+        with self.assertRaises(SupportCalculationError):
+            compute_support_document_totals(
+                [{"description": "Item", "quantity": 1, "unit_price": 100000, "retentions": [{"tax_id": "7", "percent": 1}]}]
+            )
+
+        res = compute_support_document_totals(
+            [
+                {
+                    "description": "Consultoría",
+                    "quantity": 1,
+                    "unit_price": 100000,
+                    "tax_percent": 19,
+                    "retentions": [{"tax_id": "6", "percent": 10}],
+                }
+            ]
+        )
+        self.assertEqual(res["total_fiscal"], Decimal("119000.00"))
+        self.assertEqual(res["retention_total"], Decimal("10000.00"))
+        self.assertEqual(res["net_commercial_total"], Decimal("109000.00"))
+
+    def test_payloads_resident_and_non_resident_contracts(self):
+        res_sup = self._create_supplier(dni="10101010", residence="resident")
+        non_sup = self._create_supplier(dni="444444055", residence="non_resident")
+
+        doc_res = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(res_sup.id),
+                "operation_date": "2026-12-15",
+                "lines": [{"description": "Mantenimiento", "quantity": 1, "unit_price": 50000}],
+            },
+        )
+        p_res = build_support_document_payload(doc_res)
+        self.assertEqual(p_res["type_document_id"], 11)
+        self.assertEqual(p_res["operation_type_id"], 9)
+        self.assertNotIn("document_number", p_res)
+        self.assertEqual(p_res["lines"][0]["invoice_period"]["start_date"], "2026-12-15")
+
+        doc_non = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(non_sup.id),
+                "operation_date": "2026-12-15",
+                "lines": [{"description": "Cloud SaaS", "quantity": 1, "unit_price": 200000}],
+            },
+        )
+        p_non = build_support_document_payload(doc_non)
+        self.assertEqual(p_non["operation_type_id"], 10)
+        self.assertNotIn("city_id", p_non["customer"])
+        self.assertEqual(p_non["customer"]["city_name"], "VIRGINIA")
+
+    @patch("apps.support_documents.services.emission.emission_enabled_for", return_value=True)
+    @patch("apps.support_documents.services.emission.call_matias_radian")
+    def test_emission_clone_patch_retry_and_adjustment_note(self, mock_call, _mock_enabled):
+        sup = self._create_supplier(dni="20202020", residence="resident")
+        doc = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-15",
+                "lines": [{"description": "Servicio técnico", "quantity": 1, "unit_price": 150000}],
+            },
+        )
+        cloned = clone_support_document(doc, user=self.user)
+        self.assertEqual(cloned.status, SupportDocument.STATUS_DRAFT)
+        self.assertEqual(cloned.cuds, "")
+        delete_support_document_draft(cloned)
+
+        # HTTP 200 con IsValid="false" -> REJECTED
+        mock_call.return_value = {
+            "ok": True,
+            "status_code": 200,
+            "data": {
+                "uuid": "remote-ds-uuid-1",
+                "response": {"IsValid": "false", "StatusCode": "99", "ErrorMessage": {"string": ["Error DIAN"]}},
+            },
+        }
+        emit_support_document(doc, user=self.user)
+        doc.refresh_from_db()
+        self.assertEqual(doc.status, SupportDocument.STATUS_REJECTED)
+
+        # Reintento PATCH exitoso
+        mock_call.return_value = {
+            "ok": True,
+            "status_code": 200,
+            "data": {
+                "uuid": "remote-ds-uuid-1",
+                "number": 12,
+                "XmlDocumentKey": "cuds-valid-123456",
+                "response": {"IsValid": "true", "StatusCode": "00", "StatusMessage": "Autorizado"},
+            },
+        }
+        emit_support_document(doc, user=self.user)
+        self.assertEqual(mock_call.call_args.kwargs["method"], "PATCH")
+        doc.refresh_from_db()
+        self.assertEqual(doc.status, SupportDocument.STATUS_VALIDATED)
+        self.assertEqual(doc.cuds, "cuds-valid-123456")
+        self.assertTrue(doc.files.exists())
+
+        # Nota de Ajuste (simulada) anula comercialmente
+        na = create_adjustment_note_draft(
+            company=self.company,
+            source_document_id=doc.id,
+            data={
+                "correction_type": SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION,
+                "discrepancy_response_id": "11",
+                "discrepancy_description": "Anulación por error",
+            },
+            user=self.user,
+        )
+        na_payload = build_adjustment_note_payload(na)
+        self.assertEqual(na_payload["type_document_id"], 15)
+        self.assertEqual(na_payload["operation_type_id"], 1)
+        self.assertEqual(na_payload["billing_reference"]["scheme_name"], "CUDS-SHA384")
+
+        emit_adjustment_note(na, user=self.user, simulate=True)
+        doc.refresh_from_db()
+        self.assertEqual(doc.commercial_status, SupportDocument.COMMERCIAL_CANCELLED)
+
+        with self.assertRaises(AdjustmentNoteError):
+            create_adjustment_note_draft(
+                company=self.company,
+                source_document_id=doc.id,
+                data={"discrepancy_description": "Segunda anulación"},
+            )
+
+    def test_weekly_accumulation_holidays_and_smart_resolution(self):
+        # Semana de Navidad 2026: dic 25 es festivo viernes -> último día hábil = dic 24 (jueves)
+        self.assertEqual(last_colombian_business_day_of_week(date(2026, 12, 22)), date(2026, 12, 24))
+
+        sup = self._create_supplier(dni="30303030", residence="resident")
+        op1 = register_weekly_operation(
+            company=self.company,
+            data={"supplier_id": str(sup.id), "operation_date": "2026-12-14", "description": "Día 1", "unit_price": 40000},
+        )
+        op2 = register_weekly_operation(
+            company=self.company,
+            data={"supplier_id": str(sup.id), "operation_date": "2026-12-15", "description": "Día 2", "unit_price": 60000},
+        )
+        grouped = group_operations_into_support_document(
+            company=self.company,
+            supplier_id=sup.id,
+            fiscal_week=op1.fiscal_week,
+            user=self.user,
+        )
+        self.assertEqual(grouped.generation_mode, SupportDocument.MODE_WEEKLY)
+        self.assertEqual(grouped.total_fiscal, Decimal("100000.00"))
+        self.assertEqual(grouped.lines.first().description_code, "2")
+
+        rev = escalate_support_document_review(grouped, user=self.user)
+        self.assertTrue(rev.reference.startswith("REV-DS-"))
+        self.assertEqual(FiscalReviewRequest.objects.filter(id=rev.id).count(), 1)

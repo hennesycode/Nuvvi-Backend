@@ -1,0 +1,266 @@
+from __future__ import annotations
+
+import hashlib
+import uuid
+from decimal import Decimal
+from typing import Any
+
+from django.db import transaction
+from django.utils import timezone
+
+from apps.invoicing.emission import emission_enabled_for
+from apps.radian.services.matias_client import RadianIntegrationError, call_matias_radian
+from apps.suppliers.models import SupplierProfile
+from apps.support_documents.models import (
+    SupportAdjustmentNote,
+    SupportAdjustmentNoteEmissionAttempt,
+    SupportAdjustmentNoteLine,
+    SupportDocument,
+)
+
+from .calculations import q2
+from .configuration import get_or_create_ds_config
+from .emission import _is_dian_accepted
+from .payloads import build_adjustment_note_payload
+
+
+class AdjustmentNoteError(Exception):
+    def __init__(self, message: str, *, code: str = "na_error", status_code: int = 400):
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+
+
+def compute_adjustable_balance(source_doc: SupportDocument) -> Decimal:
+    """Calcula el saldo ajustable restante sin sumar notas rechazadas o borradores."""
+    accepted_notes = source_doc.adjustment_notes.filter(status=SupportDocument.STATUS_VALIDATED)
+    if accepted_notes.filter(correction_type=SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION).exists():
+        return Decimal("0.00")
+    adjusted = sum((n.total_fiscal for n in accepted_notes), Decimal("0.00"))
+    return max(Decimal("0.00"), q2(source_doc.total_fiscal - adjusted))
+
+
+def create_adjustment_note_draft(
+    *,
+    company,
+    source_document_id,
+    data: dict[str, Any],
+    user=None,
+) -> SupportAdjustmentNote:
+    source_doc = (
+        SupportDocument.objects.select_related("supplier", "supplier__contact")
+        .filter(id=source_document_id, company=company, environment=company.environment)
+        .first()
+    )
+    if not source_doc:
+        raise AdjustmentNoteError("Documento Soporte original no encontrado.", code="source_ds_not_found", status_code=404)
+    if source_doc.status != SupportDocument.STATUS_VALIDATED or not source_doc.cuds:
+        raise AdjustmentNoteError(
+            "Solo se pueden crear Notas de Ajuste sobre un Documento Soporte validado ante la DIAN con CUDS.",
+            code="source_ds_not_validated",
+            status_code=400,
+        )
+    if source_doc.commercial_status == SupportDocument.COMMERCIAL_CANCELLED:
+        raise AdjustmentNoteError(
+            "Este Documento Soporte ya fue anulado mediante Nota de Ajuste; no admite más ajustes.",
+            code="source_ds_already_cancelled",
+            status_code=409,
+        )
+
+    correction_type = str(data.get("correction_type") or SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION)
+    available = compute_adjustable_balance(source_doc)
+    if available <= Decimal("0.00"):
+        raise AdjustmentNoteError("No hay saldo disponible para ajustar en este Documento Soporte.", code="no_balance", status_code=409)
+
+    lines_in = data.get("lines") or []
+    if correction_type in {SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION, SupportAdjustmentNote.CORRECTION_SUPPLIER} and not lines_in:
+        lines_in = [
+            {
+                "source_line_id": str(l.id),
+                "code": l.code,
+                "description": l.description,
+                "quantity": str(l.quantity),
+                "unit_price": str(l.unit_price),
+                "tax_amount": str(l.tax_amount),
+                "retention_amount": str(l.retention_amount),
+                "operation_date": l.operation_date.isoformat(),
+            }
+            for l in source_doc.lines.all()
+        ]
+
+    if not lines_in:
+        raise AdjustmentNoteError("Agrega al menos una línea para la Nota de Ajuste.", code="lines_required", status_code=400)
+
+    subtotal = Decimal("0.00")
+    tax_total = Decimal("0.00")
+    ret_total = Decimal("0.00")
+    prepared = []
+    for l in lines_in:
+        qty = Decimal(str(l.get("quantity") or "1"))
+        price = Decimal(str(l.get("unit_price") or "0"))
+        ext = q2(qty * price)
+        t_amt = q2(l.get("tax_amount") or "0")
+        r_amt = q2(l.get("retention_amount") or "0")
+        subtotal += ext
+        tax_total += t_amt
+        ret_total += r_amt
+        prepared.append(
+            {
+                "source_line_id": l.get("source_line_id") or None,
+                "code": str(l.get("code") or "NA-ITEM"),
+                "description": str(l.get("description") or "").strip(),
+                "quantity": qty,
+                "unit_price": price,
+                "line_extension_amount": ext,
+                "tax_amount": t_amt,
+                "retention_amount": r_amt,
+                "operation_date": l.get("operation_date") or source_doc.operation_date,
+            }
+        )
+
+    total_fiscal = q2(subtotal + tax_total)
+    if total_fiscal > available:
+        raise AdjustmentNoteError(
+            f"El valor de la Nota de Ajuste ($ {total_fiscal:,.2f}) supera el saldo ajustable ($ {available:,.2f}).",
+            code="adjustment_exceeds_balance",
+            status_code=400,
+        )
+
+    cfg = get_or_create_ds_config(company)
+    op_type_id = 10 if source_doc.supplier.tax_residence == SupplierProfile.RESIDENCE_NON_RESIDENT else 1
+
+    with transaction.atomic():
+        note = SupportAdjustmentNote.objects.create(
+            company=company,
+            environment=company.environment,
+            source_document=source_doc,
+            source_snapshot={
+                "fiscal_number": source_doc.fiscal_number,
+                "cuds": source_doc.cuds,
+                "supplier_name": source_doc.supplier.contact.company_name,
+                "total_fiscal": str(source_doc.total_fiscal),
+            },
+            correction_type=correction_type,
+            discrepancy_response_id=str(data.get("discrepancy_response_id") or "11"),
+            discrepancy_description=str(data.get("discrepancy_description") or "Ajuste al Documento Soporte").strip(),
+            operation_type_id=op_type_id,
+            prefix=cfg.na_prefix or "NAS",
+            subtotal_amount=q2(subtotal),
+            tax_total=q2(tax_total),
+            retention_total=q2(ret_total),
+            total_fiscal=total_fiscal,
+            notes=str(data.get("notes") or ""),
+            created_by=user,
+        )
+        for item in prepared:
+            SupportAdjustmentNoteLine.objects.create(note=note, **item)
+    return note
+
+
+def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bool = False) -> SupportAdjustmentNote:
+    if not simulate and not emission_enabled_for(note.company):
+        raise AdjustmentNoteError("La emisión electrónica en este ambiente está deshabilitada.", code="emission_disabled", status_code=403)
+
+    with transaction.atomic():
+        locked = SupportAdjustmentNote.objects.select_for_update().select_related("source_document").get(pk=note.pk)
+        if locked.status in {SupportDocument.STATUS_VALIDATED, SupportDocument.STATUS_PROCESSING}:
+            raise AdjustmentNoteError("La Nota de Ajuste ya fue validada o está en proceso.", code="already_processed", status_code=409)
+
+        cfg = get_or_create_ds_config(locked.company)
+        is_patch_retry = bool(locked.status == SupportDocument.STATUS_REJECTED and locked.remote_uuid)
+        attempt_num = locked.attempts.count() + 1
+        idem_key = uuid.uuid4()
+        payload = build_adjustment_note_payload(
+            locked,
+            resolution_number=cfg.na_resolution_number or cfg.ds_resolution_number,
+            idempotency_key=str(locked.document_uuid if is_patch_retry else idem_key),
+        )
+        locked.status = SupportDocument.STATUS_PROCESSING
+        locked.last_error = ""
+        locked.save(update_fields=["status", "last_error", "updated_at"])
+
+        attempt = SupportAdjustmentNoteEmissionAttempt.objects.create(
+            note=locked,
+            attempt_number=attempt_num,
+            idempotency_key=idem_key,
+            status="sending",
+            request_payload=payload,
+            simulated=simulate,
+        )
+
+    if simulate:
+        sim_cuds = hashlib.sha384(f"SIM-NA-{locked.id}".encode("utf-8")).hexdigest()
+        sim_num = f"{locked.prefix or 'NAS'}{attempt_num}"
+        with transaction.atomic():
+            n = SupportAdjustmentNote.objects.select_for_update().get(pk=locked.pk)
+            src = SupportDocument.objects.select_for_update().get(pk=n.source_document_id)
+            n.status = SupportDocument.STATUS_VALIDATED
+            n.fiscal_number = sim_num
+            n.cuds = sim_cuds
+            n.remote_uuid = str(n.document_uuid)
+            n.save()
+            if n.correction_type in {
+                SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION,
+                SupportAdjustmentNote.CORRECTION_SUPPLIER,
+            }:
+                src.commercial_status = SupportDocument.COMMERCIAL_CANCELLED
+            else:
+                src.commercial_status = SupportDocument.COMMERCIAL_ADJUSTED
+            src.save(update_fields=["commercial_status", "updated_at"])
+            attempt.status = "accepted"
+            attempt.http_status = 200
+            attempt.save()
+            return n
+
+    endpoint = (
+        f"/auto-increment/adjustment-notes/{locked.remote_uuid}"
+        if is_patch_retry
+        else "/auto-increment/adjustment-notes"
+    )
+    method = "PATCH" if is_patch_retry else "POST"
+    try:
+        res = call_matias_radian(locked.company, endpoint, method=method, payload=payload, timeout=45)
+        data = res.get("data") or {}
+        accepted, dian_code, dian_msg = _is_dian_accepted(data)
+        with transaction.atomic():
+            n = SupportAdjustmentNote.objects.select_for_update().get(pk=locked.pk)
+            src = SupportDocument.objects.select_for_update().get(pk=n.source_document_id)
+            n.remote_uuid = str(data.get("uuid") or n.remote_uuid or "")
+            if accepted:
+                n.status = SupportDocument.STATUS_VALIDATED
+                n.cuds = str(data.get("XmlDocumentKey") or n.cuds or "")
+                if data.get("number"):
+                    n.document_number = str(data["number"])
+                if not n.fiscal_number:
+                    n.fiscal_number = f"{n.prefix or 'NAS'}{n.document_number or attempt_num}"
+                if n.correction_type in {
+                    SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION,
+                    SupportAdjustmentNote.CORRECTION_SUPPLIER,
+                }:
+                    src.commercial_status = SupportDocument.COMMERCIAL_CANCELLED
+                else:
+                    src.commercial_status = SupportDocument.COMMERCIAL_ADJUSTED
+                src.save(update_fields=["commercial_status", "updated_at"])
+                attempt.status = "accepted"
+            else:
+                n.status = SupportDocument.STATUS_REJECTED
+                n.last_error = dian_msg or "Nota de Ajuste rechazada por la DIAN."
+                attempt.status = "rejected"
+                attempt.error_code = dian_code or "DIAN_REJECTED"
+                attempt.error_message = n.last_error
+            n.save()
+            attempt.http_status = res.get("status_code")
+            attempt.response_payload = data
+            attempt.save()
+            return n
+    except RadianIntegrationError as exc:
+        with transaction.atomic():
+            n = SupportAdjustmentNote.objects.select_for_update().get(pk=locked.pk)
+            n.status = SupportDocument.STATUS_VERIFYING if exc.status_code in {0, 409, 500, 502, 503, 504} else SupportDocument.STATUS_REJECTED
+            n.last_error = exc.message
+            n.save(update_fields=["status", "last_error", "updated_at"])
+            attempt.http_status = exc.status_code or None
+            attempt.status = "uncertain" if n.status == SupportDocument.STATUS_VERIFYING else "rejected"
+            attempt.error_message = exc.message
+            attempt.save()
+        raise AdjustmentNoteError(exc.message, code=exc.error_code or "na_matias_error", status_code=exc.status_code or 503) from exc

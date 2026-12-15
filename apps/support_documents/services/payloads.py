@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from decimal import Decimal
+from typing import Any
+
+from apps.suppliers.models import SupplierProfile
+from apps.support_documents.models import SupportAdjustmentNote, SupportDocument
+
+
+def build_ds_customer_payload(supplier: SupplierProfile) -> dict[str, Any]:
+    """Construye el bloque customer de MATIAS diferenciando residente vs no residente (DSAJ17b)."""
+    c = supplier.contact
+    if supplier.tax_residence == SupplierProfile.RESIDENCE_NON_RESIDENT:
+        return {
+            "country_id": str(c.country_id),
+            "identity_document_id": str(c.identity_document_id or "10"),
+            "company_name": c.company_name,
+            "dni": str(c.dni),
+            "address": c.address,
+            "city_name": c.city_name,
+            "postal_code": str(c.postal_code or "000000"),
+            "email": c.email,
+        }
+
+    payload = {
+        "country_id": str(c.country_id or "45"),
+        "identity_document_id": str(c.identity_document_id or "3"),
+        "type_organization_id": int(c.type_organization_id or 2),
+        "tax_regime_id": int(c.tax_regime_id) if str(c.tax_regime_id).isdigit() else 2,
+        "tax_level_id": int(c.tax_level_id) if str(c.tax_level_id).isdigit() else 5,
+        "company_name": c.company_name,
+        "dni": str(c.dni),
+        "mobile": str(c.mobile or ""),
+        "email": c.email,
+        "address": c.address or "Sin dirección",
+        "postal_code": str(c.postal_code or "000000"),
+    }
+    if c.city_id:
+        payload["city_id"] = str(c.city_id)
+    return payload
+
+
+def build_support_document_payload(
+    doc: SupportDocument,
+    *,
+    resolution_number: str = "",
+    idempotency_key: str = "",
+) -> dict[str, Any]:
+    """Payload oficial MATIAS UBL 2.1 para POST /auto-increment/support-documents (sin document_number)."""
+    tax_groups: dict[tuple[str, str], dict[str, Decimal]] = defaultdict(
+        lambda: {"tax_amount": Decimal("0.00"), "taxable_amount": Decimal("0.00")}
+    )
+    ret_groups: dict[tuple[str, str], dict[str, Decimal]] = defaultdict(
+        lambda: {"tax_amount": Decimal("0.00"), "taxable_amount": Decimal("0.00")}
+    )
+
+    lines_payload: list[dict[str, Any]] = []
+    taxable_total = Decimal("0.00")
+
+    for line in doc.lines.prefetch_related("taxes", "withholdings").all():
+        line_taxes = []
+        for t in line.taxes.all():
+            key = (str(t.tax_id), f"{t.percent:.2f}")
+            tax_groups[key]["tax_amount"] += t.tax_amount
+            tax_groups[key]["taxable_amount"] += t.taxable_amount
+            taxable_total += t.taxable_amount
+            line_taxes.append(
+                {
+                    "tax_id": str(t.tax_id),
+                    "tax_amount": float(t.tax_amount),
+                    "taxable_amount": float(t.taxable_amount),
+                    "percent": float(t.percent),
+                }
+            )
+
+        line_rets = []
+        for r in line.withholdings.all():
+            if str(r.tax_id) not in {"5", "6"}:
+                continue
+            rkey = (str(r.tax_id), f"{r.percent:.2f}")
+            ret_groups[rkey]["tax_amount"] += r.tax_amount
+            ret_groups[rkey]["taxable_amount"] += r.taxable_amount
+            line_rets.append(
+                {
+                    "tax_id": str(r.tax_id),
+                    "tax_amount": float(r.tax_amount),
+                    "taxable_amount": float(r.taxable_amount),
+                    "percent": float(r.percent),
+                }
+            )
+
+        line_obj: dict[str, Any] = {
+            "invoiced_quantity": f"{line.quantity:.2f}",
+            "quantity_units_id": str(line.quantity_unit_id or "1093"),
+            "um": str(line.unit_name or "UND"),
+            "line_extension_amount": f"{line.line_extension_amount:.2f}",
+            "free_of_charge_indicator": False,
+            "description": line.description,
+            "code": line.code or "DS-ITEM",
+            "type_item_identifications_id": "4",
+            "reference_price_id": "1",
+            "price_amount": f"{line.unit_price:.2f}",
+            "base_quantity": f"{line.quantity:.2f}",
+            "invoice_period": {
+                "start_date": line.operation_date.isoformat(),
+                "description_code": str(line.description_code or "1"),
+            },
+        }
+        if line_taxes:
+            line_obj["tax_totals"] = line_taxes
+        if line_rets:
+            line_obj["tax_retentions"] = line_rets
+        lines_payload.append(line_obj)
+
+    payload: dict[str, Any] = {
+        "uuid": str(idempotency_key or doc.document_uuid),
+        "operation_type_id": int(doc.operation_type_id),
+        "type_document_id": 11,
+        "graphic_representation": 0,
+        "send_email": 0,
+        "currency_id": int(doc.currency_id or 272),
+        "notes": doc.notes or "",
+        "payments": [
+            {
+                "payment_method_id": 1 if doc.payment_method == "cash" else 2,
+                "means_payment_id": int(doc.payment_means_id or 10),
+                "value_paid": f"{doc.total_fiscal:.2f}",
+            }
+        ],
+        "customer": build_ds_customer_payload(doc.supplier),
+        "lines": lines_payload,
+        "legal_monetary_totals": {
+            "line_extension_amount": f"{doc.subtotal_amount:.2f}",
+            "tax_exclusive_amount": f"{taxable_total:.2f}",
+            "tax_inclusive_amount": f"{doc.total_fiscal:.2f}",
+            "payable_amount": f"{doc.total_fiscal:.2f}",
+        },
+    }
+    if resolution_number or doc.resolution_number:
+        payload["resolution_number"] = resolution_number or doc.resolution_number
+    if doc.prefix:
+        payload["prefix"] = doc.prefix
+    if tax_groups:
+        payload["tax_totals"] = [
+            {
+                "tax_id": k[0],
+                "percent": float(k[1]),
+                "tax_amount": float(v["tax_amount"]),
+                "taxable_amount": float(v["taxable_amount"]),
+            }
+            for k, v in tax_groups.items()
+        ]
+    if ret_groups:
+        payload["tax_retentions"] = [
+            {
+                "tax_id": k[0],
+                "percent": float(k[1]),
+                "tax_amount": float(v["tax_amount"]),
+                "taxable_amount": float(v["taxable_amount"]),
+            }
+            for k, v in ret_groups.items()
+        ]
+    if doc.currency != "COP" and doc.exchange_rate > Decimal("0"):
+        payload["payment_exchange_rate"] = {
+            "currency_id": int(doc.currency_id),
+            "exchange_rate": float(doc.exchange_rate),
+            "rate_date": (doc.exchange_rate_date or doc.operation_date).isoformat(),
+        }
+    return payload
+
+
+def build_adjustment_note_payload(
+    note: SupportAdjustmentNote,
+    *,
+    resolution_number: str = "",
+    idempotency_key: str = "",
+) -> dict[str, Any]:
+    """Payload oficial MATIAS UBL 2.1 para POST /auto-increment/adjustment-notes (type_document_id=15)."""
+    src = note.source_document
+    src_date = (src.issue_date.date() if src.issue_date else src.operation_date).isoformat()
+    lines_payload = [
+        {
+            "invoiced_quantity": f"{line.quantity:.2f}",
+            "quantity_units_id": "1093",
+            "line_extension_amount": f"{line.line_extension_amount:.2f}",
+            "free_of_charge_indicator": False,
+            "description": line.description,
+            "code": line.code or "NA-ITEM",
+            "type_item_identifications_id": "4",
+            "reference_price_id": "1",
+            "price_amount": f"{line.unit_price:.2f}",
+            "base_quantity": f"{line.quantity:.2f}",
+            "invoice_period": {
+                "start_date": line.operation_date.isoformat(),
+                "description_code": "1",
+            },
+        }
+        for line in note.lines.all()
+    ]
+
+    payload: dict[str, Any] = {
+        "uuid": str(idempotency_key or note.document_uuid),
+        "operation_type_id": int(note.operation_type_id),
+        "type_document_id": 15,
+        "graphic_representation": 0,
+        "send_email": 0,
+        "currency_id": int(src.currency_id or 272),
+        "notes": note.notes or note.discrepancy_description,
+        "discrepancy_response": {
+            "reference_id": src.fiscal_number or src.prefix,
+            "response_id": str(note.discrepancy_response_id or "11"),
+            "description": note.discrepancy_description,
+        },
+        "billing_reference": {
+            "number": src.fiscal_number or src.prefix,
+            "date": src_date,
+            "uuid": src.cuds,
+            "scheme_name": "CUDS-SHA384",
+        },
+        "payments": [
+            {
+                "payment_method_id": 1 if src.payment_method == "cash" else 2,
+                "means_payment_id": int(src.payment_means_id or 10),
+                "value_paid": f"{note.total_fiscal:.2f}",
+            }
+        ],
+        "customer": build_ds_customer_payload(src.supplier),
+        "lines": lines_payload,
+        "legal_monetary_totals": {
+            "line_extension_amount": f"{note.subtotal_amount:.2f}",
+            "tax_exclusive_amount": f"{note.subtotal_amount:.2f}",
+            "tax_inclusive_amount": f"{note.total_fiscal:.2f}",
+            "payable_amount": f"{note.total_fiscal:.2f}",
+        },
+    }
+    if resolution_number:
+        payload["resolution_number"] = resolution_number
+    if note.prefix:
+        payload["prefix"] = note.prefix
+    return payload

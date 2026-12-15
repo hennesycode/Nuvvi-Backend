@@ -47,6 +47,8 @@ INSTALLED_APPS = [
     "apps.inventory",
     "apps.invoicing",
     "apps.radian",
+    "apps.suppliers",
+    "apps.support_documents",
     "apps.audit",
     "apps.core",
 ]
@@ -133,6 +135,10 @@ CELERY_BEAT_SCHEDULE = {
     "refresh-radian-deadlines": {
         "task": "apps.radian.tasks.refresh_radian_deadlines",
         "schedule": 600.0,
+    },
+    "reconcile-support-documents": {
+        "task": "apps.support_documents.tasks.reconcile_pending_support_documents",
+        "schedule": 180.0,
     },
 }
 MATIAS_WEBHOOK_SECRET = env("MATIAS_WEBHOOK_SECRET", default="")
