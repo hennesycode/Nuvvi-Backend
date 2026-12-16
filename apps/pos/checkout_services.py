@@ -304,7 +304,7 @@ def _build_pos_lines_and_taxes(sale: PosSale) -> tuple[list[dict[str, Any]], lis
 
 
 def _resolve_numbering_snapshot(company: Company, environment: str, type_document_id: int) -> tuple[str, str]:
-    """Obtiene resolución y prefijo activos desde NumberingRangeSnapshot para el tipo de documento."""
+    """Obtiene resolución y prefijo activos desde NumberingRangeSnapshot o MATIAS /resolutions."""
     from apps.invoicing.models import NumberingRangeSnapshot
 
     snaps = NumberingRangeSnapshot.objects.filter(
@@ -321,12 +321,21 @@ def _resolve_numbering_snapshot(company: Company, environment: str, type_documen
             td = item.get("type_document_id") or item.get("document_type_id")
             if td is not None and int(td) != int(type_document_id):
                 continue
-            if item.get("is_active") is False:
+            if item.get("active") is False or item.get("is_active") is False:
                 continue
             res_num = str(item.get("resolution_number") or "").strip()
             pref = str(item.get("prefix") or "").strip()
             if res_num:
                 return res_num, pref
+
+    if int(type_document_id) == invoicing_fiscal.DOCUMENT_TYPE_INVOICE:
+        try:
+            data = invoicing_fiscal.fetch_numbering_ranges(company, sync=False)
+            for item in data.get("resolutions") or []:
+                if isinstance(item, dict) and item.get("active", True) and item.get("resolution_number"):
+                    return str(item["resolution_number"]).strip(), str(item.get("prefix") or "").strip()
+        except Exception:
+            pass
     return "", ""
 
 
@@ -615,7 +624,9 @@ def _create_linked_fev_invoice(*, sale: PosSale, user, pos_config: PosConfig, lo
             value_paid=p.applied_amount,
         )
 
-    snap_res, snap_pref = _resolve_numbering_snapshot(sale.company, sale.environment, 1)
+    snap_res, snap_pref = _resolve_numbering_snapshot(
+        sale.company, sale.environment, invoicing_fiscal.DOCUMENT_TYPE_INVOICE
+    )
     resolution = {
         "resolution_number": (pos_config.fev_resolution_number or sale.register.resolution_number or snap_res or "").strip(),
         "prefix": (pos_config.fev_prefix or sale.register.prefix or snap_pref or "FEV").strip(),
