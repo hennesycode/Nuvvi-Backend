@@ -179,3 +179,154 @@ class PosCashMovement(models.Model):
     class Meta:
         db_table = "pos_cash_movement"
         ordering = ["-created_at"]
+
+
+class PosFavoriteProduct(models.Model):
+    """Productos o variantes marcados como favoritos para acceso rápido en POS."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="pos_favorites")
+    environment = models.CharField(max_length=20, default="sandbox")
+    product = models.ForeignKey("inventory.Product", on_delete=models.CASCADE, related_name="pos_favorites")
+    variant = models.ForeignKey(
+        "inventory.ProductVariant", on_delete=models.CASCADE, null=True, blank=True, related_name="pos_favorites"
+    )
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "pos_favorite_product"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "environment", "product", "variant"],
+                name="pos_fav_comp_env_prod_var_uniq",
+            ),
+        ]
+
+
+class PosSale(models.Model):
+    """Venta POS con estados comercial, pago, fiscal, inventario y entrega separados."""
+
+    COMMERCIAL_DRAFT = "draft"
+    COMMERCIAL_SUSPENDED = "suspended"
+    COMMERCIAL_DISCARDED = "discarded"
+    COMMERCIAL_STATUSES = [
+        (COMMERCIAL_DRAFT, "Borrador"),
+        (COMMERCIAL_SUSPENDED, "Suspendida"),
+        (COMMERCIAL_DISCARDED, "Descartada"),
+    ]
+
+    PAYMENT_UNPAID = "unpaid"
+    FISCAL_PENDING = "pending"
+    INVENTORY_NONE = "none"
+    DELIVERY_PENDING = "pending"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="pos_sales")
+    environment = models.CharField(max_length=20, default="sandbox")
+    establishment = models.ForeignKey(PosEstablishment, on_delete=models.PROTECT, related_name="sales")
+    register = models.ForeignKey(PosRegister, on_delete=models.PROTECT, related_name="sales")
+    shift = models.ForeignKey(PosShift, on_delete=models.PROTECT, related_name="sales")
+    cashier = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="pos_sales")
+    customer = models.ForeignKey(
+        "contacts.CommercialContact", on_delete=models.SET_NULL, null=True, blank=True, related_name="pos_sales"
+    )
+    customer_name = models.CharField(max_length=200, default="Consumidor final")
+    customer_dni = models.CharField(max_length=40, default="222222222222")
+    customer_snapshot = models.JSONField(default=dict, blank=True)
+    document_mode = models.CharField(
+        max_length=24, choices=PosConfig.DOC_MODES, default=PosConfig.DOC_MODE_POS_EQUIVALENT
+    )
+    commercial_status = models.CharField(max_length=20, choices=COMMERCIAL_STATUSES, default=COMMERCIAL_DRAFT)
+    payment_status = models.CharField(max_length=20, default=PAYMENT_UNPAID)
+    fiscal_status = models.CharField(max_length=20, default=FISCAL_PENDING)
+    inventory_status = models.CharField(max_length=20, default=INVENTORY_NONE)
+    delivery_status = models.CharField(max_length=20, default=DELIVERY_PENDING)
+    general_discount_type = models.CharField(max_length=16, blank=True, default="")
+    general_discount_value = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    subtotal_gross = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    discount_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    subtotal_net = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    tax_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    rounding_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    notes = models.CharField(max_length=255, blank=True, default="")
+    version = models.PositiveIntegerField(default=1)
+    suspended_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "pos_sale"
+        ordering = ["-updated_at"]
+        indexes = [
+            models.Index(fields=["company", "environment", "commercial_status"], name="pos_sale_comp_env_st_idx"),
+            models.Index(fields=["register", "commercial_status"], name="pos_sale_reg_st_idx"),
+        ]
+
+
+class PosSaleLine(models.Model):
+    """Línea comercial de una venta POS con snapshot de precios, descuentos e impuestos."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sale = models.ForeignKey(PosSale, on_delete=models.CASCADE, related_name="lines")
+    position = models.PositiveIntegerField(default=0)
+    product = models.ForeignKey("inventory.Product", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    variant = models.ForeignKey(
+        "inventory.ProductVariant", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    product_name = models.CharField(max_length=200)
+    variant_sku = models.CharField(max_length=60, blank=True, default="")
+    variant_label = models.CharField(max_length=200, blank=True, default="")
+    barcode = models.CharField(max_length=64, blank=True, default="")
+    unit_code = models.CharField(max_length=40, blank=True, default="")
+    unit_name = models.CharField(max_length=80, blank=True, default="")
+    allow_decimal_quantity = models.BooleanField(default=False)
+    quantity = models.DecimalField(max_digits=18, decimal_places=3, default=Decimal("1.000"))
+    unit_price = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    original_unit_price = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    price_overridden = models.BooleanField(default=False)
+    price_includes_tax = models.BooleanField(default=False)
+    discount_type = models.CharField(max_length=16, blank=True, default="")
+    discount_value = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
+    discount_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    global_discount_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    gross_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    net_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    tax_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    taxes_snapshot = models.JSONField(default=list, blank=True)
+    notes = models.CharField(max_length=200, blank=True, default="")
+
+    class Meta:
+        db_table = "pos_sale_line"
+        ordering = ["position", "id"]
+
+
+class PosSaleLineTax(models.Model):
+    line = models.ForeignKey(PosSaleLine, on_delete=models.CASCADE, related_name="taxes")
+    tax_id = models.CharField(max_length=50)
+    code = models.CharField(max_length=20, blank=True, default="")
+    name = models.CharField(max_length=120)
+    rate = models.DecimalField(max_digits=9, decimal_places=4, default=Decimal("0.0000"))
+    kind = models.CharField(max_length=10, default="percent")
+    taxable_base = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    position = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        db_table = "pos_sale_line_tax"
+        ordering = ["position", "id"]
+
+
+class PosSaleAudit(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    sale = models.ForeignKey(PosSale, on_delete=models.CASCADE, related_name="audit_logs")
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    action = models.CharField(max_length=60)
+    details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "pos_sale_audit"
+        ordering = ["-created_at"]

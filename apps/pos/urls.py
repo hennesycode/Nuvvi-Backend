@@ -11,6 +11,14 @@ from .views import (
     PosShiftListView,
     PosShiftOpenView,
 )
+from .views_sales import (
+    PosCatalogSearchView,
+    PosFavoriteToggleView,
+    PosSaleCalculateView,
+    PosSaleDetailView,
+    PosSaleListCreateView,
+    PosTerminalContextView,
+)
 
 urlpatterns = [
     path("config/", PosConfigView.as_view(), name="pos-config"),
@@ -22,4 +30,10 @@ urlpatterns = [
     path("shifts/open/", PosShiftOpenView.as_view(), name="pos-shift-open"),
     path("shifts/<uuid:shift_id>/close/", PosShiftCloseView.as_view(), name="pos-shift-close"),
     path("shifts/<uuid:shift_id>/cash-movements/", PosShiftCashMovementView.as_view(), name="pos-shift-cash-movement"),
+    path("terminal/context/", PosTerminalContextView.as_view(), name="pos-terminal-context"),
+    path("catalog/", PosCatalogSearchView.as_view(), name="pos-catalog"),
+    path("catalog/favorites/toggle/", PosFavoriteToggleView.as_view(), name="pos-favorite-toggle"),
+    path("sales/calculate/", PosSaleCalculateView.as_view(), name="pos-sale-calculate"),
+    path("sales/", PosSaleListCreateView.as_view(), name="pos-sales"),
+    path("sales/<uuid:sale_id>/", PosSaleDetailView.as_view(), name="pos-sale-detail"),
 ]
