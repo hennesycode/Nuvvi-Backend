@@ -11,6 +11,17 @@ from .views import (
     PosShiftListView,
     PosShiftOpenView,
 )
+from .views_returns import (
+    PosReturnDetailView,
+    PosReturnFiscalRecoverView,
+    PosReturnListCreateView,
+    PosReturnReceiptHtmlView,
+    PosReturnReceiptPdfView,
+    PosSaleReceiptEmailView,
+    PosSaleReceiptHtmlView,
+    PosSaleReceiptPdfView,
+    PosSaleReturnAvailabilityView,
+)
 from .views_sales import (
     PosCatalogSearchView,
     PosCheckoutView,
@@ -45,5 +56,14 @@ urlpatterns = [
     path("sales/history/", PosSaleHistoryView.as_view(), name="pos-sales-history"),
     path("sales/<uuid:sale_id>/", PosSaleDetailView.as_view(), name="pos-sale-detail"),
     path("sales/<uuid:sale_id>/fiscal-recover/", PosSaleFiscalRecoverView.as_view(), name="pos-sale-fiscal-recover"),
+    path("sales/<uuid:sale_id>/return-availability/", PosSaleReturnAvailabilityView.as_view(), name="pos-sale-return-availability"),
+    path("sales/<uuid:sale_id>/receipt/html/", PosSaleReceiptHtmlView.as_view(), name="pos-sale-receipt-html"),
+    path("sales/<uuid:sale_id>/receipt/pdf/", PosSaleReceiptPdfView.as_view(), name="pos-sale-receipt-pdf"),
+    path("sales/<uuid:sale_id>/receipt/email/", PosSaleReceiptEmailView.as_view(), name="pos-sale-receipt-email"),
+    path("returns/", PosReturnListCreateView.as_view(), name="pos-returns"),
+    path("returns/<uuid:return_id>/", PosReturnDetailView.as_view(), name="pos-return-detail"),
+    path("returns/<uuid:return_id>/fiscal-recover/", PosReturnFiscalRecoverView.as_view(), name="pos-return-fiscal-recover"),
+    path("returns/<uuid:return_id>/receipt/html/", PosReturnReceiptHtmlView.as_view(), name="pos-return-receipt-html"),
+    path("returns/<uuid:return_id>/receipt/pdf/", PosReturnReceiptPdfView.as_view(), name="pos-return-receipt-pdf"),
     path("checkout/", PosCheckoutView.as_view(), name="pos-checkout"),
 ]

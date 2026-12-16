@@ -1,0 +1,932 @@
+from __future__ import annotations
+
+import uuid
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any
+from urllib.parse import urlencode
+
+from django.db import transaction
+from django.db.models import Sum
+from django.utils import timezone
+
+from apps.audit.models import AuditLog
+from apps.billing.models import SubscriptionModuleBalance
+from apps.companies.models import Company
+from apps.dian.fiscal_engine import classify_matias_response, query_matias_status
+from apps.dian.matias_service import decrypt_secret, matias_request
+from apps.inventory import stock_services
+from apps.inventory.models import StockMovement, StorageLocation
+from apps.invoicing import emission as invoicing_emission
+from apps.invoicing import notes as invoicing_notes
+from apps.invoicing import notes_emission as invoicing_notes_emission
+from apps.invoicing.models import ElectronicNote, ElectronicNoteEmissionAttempt
+
+from .models import (
+    PosFiscalEmissionAttempt,
+    PosPaymentMethod,
+    PosRefund,
+    PosRegister,
+    PosReturn,
+    PosReturnFiscalAttempt,
+    PosReturnLine,
+    PosSale,
+    PosSaleAudit,
+    PosShift,
+)
+from .services import PosError, get_or_create_pos_config
+
+
+def _q2(value: Decimal | str | int | float) -> Decimal:
+    return Decimal(str(value or "0")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _q3(value: Decimal | str | int | float) -> Decimal:
+    return Decimal(str(value or "0")).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+
+
+def get_sale_return_availability(sale: PosSale) -> dict[str, Any]:
+    """Calcula cantidades y montos disponibles por línea considerando devoluciones previas o en conciliación."""
+    prior_returns = PosReturn.objects.filter(original_sale=sale).exclude(commercial_status="cancelled")
+    prior_credit_total = (
+        prior_returns.filter(note_kind=PosReturn.NOTE_CREDIT)
+        .exclude(fiscal_status=PosSale.FISCAL_REJECTED)
+        .aggregate(t=Sum("total"))["t"]
+        or Decimal("0.00")
+    )
+    returned_by_line = {
+        str(row["original_line_id"]): Decimal(str(row["qty"] or 0))
+        for row in PosReturnLine.objects.filter(
+            pos_return__original_sale=sale,
+            pos_return__note_kind=PosReturn.NOTE_CREDIT,
+        )
+        .exclude(pos_return__commercial_status="cancelled")
+        .exclude(pos_return__fiscal_status=PosSale.FISCAL_REJECTED)
+        .values("original_line_id")
+        .annotate(qty=Sum("quantity"))
+    }
+    lines_avail = []
+    for l in sale.lines.all():
+        used = returned_by_line.get(str(l.id), Decimal("0.000"))
+        avail = max(Decimal("0.000"), l.quantity - used)
+        lines_avail.append(
+            {
+                "line_id": str(l.id),
+                "product_name": l.product_name,
+                "variant_sku": l.variant_sku,
+                "sold_quantity": str(l.quantity),
+                "returned_quantity": str(used),
+                "available_quantity": str(avail),
+                "unit_total": f"{(l.total / l.quantity) if l.quantity > 0 else l.total:.2f}",
+            }
+        )
+    return {
+        "sale_id": str(sale.id),
+        "sale_total": f"{sale.total:.2f}",
+        "prior_credit_total": f"{prior_credit_total:.2f}",
+        "available_credit_amount": f"{max(Decimal('0.00'), sale.total - prior_credit_total):.2f}",
+        "lines": lines_avail,
+    }
+
+
+def _next_return_number(company: Company) -> str:
+    count = PosReturn.objects.filter(company=company, environment=company.environment).exclude(return_number="").count()
+    n = count + 1
+    while True:
+        code = f"DEV-{n:06d}"
+        if not PosReturn.objects.filter(company=company, environment=company.environment, return_number=code).exists():
+            return code
+        n += 1
+
+
+def build_pos_note_payload(pos_return: PosReturn) -> dict[str, Any]:
+    """Construye payload oficial MATIAS para Nota Crédito POS (94) o Nota Débito POS (93)."""
+    sale = pos_return.original_sale
+    pos_config = get_or_create_pos_config(pos_return.company)
+    is_credit = pos_return.note_kind == PosReturn.NOTE_CREDIT
+    type_doc_id = 94 if is_credit else 93
+    op_type_id = 11 if is_credit else 14
+
+    matias_lines = []
+    tax_groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for line in pos_return.lines.all():
+        qty_str = f"{line.quantity:.3f}".rstrip("0").rstrip(".") or "1"
+        unit_id = "70"
+        if line.product_id and line.product and line.product.unit_id and line.product.unit.matias_unit_id:
+            unit_id = str(line.product.unit.matias_unit_id)
+        line_tax_totals = []
+        ratio = line.quantity
+        for t in line.taxes_snapshot or []:
+            rate = Decimal(str(t.get("rate") or 0))
+            t_amt = _q2(line.net_amount * rate / Decimal("100")) if t.get("kind", "percent") == "percent" else _q2(Decimal(str(t.get("fixed_amount") or 0)) * ratio)
+            line_tax_totals.append(
+                {
+                    "tax_id": str(t.get("tax_id") or "1"),
+                    "tax_amount": float(t_amt),
+                    "taxable_amount": float(_q2(line.net_amount)),
+                    "percent": float(rate),
+                }
+            )
+            key = (str(t.get("tax_id") or "1"), f"{rate:.4f}")
+            bucket = tax_groups.setdefault(
+                key,
+                {"tax_id": str(t.get("tax_id") or "1"), "tax_amount": Decimal("0.00"), "taxable_amount": Decimal("0.00"), "percent": float(rate)},
+            )
+            bucket["tax_amount"] += t_amt
+            bucket["taxable_amount"] += _q2(line.net_amount)
+
+        net_unit = line.net_amount / line.quantity if line.quantity > 0 else line.unit_price
+        lp = {
+            "invoiced_quantity": qty_str,
+            "quantity_units_id": unit_id,
+            "line_extension_amount": f"{_q2(line.net_amount):.2f}",
+            "free_of_charge_indicator": False,
+            "description": line.product_name[:300],
+            "code": (line.variant_sku or str(line.variant_id or line.id))[:50],
+            "type_item_identifications_id": "4",
+            "reference_price_id": "1",
+            "price_amount": f"{net_unit:.4f}",
+            "base_quantity": qty_str,
+        }
+        if line_tax_totals:
+            lp["tax_totals"] = line_tax_totals
+        matias_lines.append(lp)
+
+    payments = [
+        {
+            "payment_method_id": 1,
+            "means_payment_id": ref.payment_method.means_payment_id,
+            "value_paid": f"{_q2(ref.amount):.2f}",
+        }
+        for ref in pos_return.refunds.exclude(status=PosRefund.STATUS_REVERSED)
+    ] or [{"payment_method_id": 1, "means_payment_id": 10, "value_paid": f"{_q2(pos_return.total):.2f}"}]
+
+    cashier_name = (
+        f"{getattr(pos_return.cashier, 'first_name', '')} {getattr(pos_return.cashier, 'last_name', '')}".strip()
+        or getattr(pos_return.cashier, "email", "Cajero POS")
+    )
+    orig_date = (sale.fiscal_validated_at or sale.confirmed_at or sale.created_at).date().isoformat()
+    orig_num = pos_return.original_fiscal_number or sale.fiscal_number or sale.sale_number
+
+    payload: dict[str, Any] = {
+        "uuid": str(pos_return.document_uuid),
+        "type_document_id": type_doc_id,
+        "operation_type_id": op_type_id,
+        "graphic_representation": 0,
+        "send_email": 0,
+        "payments": payments,
+        "document_signature": {"cashier": cashier_name[:120], "seller": cashier_name[:120]},
+        "customer": {
+            "company_name": sale.customer_name or "Consumidor final",
+            "dni": sale.customer_dni or "222222222222",
+            "points": 0,
+        },
+        "discrepancy_response": {
+            "reference_id": orig_num,
+            "response_id": str(pos_return.reason_code or ("1" if is_credit else "9")),
+        },
+        "billing_reference": {
+            "number": orig_num,
+            "date": orig_date,
+            "uuid": pos_return.original_cude or sale.cude,
+            "scheme_name": "CUDE-SHA384",
+        },
+        "lines": matias_lines,
+        "legal_monetary_totals": {
+            "line_extension_amount": f"{_q2(pos_return.subtotal_net):.2f}",
+            "tax_exclusive_amount": f"{_q2(pos_return.subtotal_net):.2f}",
+            "tax_inclusive_amount": f"{_q2(pos_return.total):.2f}",
+            "payable_amount": float(_q2(pos_return.total)),
+        },
+    }
+    if tax_groups:
+        payload["tax_totals"] = [
+            {
+                "tax_id": b["tax_id"],
+                "tax_amount": float(_q2(b["tax_amount"])),
+                "taxable_amount": float(_q2(b["taxable_amount"])),
+                "percent": b["percent"],
+            }
+            for b in tax_groups.values()
+        ]
+    res_num = (pos_return.register.resolution_number or pos_config.pos_resolution_number or "").strip()
+    if res_num:
+        payload["resolution_number"] = res_num
+    if pos_return.notes:
+        payload["notes"] = pos_return.notes
+    return payload
+
+
+def confirm_pos_return_inventory(pos_return: PosReturn, actor=None) -> PosReturn:
+    """Registra una sola entrada de inventario en Kardex tras validación fiscal."""
+    pos_return = PosReturn.objects.get(id=pos_return.id)
+    if not pos_return.return_to_inventory or pos_return.inventory_status == PosReturn.INV_RETURNED:
+        return pos_return
+
+    key = uuid.uuid5(uuid.NAMESPACE_URL, f"pos-return-stock:{pos_return.id}")
+    existing = StockMovement.objects.filter(company=pos_return.company, idempotency_key=key).first()
+    if existing and existing.status == StockMovement.CONFIRMED:
+        PosReturn.objects.filter(id=pos_return.id).update(
+            inventory_status=PosReturn.INV_RETURNED,
+            inventory_movement=existing,
+            updated_at=timezone.now(),
+        )
+        return PosReturn.objects.get(id=pos_return.id)
+
+    loc_id = pos_return.target_location_id or pos_return.register.location_id or pos_return.establishment.default_location_id
+    lines = [
+        {"variant": l.variant_id, "location": loc_id, "quantity": l.quantity}
+        for l in pos_return.lines.all()
+        if l.variant_id and l.quantity > 0
+    ]
+    if not lines:
+        return pos_return
+
+    with transaction.atomic():
+        locked = PosReturn.objects.select_for_update().get(id=pos_return.id)
+        mv = stock_services.create_draft(
+            company=pos_return.company,
+            actor=actor or pos_return.cashier,
+            data={
+                "movement_type": StockMovement.IN,
+                "reason": f"Devolución POS ({locked.get_item_condition_display()})",
+                "reference": locked.fiscal_number or locked.return_number,
+                "observations": f"Entrada por devolución {locked.return_number} (venta {locked.original_sale.sale_number})",
+                "idempotency_key": key,
+                "lines": lines,
+            },
+        )
+        if mv.status == StockMovement.DRAFT:
+            stock_services.confirm(
+                company=pos_return.company,
+                tenant=pos_return.company.tenant,
+                movement_id=mv.pk,
+                actor=actor or pos_return.cashier,
+                audit=lambda _m: None,
+            )
+        locked.inventory_status = PosReturn.INV_RETURNED
+        locked.inventory_movement = mv
+        locked.save(update_fields=["inventory_status", "inventory_movement", "updated_at"])
+    return PosReturn.objects.get(id=pos_return.id)
+
+
+def _consume_return_quota(pos_return: PosReturn):
+    with transaction.atomic():
+        locked = PosReturn.objects.select_for_update().get(id=pos_return.id)
+        if locked.quota_state == "consumed" or not locked.quota_balance_id:
+            return
+        balance = SubscriptionModuleBalance.objects.select_for_update().get(pk=locked.quota_balance_id)
+        if locked.quota_state == "reserved":
+            balance.committed_documents = max(balance.committed_documents - 1, 0)
+        balance.consumed_documents += 1
+        balance.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
+        PosReturn.objects.filter(id=locked.id).update(quota_state="consumed", updated_at=timezone.now())
+
+
+def confirm_pos_return(
+    *,
+    company: Company,
+    sale_id: str,
+    register_id: str,
+    user,
+    idempotency_key: str,
+    operation_kind: str = PosReturn.OP_PARTIAL_RETURN,
+    reason_code: str = "1",
+    reason_label: str = "",
+    notes: str = "",
+    lines_input: list[dict[str, Any]] | None = None,
+    return_to_inventory: bool = True,
+    item_condition: str = PosReturn.COND_GOOD,
+    target_location_id: int | None = None,
+    refunds_input: list[dict[str, Any]] | None = None,
+    confirm_refund_now: bool = True,
+    simulate: bool = False,
+    simulation_scenario: str = "success",
+) -> dict[str, Any]:
+    try:
+        idem_uuid = uuid.UUID(str(idempotency_key))
+    except Exception:
+        raise PosError("Identificador de idempotencia inválido.", code="invalid_idempotency_key")
+
+    existing = PosReturn.objects.filter(company=company, idempotency_key=idem_uuid).first()
+    if existing:
+        return {"pos_return": existing, "idempotent_replay": True}
+
+    note_kind = PosReturn.NOTE_DEBIT if operation_kind == PosReturn.OP_DEBIT_INCREASE else PosReturn.NOTE_CREDIT
+    if operation_kind in {PosReturn.OP_DISCOUNT, PosReturn.OP_DEBIT_INCREASE}:
+        return_to_inventory = False
+        item_condition = PosReturn.COND_NONE
+
+    attempt_id = None
+    fev_note_attempt_id = None
+
+    with transaction.atomic():
+        sale = (
+            PosSale.objects.select_for_update()
+            .select_related("sales_invoice", "register", "establishment", "shift")
+            .prefetch_related("lines__taxes")
+            .filter(id=sale_id, company=company, environment=company.environment)
+            .first()
+        )
+        if not sale:
+            raise PosError("Venta original no encontrada.", code="sale_not_found", status_code=404)
+        if sale.commercial_status != PosSale.COMMERCIAL_CONFIRMED or sale.fiscal_status != PosSale.FISCAL_ACCEPTED:
+            raise PosError(
+                "Solo puedes crear devoluciones o notas de ajuste sobre ventas confirmadas y aceptadas fiscalmente.",
+                code="sale_fiscal_not_accepted",
+                status_code=409,
+            )
+
+        if sale.document_mode == "fev" and sale.sales_invoice_id:
+            try:
+                invoicing_notes.assert_invoice_allows_electronic_note(sale.sales_invoice)
+            except invoicing_notes.NoteError as exc:
+                raise PosError(str(exc), code=exc.code, status_code=exc.status_code)
+
+        register = (
+            PosRegister.objects.select_related("establishment")
+            .filter(id=register_id, company=company, environment=company.environment, is_active=True)
+            .first()
+        )
+        if not register:
+            raise PosError("Caja POS activa no encontrada.", code="register_not_found", status_code=404)
+
+        shift = (
+            PosShift.objects.select_for_update()
+            .filter(company=company, environment=company.environment, register=register, status=PosShift.STATUS_OPEN)
+            .first()
+        )
+        if not shift:
+            raise PosError("Debes tener un turno abierto en la caja para registrar devoluciones.", code="shift_closed", status_code=409)
+
+        # Validar ubicación de destino físico si regresa al inventario
+        resolved_loc = None
+        if return_to_inventory:
+            if item_condition in {PosReturn.COND_DAMAGED, PosReturn.COND_DEFECTIVE}:
+                qs = StorageLocation.objects.filter(company=company, is_active=True, is_sellable=False)
+                resolved_loc = qs.filter(id=target_location_id).first() if target_location_id else qs.first()
+                if not resolved_loc:
+                    raise PosError(
+                        "No existe una ubicación no vendible / cuarentena configurada para mercancía dañada o defectuosa.",
+                        code="non_sellable_location_required",
+                    )
+            else:
+                loc_candidate_id = target_location_id or register.location_id or register.establishment.default_location_id
+                resolved_loc = StorageLocation.objects.filter(company=company, id=loc_candidate_id, is_active=True).first()
+                if not resolved_loc:
+                    raise PosError("Ubicación de retorno al inventario no encontrada.", code="location_required")
+
+        avail_info = get_sale_return_availability(sale)
+        avail_map = {row["line_id"]: Decimal(row["available_quantity"]) for row in avail_info["lines"]}
+        sale_lines_map = {str(l.id): l for l in sale.lines.all()}
+
+        if operation_kind in {PosReturn.OP_FULL_RETURN, PosReturn.OP_VOID} and not lines_input:
+            lines_input = [
+                {"original_line_id": str(l.id), "quantity": str(avail_map.get(str(l.id), Decimal("0")))}
+                for l in sale.lines.all()
+                if avail_map.get(str(l.id), Decimal("0")) > Decimal("0")
+            ]
+
+        if not lines_input:
+            raise PosError("Selecciona al menos un producto o valor para la operación.", code="lines_required")
+
+        built_lines = []
+        subtotal_net = Decimal("0.00")
+        tax_total = Decimal("0.00")
+        grand_total = Decimal("0.00")
+
+        for idx, raw_l in enumerate(lines_input):
+            orig_id = str(raw_l.get("original_line_id") or "")
+            orig_line = sale_lines_map.get(orig_id)
+            if not orig_line:
+                raise PosError("Línea de venta original no encontrada.", code="line_not_found")
+            qty = _q3(raw_l.get("quantity") or 0)
+            if qty <= Decimal("0.000"):
+                continue
+
+            if note_kind == PosReturn.NOTE_CREDIT:
+                avail_qty = avail_map.get(orig_id, Decimal("0.000"))
+                if qty > avail_qty:
+                    raise PosError(
+                        f"Cantidad a devolver ({qty}) supera el disponible ({avail_qty}) para {orig_line.product_name}.",
+                        code="over_return_quantity",
+                        status_code=409,
+                    )
+                avail_map[orig_id] = avail_qty - qty
+
+            if operation_kind == PosReturn.OP_DISCOUNT and raw_l.get("amount") is not None:
+                l_total = _q2(raw_l.get("amount"))
+                ratio = l_total / orig_line.total if orig_line.total > 0 else Decimal("0")
+                l_net = _q2(orig_line.net_amount * ratio)
+                l_tax = _q2(l_total - l_net)
+            elif operation_kind == PosReturn.OP_DEBIT_INCREASE and raw_l.get("amount") is not None:
+                l_total = _q2(raw_l.get("amount"))
+                ratio = l_total / orig_line.total if orig_line.total > 0 else Decimal("1")
+                l_net = _q2(orig_line.net_amount * ratio) if orig_line.total > 0 else l_total
+                l_tax = _q2(l_total - l_net)
+            else:
+                ratio = qty / orig_line.quantity if orig_line.quantity > 0 else Decimal("0")
+                l_net = _q2(orig_line.net_amount * ratio)
+                l_tax = _q2(orig_line.tax_amount * ratio)
+                l_total = _q2(orig_line.total * ratio)
+
+            subtotal_net += l_net
+            tax_total += l_tax
+            grand_total += l_total
+            built_lines.append(
+                {
+                    "original_line": orig_line,
+                    "qty": qty,
+                    "unit_price": orig_line.unit_price,
+                    "net": l_net,
+                    "tax": l_tax,
+                    "total": l_total,
+                    "position": idx,
+                }
+            )
+
+        if not built_lines or grand_total <= Decimal("0.00"):
+            raise PosError("El total de la devolución o nota debe ser mayor a cero.", code="empty_return")
+
+        if note_kind == PosReturn.NOTE_CREDIT:
+            avail_credit = Decimal(avail_info["available_credit_amount"])
+            if grand_total > avail_credit + Decimal("0.05"):
+                raise PosError(
+                    f"El valor a acreditar ($ {grand_total:,.2f}) supera el saldo disponible de la venta ($ {avail_credit:,.2f}).",
+                    code="over_return_amount",
+                    status_code=409,
+                )
+
+        # Validar cupo
+        quota_balance = invoicing_emission._active_balance(company)
+        if not quota_balance or quota_balance.remaining_documents - quota_balance.committed_documents < 1:
+            raise PosError("El cupo de documentos electrónicos está agotado o no vigente.", code="quota_exhausted", status_code=402)
+        quota_balance.committed_documents += 1
+        quota_balance.save(update_fields=["committed_documents", "updated_at"])
+
+        # Validar reintegro financiero
+        refund_status = PosReturn.REFUND_NONE
+        refunded_total = Decimal("0.00")
+        normalized_refunds = []
+        if note_kind == PosReturn.NOTE_CREDIT:
+            if confirm_refund_now and refunds_input:
+                pm_ids = [str(r.get("payment_method_id") or "") for r in refunds_input if r.get("payment_method_id")]
+                pm_map = {str(m.id): m for m in PosPaymentMethod.objects.filter(id__in=pm_ids, company=company, environment=company.environment, is_active=True)}
+                cash_out_needed = Decimal("0.00")
+                for r in refunds_input:
+                    pm = pm_map.get(str(r.get("payment_method_id") or ""))
+                    if not pm:
+                        raise PosError("Medio de reintegro inválido o inactivo.", code="invalid_refund_method")
+                    amt = _q2(r.get("amount") or 0)
+                    if amt <= Decimal("0.00"):
+                        raise PosError("Los montos de reintegro deben ser mayores a cero.", code="invalid_refund_amount")
+                    ref = str(r.get("reference") or "").strip()[:120]
+                    if pm.requires_reference and not ref:
+                        raise PosError(f"Ingresa la referencia para el reintegro por {pm.name}.", code="reference_required")
+                    if pm.affects_cash_drawer:
+                        cash_out_needed += amt
+                    refunded_total += amt
+                    normalized_refunds.append({"pm": pm, "amount": amt, "reference": ref})
+
+                if refunded_total > grand_total:
+                    raise PosError("El reintegro supera el total de la devolución.", code="over_refund")
+                if cash_out_needed > shift.expected_cash_amount:
+                    raise PosError(
+                        f"Efectivo insuficiente en el turno actual (disponible: $ {shift.expected_cash_amount:,.2f}).",
+                        code="insufficient_cash",
+                        status_code=409,
+                    )
+                if cash_out_needed > Decimal("0.00"):
+                    shift.expected_cash_amount = shift.expected_cash_amount - cash_out_needed
+                    shift.save(update_fields=["expected_cash_amount"])
+                refund_status = PosReturn.REFUND_COMPLETED if refunded_total == grand_total else PosReturn.REFUND_PENDING
+            else:
+                refund_status = PosReturn.REFUND_PENDING
+
+        pos_return = PosReturn.objects.create(
+            company=company,
+            environment=company.environment,
+            return_number=_next_return_number(company),
+            original_sale=sale,
+            original_fiscal_number=sale.fiscal_number or sale.sale_number,
+            original_cude=sale.cude,
+            establishment=register.establishment,
+            register=register,
+            shift=shift,
+            original_shift=sale.shift,
+            cashier=user,
+            operation_kind=operation_kind,
+            note_kind=note_kind,
+            reason_code=str(reason_code or ("1" if note_kind == PosReturn.NOTE_CREDIT else "9")),
+            reason_label=str(reason_label or "")[:160],
+            notes=str(notes or "")[:255],
+            return_to_inventory=return_to_inventory,
+            item_condition=item_condition,
+            target_location=resolved_loc,
+            document_uuid=uuid.uuid4(),
+            commercial_status="confirmed",
+            fiscal_status=PosSale.FISCAL_PROCESSING,
+            refund_status=refund_status,
+            inventory_status=PosReturn.INV_PENDING if return_to_inventory else PosReturn.INV_NONE,
+            subtotal_net=_q2(subtotal_net),
+            tax_total=_q2(tax_total),
+            total=_q2(grand_total),
+            refunded_total=_q2(refunded_total),
+            quota_balance=quota_balance,
+            quota_state="reserved",
+            idempotency_key=idem_uuid,
+            confirmed_at=timezone.now(),
+        )
+
+        for bl in built_lines:
+            ol = bl["original_line"]
+            PosReturnLine.objects.create(
+                pos_return=pos_return,
+                original_line=ol,
+                product=ol.product,
+                variant=ol.variant,
+                product_name=ol.product_name,
+                variant_sku=ol.variant_sku,
+                unit_code=ol.unit_code,
+                unit_name=ol.unit_name,
+                quantity=bl["qty"],
+                unit_price=bl["unit_price"],
+                net_amount=bl["net"],
+                tax_amount=bl["tax"],
+                total=bl["total"],
+                taxes_snapshot=ol.taxes_snapshot,
+                position=bl["position"],
+            )
+
+        for idx, nr in enumerate(normalized_refunds):
+            pm = nr["pm"]
+            PosRefund.objects.create(
+                company=company,
+                environment=company.environment,
+                pos_return=pos_return,
+                register=register,
+                shift=shift,
+                cashier=user,
+                payment_method=pm,
+                payment_method_name=pm.name,
+                category=pm.category,
+                affects_cash_drawer=pm.affects_cash_drawer,
+                amount=nr["amount"],
+                reference=nr["reference"],
+                status=PosRefund.STATUS_COMPLETED,
+                idempotency_key=uuid.uuid5(idem_uuid, f"ref-{idx}"),
+            )
+
+        if sale.document_mode == "fev" and sale.sales_invoice_id:
+            note_type = ElectronicNote.TYPE_CREDIT if note_kind == PosReturn.NOTE_CREDIT else ElectronicNote.TYPE_DEBIT
+            note_lines_payload = [
+                {
+                    "product_id": bl["original_line"].product_id,
+                    "variant_id": bl["original_line"].variant_id,
+                    "product_name": bl["original_line"].product_name,
+                    "variant_sku": bl["original_line"].variant_sku,
+                    "unit_code": bl["original_line"].unit_code,
+                    "unit_name": bl["original_line"].unit_name,
+                    "quantity": str(bl["qty"]),
+                    "unit_price": str(bl["unit_price"]),
+                    "price_includes_tax": bl["original_line"].price_includes_tax,
+                    "taxes": bl["original_line"].taxes_snapshot or [],
+                }
+                for bl in built_lines
+            ]
+            e_note = invoicing_notes.save_note_draft(
+                company=company,
+                invoice=sale.sales_invoice,
+                actor=user,
+                data={
+                    "note_type": note_type,
+                    "discrepancy_code": pos_return.reason_code,
+                    "adjustment_mode": "partial",
+                    "notes": pos_return.notes or pos_return.reason_label,
+                    "return_to_inventory": False,
+                    "lines": note_lines_payload,
+                },
+            )
+            e_note.document_uuid = pos_return.document_uuid
+            e_note.quota_balance = quota_balance
+            e_note.quota_state = ElectronicNote.QUOTA_RESERVED
+            e_note.save(update_fields=["document_uuid", "quota_balance", "quota_state", "updated_at"])
+            pos_return.electronic_note = e_note
+            pos_return.save(update_fields=["electronic_note"])
+
+            res_cfg = invoicing_notes.resolve_note_resolution(company, note_type)
+            e_payload = invoicing_notes.build_note_matias_payload(
+                e_note, idempotency_key=str(pos_return.document_uuid), resolution_number=res_cfg.get("resolution_number") or ""
+            )
+            e_att = ElectronicNoteEmissionAttempt.objects.create(
+                note=e_note,
+                company=company,
+                created_by=user,
+                attempt_number=1,
+                document_uuid=pos_return.document_uuid,
+                status=ElectronicNoteEmissionAttempt.STATUS_QUEUED,
+                payload=e_payload,
+                simulated=simulate,
+                simulation_scenario=simulation_scenario,
+            )
+            fev_note_attempt_id = e_att.pk
+        else:
+            payload = build_pos_note_payload(pos_return)
+            att = PosReturnFiscalAttempt.objects.create(
+                company=company,
+                environment=company.environment,
+                pos_return=pos_return,
+                note_kind=note_kind,
+                attempt_number=1,
+                document_uuid=pos_return.document_uuid,
+                status=PosFiscalEmissionAttempt.STATUS_QUEUED,
+                payload=payload,
+                simulated=simulate,
+                simulation_scenario=simulation_scenario,
+                created_by=user,
+            )
+            attempt_id = att.pk
+
+        PosSaleAudit.objects.create(
+            sale=sale,
+            actor=user,
+            action="pos.return_created",
+            details={"return_number": pos_return.return_number, "total": str(pos_return.total), "note_kind": note_kind},
+        )
+        AuditLog.objects.create(
+            actor=user,
+            tenant=company.tenant,
+            action="pos.return_confirmed",
+            entity="PosReturn",
+            status="info",
+            message=f"Devolución/Nota POS {pos_return.return_number} sobre {sale.sale_number} por $ {pos_return.total:,.2f}.",
+            metadata={"pos_return_id": str(pos_return.id), "sale_id": str(sale.id)},
+        )
+
+    # Transmisión fuera de la transacción atómica
+    if fev_note_attempt_id is not None:
+        invoicing_notes_emission.process_note_attempt(fev_note_attempt_id, actor=user)
+        _sync_return_from_electronic_note(pos_return.id, actor=user)
+    elif attempt_id is not None:
+        process_pos_return_fiscal_attempt(attempt_id, actor=user)
+
+    pos_return = PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=pos_return.id)
+    return {"pos_return": pos_return, "idempotent_replay": False}
+
+
+def _sync_return_from_electronic_note(return_id, actor=None) -> PosReturn:
+    ret = PosReturn.objects.select_related("electronic_note").get(id=return_id)
+    note = ret.electronic_note
+    if not note:
+        return ret
+    st_map = {
+        ElectronicNote.STATUS_VALIDATED: PosSale.FISCAL_ACCEPTED,
+        ElectronicNote.STATUS_REJECTED: PosSale.FISCAL_REJECTED,
+        ElectronicNote.STATUS_UNCERTAIN: PosSale.FISCAL_UNCERTAIN,
+    }
+    ret.fiscal_status = st_map.get(note.status, PosSale.FISCAL_PROCESSING)
+    ret.fiscal_number = note.fiscal_number or ret.fiscal_number
+    ret.cude = note.cude or ret.cude
+    ret.last_fiscal_error = note.last_error or ""
+    ret.quota_state = note.quota_state or ret.quota_state
+    if note.status == ElectronicNote.STATUS_VALIDATED and not ret.fiscal_validated_at:
+        ret.fiscal_validated_at = note.validated_at or timezone.now()
+    ret.save(
+        update_fields=[
+            "fiscal_status",
+            "fiscal_number",
+            "cude",
+            "last_fiscal_error",
+            "quota_state",
+            "fiscal_validated_at",
+            "updated_at",
+        ]
+    )
+    if ret.fiscal_status == PosSale.FISCAL_ACCEPTED and ret.return_to_inventory:
+        confirm_pos_return_inventory(ret, actor=actor)
+    return PosReturn.objects.get(id=ret.id)
+
+
+def _simulated_pos_note_response(attempt: PosReturnFiscalAttempt) -> dict[str, Any]:
+    scenario = attempt.simulation_scenario or "success"
+    if scenario == "timeout":
+        return {"ok": False, "status_code": 0, "error_type": "TIMEOUT", "data": {}, "error": "Timeout simulado nota POS."}
+    if scenario == "rejected":
+        return {
+            "ok": False,
+            "status_code": 422,
+            "error_type": "HTTP_422",
+            "data": {"error_code": "DIAN_NOTE_REJECTED", "message": "Rechazo simulado en nota POS."},
+            "error": "Rechazo simulado.",
+        }
+    prefix = "NCPOS" if attempt.note_kind == PosReturn.NOTE_CREDIT else "NDPOS"
+    return {
+        "ok": True,
+        "status_code": 200,
+        "data": {
+            "uuid": str(uuid.uuid4()),
+            "document_number": f"{prefix}{attempt.attempt_number:04d}",
+            "XmlDocumentKey": uuid.uuid4().hex + uuid.uuid4().hex[:32],
+            "qr": {"qrDian": "https://catalogo-vpfe-hab.dian.gov.co/document/searchqr"},
+            "response": {"IsValid": "true", "StatusCode": "00", "StatusMessage": "Nota POS simulada aceptada."},
+        },
+    }
+
+
+def _apply_return_accepted(ret: PosReturn, attempt: PosReturnFiscalAttempt, extracted: dict[str, Any], actor=None):
+    data = extracted.get("raw") or {}
+    fiscal = extracted.get("fiscal") or {}
+    qr = data.get("qr") if isinstance(data.get("qr"), dict) else {}
+    cude = extracted.get("cufe") or str(data.get("XmlDocumentKey") or "")
+    fiscal_number = extracted.get("fiscal_number") or ret.fiscal_number or ret.return_number
+    now = timezone.now()
+
+    PosReturnFiscalAttempt.objects.filter(pk=attempt.pk).update(
+        status=PosFiscalEmissionAttempt.STATUS_VALIDATED,
+        provider_code=str(fiscal.get("StatusCode") or "00"),
+        message=str(fiscal.get("StatusMessage") or "Nota POS validada."),
+        response_data=data,
+        updated_at=now,
+    )
+    PosReturn.objects.filter(id=ret.id).update(
+        fiscal_status=PosSale.FISCAL_ACCEPTED,
+        fiscal_number=fiscal_number[:40],
+        cude=cude[:128],
+        qr_url=str(qr.get("qrDian") or ""),
+        last_fiscal_error="",
+        fiscal_validated_at=now,
+        updated_at=now,
+    )
+    _consume_return_quota(ret)
+    if ret.return_to_inventory:
+        confirm_pos_return_inventory(ret, actor=actor)
+
+
+def process_pos_return_fiscal_attempt(attempt_id, actor=None) -> PosReturnFiscalAttempt:
+    attempt = PosReturnFiscalAttempt.objects.select_related("pos_return", "company").get(pk=attempt_id)
+    ret = attempt.pos_return
+    if attempt.status in {PosFiscalEmissionAttempt.STATUS_VALIDATED, PosFiscalEmissionAttempt.STATUS_REJECTED}:
+        return attempt
+    if ret.fiscal_status == PosSale.FISCAL_ACCEPTED:
+        return attempt
+
+    claimed = PosReturnFiscalAttempt.objects.filter(pk=attempt.pk, status=PosFiscalEmissionAttempt.STATUS_QUEUED).update(
+        status=PosFiscalEmissionAttempt.STATUS_SENDING,
+        updated_at=timezone.now(),
+    )
+    if not claimed:
+        return PosReturnFiscalAttempt.objects.get(pk=attempt.pk)
+
+    if attempt.simulated:
+        response = _simulated_pos_note_response(attempt)
+    else:
+        if not invoicing_emission.emission_enabled_for(attempt.company):
+            PosReturnFiscalAttempt.objects.filter(pk=attempt.pk).update(
+                status=PosFiscalEmissionAttempt.STATUS_FAILED,
+                message="Emisión nota POS bloqueada por el gate fiscal/UBL.",
+                updated_at=timezone.now(),
+            )
+            PosReturn.objects.filter(id=ret.id).update(
+                fiscal_status=PosSale.FISCAL_REJECTED,
+                last_fiscal_error="Emisión nota POS bloqueada por el gate fiscal/UBL.",
+                updated_at=timezone.now(),
+            )
+            return PosReturnFiscalAttempt.objects.get(pk=attempt.pk)
+
+        try:
+            connection, link = invoicing_emission._connection(attempt.company)
+            token = decrypt_secret(connection.encrypted_access_token)
+        except Exception:
+            PosReturnFiscalAttempt.objects.filter(pk=attempt.pk).update(
+                status=PosFiscalEmissionAttempt.STATUS_UNCERTAIN,
+                message="No se pudo preparar la conexión MATIAS.",
+                updated_at=timezone.now(),
+            )
+            PosReturn.objects.filter(id=ret.id).update(fiscal_status=PosSale.FISCAL_UNCERTAIN, updated_at=timezone.now())
+            return PosReturnFiscalAttempt.objects.get(pk=attempt.pk)
+
+        query = urlencode({"client_uuid": link.matias_client_uuid})
+        base_route = "/auto-increment/credit-notes" if attempt.note_kind == PosReturn.NOTE_CREDIT else "/auto-increment/debit-notes"
+        prior_uuid = (
+            ret.fiscal_attempts.filter(status=PosFiscalEmissionAttempt.STATUS_REJECTED)
+            .exclude(matias_uuid="")
+            .order_by("-attempt_number")
+            .values_list("matias_uuid", flat=True)
+            .first()
+            or ""
+        )
+        endpoint = f"{base_route}/{prior_uuid}?{query}" if prior_uuid else f"{base_route}?{query}"
+        method = "PATCH" if prior_uuid else "POST"
+        try:
+            response = matias_request(connection, endpoint, method=method, token=token, payload=attempt.payload, timeout=25)
+        except Exception:
+            response = {"ok": False, "status_code": 0, "error_type": "EXCEPTION", "data": {}, "error": "Fallo de comunicación MATIAS."}
+
+    classification, code, extracted = classify_matias_response(response)
+    data = extracted["raw"]
+    remote_uuid = extracted["shipping_history_uuid"] or str(data.get("uuid") or "")
+    PosReturnFiscalAttempt.objects.filter(pk=attempt.pk).update(
+        http_status=response.get("status_code"),
+        provider_code=code,
+        matias_uuid=remote_uuid[:64],
+        zip_key=extracted["zip_key"][:120],
+        response_data=data,
+        updated_at=timezone.now(),
+    )
+
+    if classification == "accepted":
+        _apply_return_accepted(ret, attempt, extracted, actor=actor)
+    elif classification == "rejected":
+        msg = str(data.get("message") or response.get("error") or "Nota POS rechazada.")
+        PosReturnFiscalAttempt.objects.filter(pk=attempt.pk).update(status=PosFiscalEmissionAttempt.STATUS_REJECTED, message=msg)
+        PosReturn.objects.filter(id=ret.id).update(fiscal_status=PosSale.FISCAL_REJECTED, last_fiscal_error=msg)
+    else:
+        msg = str(data.get("message") or response.get("error") or "Respuesta incierta en nota POS; pendiente de conciliación.")
+        PosReturnFiscalAttempt.objects.filter(pk=attempt.pk).update(status=PosFiscalEmissionAttempt.STATUS_UNCERTAIN, message=msg)
+        PosReturn.objects.filter(id=ret.id).update(fiscal_status=PosSale.FISCAL_UNCERTAIN, last_fiscal_error=msg)
+
+    return PosReturnFiscalAttempt.objects.get(pk=attempt.pk)
+
+
+def retry_or_reconcile_pos_return_fiscal(
+    *,
+    company: Company,
+    return_id: str,
+    user,
+    simulate: bool = False,
+    simulation_scenario: str = "success",
+) -> PosReturn:
+    ret = PosReturn.objects.select_related("electronic_note").filter(id=return_id, company=company, environment=company.environment).first()
+    if not ret:
+        raise PosError("Devolución POS no encontrada.", code="return_not_found", status_code=404)
+    if ret.fiscal_status == PosSale.FISCAL_ACCEPTED:
+        return ret
+
+    if ret.electronic_note_id:
+        last_e = ret.electronic_note.emission_attempts.order_by("-attempt_number").first()
+        if ret.fiscal_status == PosSale.FISCAL_UNCERTAIN and last_e:
+            invoicing_notes_emission.reconcile_note_attempt(last_e.pk, actor=user)
+            return _sync_return_from_electronic_note(ret.id, actor=user)
+        if last_e and last_e.status == ElectronicNoteEmissionAttempt.STATUS_REJECTED:
+            new_e = ElectronicNoteEmissionAttempt.objects.create(
+                note=ret.electronic_note,
+                company=company,
+                created_by=user,
+                attempt_number=last_e.attempt_number + 1,
+                document_uuid=ret.document_uuid,
+                status=ElectronicNoteEmissionAttempt.STATUS_QUEUED,
+                payload=last_e.payload,
+                simulated=simulate,
+                simulation_scenario=simulation_scenario,
+            )
+            invoicing_notes_emission.process_note_attempt(new_e.pk, actor=user)
+            return _sync_return_from_electronic_note(ret.id, actor=user)
+        return _sync_return_from_electronic_note(ret.id, actor=user)
+
+    last_att = ret.fiscal_attempts.order_by("-attempt_number").first()
+    if not last_att:
+        raise PosError("No hay intento fiscal previo.", code="attempt_not_found", status_code=404)
+
+    if ret.fiscal_status == PosSale.FISCAL_UNCERTAIN:
+        if last_att.simulated:
+            res = _simulated_pos_note_response(
+                PosReturnFiscalAttempt(
+                    attempt_number=last_att.attempt_number, note_kind=ret.note_kind, simulation_scenario=simulation_scenario
+                )
+            )
+            classification, _, extracted = classify_matias_response(res)
+            if classification == "accepted":
+                _apply_return_accepted(ret, last_att, extracted, actor=user)
+        else:
+            connection, link = invoicing_emission._connection(company)
+            token = decrypt_secret(connection.encrypted_access_token)
+            res = query_matias_status(
+                connection,
+                token=token,
+                client_uuid=link.matias_client_uuid,
+                lookup_uuid=last_att.matias_uuid or str(last_att.document_uuid),
+                zip_key=last_att.zip_key,
+            )
+            classification, code, extracted = classify_matias_response(res)
+            if classification == "accepted":
+                _apply_return_accepted(ret, last_att, extracted, actor=user)
+            elif classification == "rejected":
+                msg = str((extracted.get("raw") or {}).get("message") or "Rechazado en conciliación.")
+                PosReturnFiscalAttempt.objects.filter(pk=last_att.pk).update(status=PosFiscalEmissionAttempt.STATUS_REJECTED, provider_code=code, message=msg)
+                PosReturn.objects.filter(id=ret.id).update(fiscal_status=PosSale.FISCAL_REJECTED, last_fiscal_error=msg)
+        return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
+
+    new_att = PosReturnFiscalAttempt.objects.create(
+        company=company,
+        environment=company.environment,
+        pos_return=ret,
+        note_kind=ret.note_kind,
+        attempt_number=last_att.attempt_number + 1,
+        document_uuid=ret.document_uuid,
+        status=PosFiscalEmissionAttempt.STATUS_QUEUED,
+        payload=last_att.payload,
+        simulated=simulate,
+        simulation_scenario=simulation_scenario,
+        created_by=user,
+    )
+    process_pos_return_fiscal_attempt(new_att.pk, actor=user)
+    return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)

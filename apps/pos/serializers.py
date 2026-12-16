@@ -5,7 +5,7 @@ from decimal import Decimal
 from django.db.models import Sum
 from rest_framework import serializers
 
-from apps.pos.models import PosCashMovement, PosConfig, PosEstablishment, PosPaymentMethod, PosRegister, PosSalePayment, PosShift
+from apps.pos.models import PosCashMovement, PosConfig, PosEstablishment, PosPaymentMethod, PosRefund, PosRegister, PosSalePayment, PosShift
 
 
 class PosConfigSerializer(serializers.ModelSerializer):
@@ -24,6 +24,16 @@ class PosConfigSerializer(serializers.ModelSerializer):
             "software_company_name",
             "software_name",
             "thermal_paper_width_mm",
+            "print_paper_size",
+            "print_trade_name",
+            "print_address",
+            "print_contact_info",
+            "print_footer_message",
+            "print_show_cashier",
+            "print_show_payment_methods",
+            "print_margin_mm",
+            "print_font_size_px",
+            "print_logo_asset",
             "auto_print_receipt",
             "require_open_shift",
             "updated_at",
@@ -151,6 +161,12 @@ class PosShiftSerializer(serializers.ModelSerializer):
             obj.cash_movements.filter(movement_type=PosCashMovement.TYPE_CASH_OUT).aggregate(t=Sum("amount"))["t"]
             or Decimal("0.00")
         )
+        cash_refunds = (
+            PosRefund.objects.filter(
+                shift=obj, status=PosRefund.STATUS_COMPLETED, affects_cash_drawer=True
+            ).aggregate(t=Sum("amount"))["t"]
+            or Decimal("0.00")
+        )
         return {
             "cash_sales_net": f"{cash_sales:.2f}",
             "card_sales_total": f"{card_sales:.2f}",
@@ -158,7 +174,7 @@ class PosShiftSerializer(serializers.ModelSerializer):
             "other_sales_total": f"{other_sales:.2f}",
             "manual_cash_in": f"{manual_in:.2f}",
             "manual_cash_out": f"{manual_out:.2f}",
-            "cash_refunds_total": "0.00",
+            "cash_refunds_total": f"{cash_refunds:.2f}",
         }
 
 

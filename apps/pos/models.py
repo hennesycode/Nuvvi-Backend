@@ -35,7 +35,28 @@ class PosConfig(models.Model):
     software_owner_name = models.CharField(max_length=160, blank=True, default="")
     software_company_name = models.CharField(max_length=160, blank=True, default="NUVVI")
     software_name = models.CharField(max_length=160, blank=True, default="NUVVI POS")
+    PAPER_58MM = "58mm"
+    PAPER_80MM = "80mm"
+    PAPER_LETTER = "letter"
+    PAPER_SIZES = [
+        (PAPER_58MM, "Térmica 58 mm"),
+        (PAPER_80MM, "Térmica 80 mm"),
+        (PAPER_LETTER, "Carta"),
+    ]
+
     thermal_paper_width_mm = models.PositiveSmallIntegerField(default=80)
+    print_paper_size = models.CharField(max_length=16, choices=PAPER_SIZES, default=PAPER_80MM)
+    print_trade_name = models.CharField(max_length=160, blank=True, default="")
+    print_address = models.CharField(max_length=255, blank=True, default="")
+    print_contact_info = models.CharField(max_length=160, blank=True, default="")
+    print_footer_message = models.CharField(max_length=255, blank=True, default="¡Gracias por tu compra!")
+    print_show_cashier = models.BooleanField(default=True)
+    print_show_payment_methods = models.BooleanField(default=True)
+    print_margin_mm = models.PositiveSmallIntegerField(default=4)
+    print_font_size_px = models.PositiveSmallIntegerField(default=11)
+    print_logo_asset = models.ForeignKey(
+        "media.MediaAsset", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
     auto_print_receipt = models.BooleanField(default=True)
     require_open_shift = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -556,4 +577,210 @@ class PosFiscalEmissionAttempt(models.Model):
         ordering = ["-attempt_number", "-created_at"]
         constraints = [
             models.UniqueConstraint(fields=["sale", "attempt_number"], name="pos_fis_att_sale_num_uniq"),
+        ]
+
+
+class PosReturn(models.Model):
+    """Devolución o nota de ajuste POS/FEV con estados comercial, fiscal, reintegro e inventario separados."""
+
+    OP_FULL_RETURN = "full_return"
+    OP_PARTIAL_RETURN = "partial_return"
+    OP_DISCOUNT = "discount"
+    OP_VOID = "void"
+    OP_EXCHANGE = "exchange"
+    OP_DEBIT_INCREASE = "debit_increase"
+    OPERATIONS = [
+        (OP_FULL_RETURN, "Devolución total"),
+        (OP_PARTIAL_RETURN, "Devolución parcial"),
+        (OP_DISCOUNT, "Descuento posterior"),
+        (OP_VOID, "Anulación"),
+        (OP_EXCHANGE, "Cambio de producto"),
+        (OP_DEBIT_INCREASE, "Ajuste por aumento"),
+    ]
+
+    NOTE_CREDIT = "credit"
+    NOTE_DEBIT = "debit"
+    NOTE_KINDS = [
+        (NOTE_CREDIT, "Nota crédito"),
+        (NOTE_DEBIT, "Nota débito"),
+    ]
+
+    COND_GOOD = "good"
+    COND_DAMAGED = "damaged"
+    COND_DEFECTIVE = "defective"
+    COND_NONE = "none"
+    CONDITIONS = [
+        (COND_GOOD, "Buen estado"),
+        (COND_DAMAGED, "Dañado"),
+        (COND_DEFECTIVE, "Defectuoso"),
+        (COND_NONE, "Sin devolución física"),
+    ]
+
+    REFUND_NONE = "none"
+    REFUND_PENDING = "pending"
+    REFUND_COMPLETED = "completed"
+    REFUND_STATUSES = [
+        (REFUND_NONE, "No aplica"),
+        (REFUND_PENDING, "Pendiente de reintegro"),
+        (REFUND_COMPLETED, "Reintegro realizado"),
+    ]
+
+    INV_NONE = "none"
+    INV_PENDING = "pending"
+    INV_RETURNED = "returned"
+    INV_STATUSES = [
+        (INV_NONE, "Sin movimiento"),
+        (INV_PENDING, "Pendiente de ingreso"),
+        (INV_RETURNED, "Ingresado a inventario"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="pos_returns")
+    environment = models.CharField(max_length=20, default="sandbox")
+    return_number = models.CharField(max_length=40, blank=True, default="", db_index=True)
+    original_sale = models.ForeignKey(PosSale, on_delete=models.PROTECT, related_name="returns")
+    original_fiscal_number = models.CharField(max_length=40, blank=True, default="")
+    original_cude = models.CharField(max_length=128, blank=True, default="")
+    establishment = models.ForeignKey(PosEstablishment, on_delete=models.PROTECT, related_name="returns")
+    register = models.ForeignKey(PosRegister, on_delete=models.PROTECT, related_name="returns")
+    shift = models.ForeignKey(PosShift, on_delete=models.PROTECT, related_name="returns")
+    original_shift = models.ForeignKey(PosShift, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    cashier = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="pos_returns")
+    operation_kind = models.CharField(max_length=24, choices=OPERATIONS, default=OP_PARTIAL_RETURN)
+    note_kind = models.CharField(max_length=12, choices=NOTE_KINDS, default=NOTE_CREDIT)
+    reason_code = models.CharField(max_length=20, default="1")
+    reason_label = models.CharField(max_length=160, blank=True, default="")
+    notes = models.CharField(max_length=255, blank=True, default="")
+    return_to_inventory = models.BooleanField(default=True)
+    item_condition = models.CharField(max_length=16, choices=CONDITIONS, default=COND_GOOD)
+    target_location = models.ForeignKey(
+        "inventory.StorageLocation", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    inventory_movement = models.ForeignKey(
+        "inventory.StockMovement", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    electronic_note = models.ForeignKey(
+        "invoicing.ElectronicNote", on_delete=models.SET_NULL, null=True, blank=True, related_name="pos_returns"
+    )
+    document_uuid = models.UUIDField(default=uuid.uuid4, db_index=True)
+    fiscal_number = models.CharField(max_length=40, blank=True, default="")
+    cude = models.CharField(max_length=128, blank=True, default="")
+    qr_url = models.TextField(blank=True, default="")
+    last_fiscal_error = models.TextField(blank=True, default="")
+    commercial_status = models.CharField(max_length=20, default="confirmed")
+    fiscal_status = models.CharField(max_length=20, choices=PosSale.FISCAL_STATUSES, default=PosSale.FISCAL_PROCESSING)
+    refund_status = models.CharField(max_length=20, choices=REFUND_STATUSES, default=REFUND_NONE)
+    inventory_status = models.CharField(max_length=20, choices=INV_STATUSES, default=INV_NONE)
+    subtotal_net = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    tax_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    refunded_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    quota_balance = models.ForeignKey(
+        "billing.SubscriptionModuleBalance", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    quota_state = models.CharField(max_length=20, default="none")
+    idempotency_key = models.UUIDField()
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    fiscal_validated_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "pos_return"
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "idempotency_key"], name="pos_ret_comp_idem_uniq"),
+        ]
+        indexes = [
+            models.Index(fields=["company", "environment", "fiscal_status"], name="pos_ret_comp_env_fis_idx"),
+        ]
+
+
+class PosReturnLine(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    pos_return = models.ForeignKey(PosReturn, on_delete=models.CASCADE, related_name="lines")
+    original_line = models.ForeignKey(PosSaleLine, on_delete=models.PROTECT, related_name="return_lines")
+    product = models.ForeignKey("inventory.Product", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    variant = models.ForeignKey(
+        "inventory.ProductVariant", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    product_name = models.CharField(max_length=200)
+    variant_sku = models.CharField(max_length=60, blank=True, default="")
+    unit_code = models.CharField(max_length=40, blank=True, default="")
+    unit_name = models.CharField(max_length=80, blank=True, default="")
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    unit_price = models.DecimalField(max_digits=18, decimal_places=4)
+    net_amount = models.DecimalField(max_digits=18, decimal_places=2)
+    tax_amount = models.DecimalField(max_digits=18, decimal_places=2)
+    total = models.DecimalField(max_digits=18, decimal_places=2)
+    taxes_snapshot = models.JSONField(default=list, blank=True)
+    position = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        db_table = "pos_return_line"
+        ordering = ["position", "id"]
+
+
+class PosRefund(models.Model):
+    STATUS_PENDING = "pending"
+    STATUS_COMPLETED = "completed"
+    STATUS_REVERSED = "reversed"
+    STATUSES = [
+        (STATUS_PENDING, "Pendiente"),
+        (STATUS_COMPLETED, "Realizado"),
+        (STATUS_REVERSED, "Reversado"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="pos_refunds")
+    environment = models.CharField(max_length=20, default="sandbox")
+    pos_return = models.ForeignKey(PosReturn, on_delete=models.CASCADE, related_name="refunds")
+    register = models.ForeignKey(PosRegister, on_delete=models.PROTECT, related_name="refunds")
+    shift = models.ForeignKey(PosShift, on_delete=models.PROTECT, related_name="refunds")
+    cashier = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="pos_refunds")
+    payment_method = models.ForeignKey(PosPaymentMethod, on_delete=models.PROTECT, related_name="refunds")
+    payment_method_name = models.CharField(max_length=80)
+    category = models.CharField(max_length=16, default=PosPaymentMethod.CATEGORY_CASH)
+    affects_cash_drawer = models.BooleanField(default=False)
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    reference = models.CharField(max_length=120, blank=True, default="")
+    status = models.CharField(max_length=16, choices=STATUSES, default=STATUS_COMPLETED)
+    idempotency_key = models.UUIDField()
+    refunded_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "pos_refund"
+        ordering = ["refunded_at", "id"]
+        indexes = [
+            models.Index(fields=["shift", "status", "affects_cash_drawer"], name="pos_ref_shift_cash_idx"),
+        ]
+
+
+class PosReturnFiscalAttempt(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="pos_return_fiscal_attempts")
+    environment = models.CharField(max_length=20, default="sandbox")
+    pos_return = models.ForeignKey(PosReturn, on_delete=models.CASCADE, related_name="fiscal_attempts")
+    note_kind = models.CharField(max_length=12, choices=PosReturn.NOTE_KINDS, default=PosReturn.NOTE_CREDIT)
+    attempt_number = models.PositiveIntegerField(default=1)
+    document_uuid = models.UUIDField()
+    matias_uuid = models.CharField(max_length=64, blank=True, default="")
+    zip_key = models.CharField(max_length=120, blank=True, default="")
+    status = models.CharField(max_length=16, choices=PosFiscalEmissionAttempt.STATUSES, default=PosFiscalEmissionAttempt.STATUS_QUEUED)
+    http_status = models.PositiveIntegerField(null=True, blank=True)
+    provider_code = models.CharField(max_length=80, blank=True, default="")
+    message = models.TextField(blank=True, default="")
+    payload = models.JSONField(default=dict, blank=True)
+    response_data = models.JSONField(default=dict, blank=True)
+    simulated = models.BooleanField(default=False)
+    simulation_scenario = models.CharField(max_length=40, blank=True, default="")
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "pos_return_fiscal_attempt"
+        ordering = ["-attempt_number", "-created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["pos_return", "attempt_number"], name="pos_ret_fis_att_num_uniq"),
         ]
