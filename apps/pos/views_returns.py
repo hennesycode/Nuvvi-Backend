@@ -7,6 +7,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.invoicing.notes import NoteError
 from apps.pos.models import PosReturn, PosSale
 from apps.pos.print_services import (
     build_pos_return_receipt_html,
@@ -178,7 +179,7 @@ class PosReturnListCreateView(APIView):
                 simulate=bool(request.data.get("simulate", False)),
                 simulation_scenario=str(request.data.get("simulation_scenario") or "success"),
             )
-        except PosError as exc:
+        except (PosError, NoteError) as exc:
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response(
             {"pos_return": _serialize_pos_return(res["pos_return"]), "idempotent_replay": res["idempotent_replay"]},
@@ -215,7 +216,7 @@ class PosReturnFiscalRecoverView(APIView):
                 simulate=bool(request.data.get("simulate", False)),
                 simulation_scenario=str(request.data.get("simulation_scenario") or "success"),
             )
-        except PosError as exc:
+        except (PosError, NoteError) as exc:
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response({"pos_return": _serialize_pos_return(ret)})
 
@@ -256,7 +257,7 @@ class PosSaleReceiptPdfView(APIView):
         html = build_pos_sale_receipt_html(sale, paper_size=paper, pos_config=cfg)
         try:
             pdf_bytes = render_pos_receipt_pdf(html, paper_size=paper)
-        except PosError as exc:
+        except (PosError, NoteError) as exc:
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         fname = f"{sale.fiscal_number or sale.sale_number or sale.id}_{paper}.pdf"
         resp = HttpResponse(pdf_bytes, content_type="application/pdf")
@@ -280,7 +281,7 @@ class PosSaleReceiptEmailView(APIView):
         to_email = str(request.data.get("email") or (sale.customer_snapshot or {}).get("email") or "")
         try:
             res = send_pos_sale_receipt_email(sale, to_email=to_email, paper_size=request.data.get("paper_size"))
-        except PosError as exc:
+        except (PosError, NoteError) as exc:
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response(res)
 
@@ -320,7 +321,7 @@ class PosReturnReceiptPdfView(APIView):
         html = build_pos_return_receipt_html(ret, paper_size=paper)
         try:
             pdf_bytes = render_pos_receipt_pdf(html, paper_size=paper)
-        except PosError as exc:
+        except (PosError, NoteError) as exc:
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         fname = f"{ret.fiscal_number or ret.return_number}_{paper}.pdf"
         resp = HttpResponse(pdf_bytes, content_type="application/pdf")

@@ -588,7 +588,7 @@ def confirm_pos_return(
                     "unit_name": bl["original_line"].unit_name,
                     "quantity": str(bl["qty"]),
                     "unit_price": str(bl["unit_price"]),
-                    "price_includes_tax": bl["original_line"].price_includes_tax,
+                    "price_includes_tax": False,
                     "taxes": bl["original_line"].taxes_snapshot or [],
                 }
                 for bl in built_lines
@@ -606,10 +606,9 @@ def confirm_pos_return(
                     "lines": note_lines_payload,
                 },
             )
-            e_note.document_uuid = pos_return.document_uuid
-            e_note.quota_balance = quota_balance
+            e_note.client_uuid = pos_return.document_uuid
             e_note.quota_state = ElectronicNote.QUOTA_RESERVED
-            e_note.save(update_fields=["document_uuid", "quota_balance", "quota_state", "updated_at"])
+            e_note.save(update_fields=["client_uuid", "quota_state", "updated_at"])
             pos_return.electronic_note = e_note
             pos_return.save(update_fields=["electronic_note"])
 
