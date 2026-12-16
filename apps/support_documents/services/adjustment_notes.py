@@ -240,10 +240,9 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
             if accepted:
                 n.status = SupportDocument.STATUS_VALIDATED
                 n.cuds = str(data.get("XmlDocumentKey") or n.cuds or "")
-                if data.get("number"):
-                    n.document_number = str(data["number"])
-                if not n.fiscal_number:
-                    n.fiscal_number = f"{n.prefix or 'NAS'}{n.document_number or attempt_num}"
+                from apps.support_documents.services.emission import assign_unique_ds_number
+
+                assign_unique_ds_number(SupportAdjustmentNote, n, data, "NAS")
                 if n.correction_type in {
                     SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION,
                     SupportAdjustmentNote.CORRECTION_SUPPLIER,

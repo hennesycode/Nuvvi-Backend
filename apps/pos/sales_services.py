@@ -167,6 +167,17 @@ def get_pos_terminal_context(company, user) -> dict[str, Any]:
     }
 
 
+def _pos_price_includes_tax(product: Product, variant: ProductVariant) -> bool:
+    """En POS se muestra `final_price`; si `final_price > base_price` con impuestos, ya incluye impuesto."""
+    if variant.price_includes_tax:
+        return True
+    return bool(
+        product.tax_behavior == product.TAX_TAXED
+        and variant.base_price > Decimal("0")
+        and variant.final_price > variant.base_price
+    )
+
+
 def search_pos_catalog(
     *,
     company,
@@ -271,7 +282,7 @@ def search_pos_catalog(
                 "label": v.combination_key or v.sku,
                 "price": str(v.final_price),
                 "base_price": str(v.base_price),
-                "price_includes_tax": v.price_includes_tax,
+                "price_includes_tax": _pos_price_includes_tax(p, v),
                 "available_stock": f"{avail:.3f}",
             }
             variants_out.append(v_dict)
@@ -411,11 +422,12 @@ def _validate_and_calculate_lines(
             }
             for t in product.taxes.all()
         ]
+        effective_includes_tax = _pos_price_includes_tax(product, variant)
         prepared_inputs.append(
             {
                 "quantity": qty,
                 "unit_price": req_price,
-                "price_includes_tax": variant.price_includes_tax,
+                "price_includes_tax": effective_includes_tax,
                 "taxes": taxes_list,
                 "discount_type": disc_type,
                 "discount_value": disc_val,
@@ -428,6 +440,7 @@ def _validate_and_calculate_lines(
                 "variant": variant,
                 "orig_price": orig_price,
                 "price_overridden": price_overridden,
+                "price_includes_tax": effective_includes_tax,
                 "disc_type": disc_type,
                 "disc_val": disc_val,
                 "taxes_list": taxes_list,
@@ -570,7 +583,7 @@ def save_or_suspend_pos_sale(
                 unit_price=mline["net_unit_price"],
                 original_unit_price=meta["orig_price"],
                 price_overridden=meta["price_overridden"],
-                price_includes_tax=v.price_includes_tax,
+                price_includes_tax=meta["price_includes_tax"],
                 discount_type=meta["disc_type"],
                 discount_value=meta["disc_val"],
                 discount_amount=mline["discount_amount"],

@@ -302,7 +302,14 @@ class InvoiceDraftInputSerializer(serializers.Serializer):
             ] if product.tax_behavior == product.TAX_TAXED else []
             price = line.get("unit_price")
             if price is None:
-                price = variant.final_price or variant.base_price or Decimal("0")
+                if (
+                    not variant.price_includes_tax
+                    and variant.base_price > Decimal("0")
+                    and variant.final_price > variant.base_price
+                ):
+                    price = variant.base_price
+                else:
+                    price = variant.final_price or variant.base_price or Decimal("0")
             elif role not in PRICE_EDIT_ROLES:
                 raise serializers.ValidationError(
                     {"lines": "Tu rol no puede modificar precios; usa el precio del catálogo."}

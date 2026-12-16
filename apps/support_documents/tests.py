@@ -361,3 +361,32 @@ class SupportDocumentsModuleTestCase(TestCase):
         sent_payload = fake_provider.send.call_args.args[0]
         self.assertEqual(sent_payload.to, ["proveedor@example.com"])
         self.assertEqual(sent_payload.attachments[0].filename, "DS_DS77.zip")
+
+    def test_ds_assigns_unique_sequential_folio_when_matias_omits_or_repeats_number(self):
+        from apps.support_documents.services.emission import assign_unique_ds_number
+
+        sup = self._create_supplier(dni="70707070", residence="resident")
+        d1 = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-15",
+                "lines": [{"description": "Servicio 1", "quantity": 1, "unit_price": 20000}],
+            },
+        )
+        assign_unique_ds_number(SupportDocument, d1, {}, "DS")
+        d1.status = SupportDocument.STATUS_VALIDATED
+        d1.save()
+        self.assertEqual(d1.fiscal_number, "DS1")
+
+        d2 = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-15",
+                "lines": [{"description": "Servicio 2", "quantity": 1, "unit_price": 15000}],
+            },
+        )
+        assign_unique_ds_number(SupportDocument, d2, {"number": 1}, "DS")
+        self.assertEqual(d2.fiscal_number, "DS2")
+        self.assertEqual(d2.document_number, "2")

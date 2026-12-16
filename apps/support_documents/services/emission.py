@@ -42,6 +42,38 @@ def _is_dian_accepted(data: dict[str, Any]) -> tuple[bool, str, str]:
     return accepted, status_code, err_msg
 
 
+def assign_unique_ds_number(model_cls, obj, data: dict, default_prefix: str) -> None:
+    """Asigna el consecutivo real de MATIAS y evita colisiones locales si Sandbox repite número."""
+    from apps.dian.fiscal_engine import extract_matias_shipping_record
+
+    prefix = obj.prefix or default_prefix
+    extracted = extract_matias_shipping_record(data)
+    raw_num = str(data.get("number") or data.get("document_number") or "").strip()
+    if not raw_num and extracted.get("fiscal_number"):
+        ext_fn = str(extracted["fiscal_number"]).strip()
+        raw_num = ext_fn[len(prefix):] if ext_fn.startswith(prefix) else ext_fn
+
+    existing_qs = model_cls.objects.filter(
+        company=obj.company,
+        environment=obj.environment,
+    ).exclude(pk=obj.pk)
+
+    candidate = f"{prefix}{raw_num}" if raw_num else ""
+    if not candidate or existing_qs.filter(fiscal_number=candidate).exists():
+        max_n = 0
+        for fn in existing_qs.exclude(fiscal_number="").values_list("fiscal_number", flat=True):
+            tail = str(fn)
+            if tail.startswith(prefix):
+                tail = tail[len(prefix):]
+            if tail.isdigit():
+                max_n = max(max_n, int(tail))
+        raw_num = str(max_n + 1)
+        candidate = f"{prefix}{raw_num}"
+
+    obj.document_number = raw_num
+    obj.fiscal_number = candidate
+
+
 def emit_support_document(
     doc: SupportDocument,
     *,
@@ -162,10 +194,7 @@ def emit_support_document(
                 qr = data.get("qr") if isinstance(data.get("qr"), dict) else {}
                 d.qr_url = str(qr.get("qrDian") or "")
                 d.qr_data = str(qr.get("data") or "")
-                if data.get("number"):
-                    d.document_number = str(data["number"])
-                if not d.fiscal_number:
-                    d.fiscal_number = f"{d.prefix or 'DS'}{d.document_number or attempt_num}"
+                assign_unique_ds_number(SupportDocument, d, data, "DS")
                 d.last_error = ""
                 attempt.status = "accepted"
                 if reserved_balance_id:

@@ -227,3 +227,42 @@ class PosTerminalAndSalesEngineTests(TestCase):
             format="json",
         )
         self.assertEqual(iso.status_code, 404)
+
+    def test_pos_avoids_double_tax_when_variant_final_price_exceeds_base_price(self):
+        from apps.inventory.models import Product, ProductVariant, ProductTax
+
+        p2 = Product.objects.create(
+            company=self.company,
+            name="Producto Base Mas IVA",
+            unit=self.prod.unit,
+            tax_behavior=Product.TAX_TAXED,
+            is_active=True,
+        )
+        ProductTax.objects.create(
+            company=self.company, product=p2, tax_id="1", code="01", name="IVA 19%", rate=Decimal("19.00")
+        )
+        v2 = ProductVariant.objects.create(
+            company=self.company,
+            product=p2,
+            sku="BASE-IVA-01",
+            base_price=Decimal("10000.0000"),
+            final_price=Decimal("11900.0000"),
+            price_includes_tax=False,
+            is_default=True,
+            is_active=True,
+        )
+        StockBalance.objects.create(company=self.company, variant=v2, location=self.loc, quantity=Decimal("10.000"))
+        client = APIClient()
+        client.force_authenticate(user=self.owner)
+        calc = client.post(
+            "/api/pos/sales/calculate/",
+            {
+                "register_id": str(self.reg.id),
+                "lines": [{"product_id": p2.id, "variant_id": v2.id, "quantity": "2"}],
+            },
+            format="json",
+        )
+        self.assertEqual(calc.status_code, 200)
+        self.assertEqual(Decimal(calc.data["subtotal_net"]), Decimal("20000.00"))
+        self.assertEqual(Decimal(calc.data["tax_total"]), Decimal("3800.00"))
+        self.assertEqual(Decimal(calc.data["total"]), Decimal("23800.00"))
