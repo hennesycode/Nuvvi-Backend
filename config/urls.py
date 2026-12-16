@@ -33,6 +33,7 @@ urlpatterns = [
     path("api/radian/", include("apps.radian.urls")),
     path("api/suppliers/", include("apps.suppliers.urls")),
     path("api/support-documents/", include("apps.support_documents.urls")),
+    path("api/pos/", include("apps.pos.urls")),
     path("api/webhooks/matias/", MatiasWebhookView.as_view(), name="matias-webhook"),
     path("api/webhooks/matias/<uuid:subscription_id>/", MatiasWebhookView.as_view(), name="matias-webhook-scoped"),
     path("api/", include(billing_router.urls)),

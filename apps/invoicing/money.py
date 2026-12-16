@@ -366,7 +366,7 @@ def build_matias_money(result, sources):
                         "tax_id": tax["tax_id"],
                         "tax_amount": f"{tax['amount']:.2f}",
                         "taxable_amount": f"{tax['taxable_base']:.2f}",
-                        "percent": f"{tax['rate']:.2f}",
+                        "percent": f"{tax['rate']:.2f}" if tax["rate"] == tax["rate"].quantize(Decimal("0.01")) else f"{tax['rate']:.4f}",
                     }
                 )
         item = {
@@ -392,7 +392,11 @@ def build_matias_money(result, sources):
             "tax_id": group["tax_id"],
             "tax_amount": f"{group['amount']:.2f}",
             "taxable_amount": f"{group['taxable_base']:.2f}",
-            "percent": f"{group['rate']:.2f}" if group["kind"] == LINE_KIND_PERCENT else "0.00",
+            "percent": (
+                (f"{group['rate']:.2f}" if group["rate"] == group["rate"].quantize(Decimal("0.01")) else f"{group['rate']:.4f}")
+                if group["kind"] == LINE_KIND_PERCENT
+                else "0.00"
+            ),
         }
         for group in result["tax_groups"]
     ]

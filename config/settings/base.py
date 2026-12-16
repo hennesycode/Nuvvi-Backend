@@ -49,6 +49,7 @@ INSTALLED_APPS = [
     "apps.radian",
     "apps.suppliers",
     "apps.support_documents",
+    "apps.pos",
     "apps.audit",
     "apps.core",
 ]

@@ -462,10 +462,16 @@ def start_note_emission(note: ElectronicNote, *, actor=None, simulate: bool = Fa
         locked.prefix = res_info["prefix"]
         locked.save(update_fields=["prefix", "updated_at"])
     attempt_num = (locked.emission_attempts.order_by("-attempt_number").values_list("attempt_number", flat=True).first() or 0) + 1
+    first_attempt = locked.emission_attempts.order_by("attempt_number").first()
+    preserved_uuid = (
+        ((first_attempt.request_payload or {}).get("uuid") or str(first_attempt.idempotency_key))
+        if first_attempt
+        else str(locked.id)
+    )
     idem_key = uuid.uuid4()
     payload = build_note_matias_payload(
         locked,
-        idempotency_key=str(locked.id),
+        idempotency_key=preserved_uuid,
         resolution_number=res_info.get("resolution_number", ""),
     )
     attempt = ElectronicNoteEmissionAttempt.objects.create(
