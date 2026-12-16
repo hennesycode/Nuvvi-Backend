@@ -303,6 +303,33 @@ def _build_pos_lines_and_taxes(sale: PosSale) -> tuple[list[dict[str, Any]], lis
     return matias_lines, agg_taxes
 
 
+def _resolve_numbering_snapshot(company: Company, environment: str, type_document_id: int) -> tuple[str, str]:
+    """Obtiene resolución y prefijo activos desde NumberingRangeSnapshot para el tipo de documento."""
+    from apps.invoicing.models import NumberingRangeSnapshot
+
+    snaps = NumberingRangeSnapshot.objects.filter(
+        company=company,
+        environment=environment,
+        kind=NumberingRangeSnapshot.KIND_RESOLUTIONS,
+        success=True,
+    ).order_by("-fetched_at")
+    for snap in snaps:
+        resolutions = (snap.payload or {}).get("resolutions") or []
+        for item in resolutions:
+            if not isinstance(item, dict):
+                continue
+            td = item.get("type_document_id") or item.get("document_type_id")
+            if td is not None and int(td) != int(type_document_id):
+                continue
+            if item.get("is_active") is False:
+                continue
+            res_num = str(item.get("resolution_number") or "").strip()
+            pref = str(item.get("prefix") or "").strip()
+            if res_num:
+                return res_num, pref
+    return "", ""
+
+
 def build_pos_document_payload(sale: PosSale, *, pos_config: PosConfig) -> dict[str, Any]:
     """Construye payload oficial MATIAS `type_document_id: 20` (P.O.S Electrónico)."""
     lines, tax_totals = _build_pos_lines_and_taxes(sale)
@@ -329,8 +356,9 @@ def build_pos_document_payload(sale: PosSale, *, pos_config: PosConfig) -> dict[
     if snap.get("mobile"):
         customer["mobile"] = snap["mobile"]
 
-    prefix = (sale.register.prefix or pos_config.pos_prefix or "").strip()
-    resolution_number = (sale.register.resolution_number or pos_config.pos_resolution_number or "").strip()
+    snap_res, snap_pref = _resolve_numbering_snapshot(sale.company, sale.environment, 20)
+    prefix = (sale.register.prefix or pos_config.pos_prefix or snap_pref or "").strip()
+    resolution_number = (sale.register.resolution_number or pos_config.pos_resolution_number or snap_res or "").strip()
 
     payload: dict[str, Any] = {
         "uuid": str(sale.document_uuid),
@@ -587,9 +615,10 @@ def _create_linked_fev_invoice(*, sale: PosSale, user, pos_config: PosConfig, lo
             value_paid=p.applied_amount,
         )
 
+    snap_res, snap_pref = _resolve_numbering_snapshot(sale.company, sale.environment, 1)
     resolution = {
-        "resolution_number": (pos_config.fev_resolution_number or sale.register.resolution_number or "").strip(),
-        "prefix": (pos_config.fev_prefix or sale.register.prefix or "FEV").strip(),
+        "resolution_number": (pos_config.fev_resolution_number or sale.register.resolution_number or snap_res or "").strip(),
+        "prefix": (pos_config.fev_prefix or sale.register.prefix or snap_pref or "FEV").strip(),
     }
     payload = invoicing_fiscal.build_payload(
         inv,
@@ -873,7 +902,7 @@ def _sync_sale_from_invoice(sale_id) -> PosSale:
     sale.fiscal_status = status_map.get(inv.status, PosSale.FISCAL_PROCESSING)
     sale.fiscal_number = inv.fiscal_number or sale.fiscal_number
     sale.cude = inv.cufe or sale.cude
-    sale.last_fiscal_error = inv.last_error or ""
+    sale.last_fiscal_error = inv.last_error or getattr(inv, "rejection_reason", "") or ""
     sale.quota_state = inv.quota_state or sale.quota_state
     if inv.inventory_state == "confirmed":
         sale.inventory_status = PosSale.INVENTORY_DEDUCTED
