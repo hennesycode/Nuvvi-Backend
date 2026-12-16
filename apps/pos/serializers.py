@@ -36,6 +36,10 @@ class PosConfigSerializer(serializers.ModelSerializer):
             "print_logo_asset",
             "auto_print_receipt",
             "require_open_shift",
+            "blind_cash_count",
+            "require_supervisor_for_difference",
+            "cash_difference_tolerance",
+            "cash_denominations",
             "updated_at",
         ]
         read_only_fields = ["id", "environment", "updated_at"]
@@ -104,10 +108,22 @@ class PosRegisterSerializer(serializers.ModelSerializer):
 
 class PosCashMovementSerializer(serializers.ModelSerializer):
     created_by_email = serializers.CharField(source="created_by.email", read_only=True)
+    authorized_by_email = serializers.CharField(source="authorized_by.email", read_only=True, default="")
+    movement_type_label = serializers.CharField(source="get_movement_type_display", read_only=True)
 
     class Meta:
         model = PosCashMovement
-        fields = ["id", "movement_type", "amount", "reason", "created_by_email", "created_at"]
+        fields = [
+            "id",
+            "movement_type",
+            "movement_type_label",
+            "amount",
+            "reason",
+            "reference",
+            "authorized_by_email",
+            "created_by_email",
+            "created_at",
+        ]
 
 
 class PosShiftSerializer(serializers.ModelSerializer):
@@ -115,34 +131,67 @@ class PosShiftSerializer(serializers.ModelSerializer):
     terminal_number = serializers.CharField(source="register.terminal_number", read_only=True)
     establishment_name = serializers.CharField(source="register.establishment.name", read_only=True)
     cashier_email = serializers.CharField(source="cashier.email", read_only=True)
+    authorized_by_email = serializers.CharField(source="authorized_by.email", read_only=True, default="")
     cash_movements = PosCashMovementSerializer(many=True, read_only=True)
     payment_breakdown = serializers.SerializerMethodField()
+    expected_cash_amount = serializers.SerializerMethodField()
 
     class Meta:
         model = PosShift
         fields = [
             "id",
             "environment",
+            "shift_number",
             "register",
             "register_name",
             "terminal_number",
             "establishment_name",
             "cashier",
             "cashier_email",
+            "authorized_by_email",
             "status",
             "opened_at",
             "closed_at",
             "opening_cash_amount",
             "expected_cash_amount",
+            "reconciled_expected_cash",
+            "cash_discrepancy_detected",
             "counted_cash_amount",
             "cash_difference",
+            "cash_delivered_amount",
+            "cash_kept_in_drawer",
+            "next_shift_base_amount",
+            "denomination_counts",
             "opening_notes",
             "closing_notes",
+            "difference_reason",
+            "pending_fiscal_count_at_close",
             "cash_movements",
             "payment_breakdown",
         ]
 
-    def get_payment_breakdown(self, obj: PosShift) -> dict[str, str]:
+    def _is_blind_hidden(self, obj: PosShift) -> bool:
+        if obj.status == PosShift.STATUS_CLOSED:
+            return False
+        req = self.context.get("request")
+        is_blind = bool(self.context.get("blind_cash_count", False))
+        if not is_blind or not req:
+            return False
+        from apps.tenants.models import TenantUser
+
+        is_admin = getattr(req.user, "is_superuser", False) or TenantUser.objects.filter(
+            tenant=obj.company.tenant, user=req.user, is_active=True, role__in=[TenantUser.Role.OWNER, TenantUser.Role.ADMIN]
+        ).exists()
+        return not is_admin
+
+    def get_expected_cash_amount(self, obj: PosShift):
+        if self._is_blind_hidden(obj):
+            return None
+        return f"{obj.expected_cash_amount:.2f}"
+
+    def get_payment_breakdown(self, obj: PosShift) -> dict[str, str | bool]:
+        if self._is_blind_hidden(obj):
+            return {"blind_mode": True}
         payments = obj.payments.filter(status=PosSalePayment.STATUS_REGISTERED)
         cash_sales = payments.filter(affects_cash_drawer=True).aggregate(t=Sum("applied_amount"))["t"] or Decimal("0.00")
         card_sales = payments.filter(category=PosPaymentMethod.CATEGORY_CARD).aggregate(t=Sum("applied_amount"))["t"] or Decimal("0.00")

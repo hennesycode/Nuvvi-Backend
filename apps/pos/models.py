@@ -59,6 +59,10 @@ class PosConfig(models.Model):
     )
     auto_print_receipt = models.BooleanField(default=True)
     require_open_shift = models.BooleanField(default=True)
+    blind_cash_count = models.BooleanField(default=False)
+    require_supervisor_for_difference = models.BooleanField(default=True)
+    cash_difference_tolerance = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    cash_denominations = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -147,31 +151,49 @@ class PosShift(models.Model):
     """Turno operativo y arqueo de apertura/cierre de una caja POS."""
 
     STATUS_OPEN = "open"
+    STATUS_CLOSING = "closing"
     STATUS_CLOSED = "closed"
     STATUSES = [
         (STATUS_OPEN, "Abierto"),
+        (STATUS_CLOSING, "En cierre"),
         (STATUS_CLOSED, "Cerrado"),
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="pos_shifts")
     environment = models.CharField(max_length=20, default="sandbox")
+    shift_number = models.CharField(max_length=40, blank=True, default="", db_index=True)
     register = models.ForeignKey(PosRegister, on_delete=models.PROTECT, related_name="shifts")
     cashier = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="pos_shifts")
     status = models.CharField(max_length=16, choices=STATUSES, default=STATUS_OPEN)
     opened_at = models.DateTimeField(auto_now_add=True)
     closed_at = models.DateTimeField(null=True, blank=True)
+    closing_idempotency_key = models.UUIDField(null=True, blank=True)
     opening_cash_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
     expected_cash_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    reconciled_expected_cash = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True)
+    cash_discrepancy_detected = models.BooleanField(default=False)
     counted_cash_amount = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True)
     cash_difference = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True)
+    cash_delivered_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    cash_kept_in_drawer = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    next_shift_base_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    denomination_counts = models.JSONField(default=dict, blank=True)
     opening_notes = models.CharField(max_length=255, blank=True, default="")
     closing_notes = models.CharField(max_length=255, blank=True, default="")
+    difference_reason = models.CharField(max_length=255, blank=True, default="")
+    authorized_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    pending_fiscal_count_at_close = models.PositiveIntegerField(default=0)
     metadata = models.JSONField(default=dict, blank=True)
 
     class Meta:
         db_table = "pos_shift"
         ordering = ["-opened_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "closing_idempotency_key"], name="pos_shift_comp_close_idem_uniq"),
+        ]
         indexes = [
             models.Index(fields=["company", "environment", "status"], name="pos_shift_comp_env_st_idx"),
             models.Index(fields=["register", "status"], name="pos_shift_reg_st_idx"),
@@ -179,13 +201,21 @@ class PosShift(models.Model):
 
 
 class PosCashMovement(models.Model):
-    """Ingresos y retiros manuales de efectivo dentro de un turno abierto."""
+    """Ingresos, retiros, entregas y ajustes compensatorios inmutables dentro de un turno."""
 
     TYPE_CASH_IN = "cash_in"
     TYPE_CASH_OUT = "cash_out"
+    TYPE_SECURITY_DROP = "security_drop"
+    TYPE_ADJ_IN = "adj_in"
+    TYPE_ADJ_OUT = "adj_out"
+    TYPE_HANDOVER = "cash_handover"
     TYPES = [
-        (TYPE_CASH_IN, "Ingreso de efectivo"),
-        (TYPE_CASH_OUT, "Retiro / egreso de efectivo"),
+        (TYPE_CASH_IN, "Ingreso adicional de efectivo"),
+        (TYPE_CASH_OUT, "Retiro de efectivo"),
+        (TYPE_SECURITY_DROP, "Retiro parcial de seguridad"),
+        (TYPE_ADJ_IN, "Ajuste autorizado (+)"),
+        (TYPE_ADJ_OUT, "Ajuste autorizado (-)"),
+        (TYPE_HANDOVER, "Entrega de efectivo al responsable"),
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -194,8 +224,20 @@ class PosCashMovement(models.Model):
     movement_type = models.CharField(max_length=16, choices=TYPES)
     amount = models.DecimalField(max_digits=18, decimal_places=2)
     reason = models.CharField(max_length=255)
+    reference = models.CharField(max_length=120, blank=True, default="")
+    authorized_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
     created_at = models.DateTimeField(auto_now_add=True)
+
+    def delete(self, *args, **kwargs):
+        raise ValueError("Los movimientos de efectivo confirmados son inmutables; registra una operación compensatoria.")
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValueError("Los movimientos de efectivo confirmados son inmutables.")
+        return super().save(*args, **kwargs)
 
     class Meta:
         db_table = "pos_cash_movement"

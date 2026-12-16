@@ -9,7 +9,7 @@ from django.conf import settings
 from apps.invoicing.email_providers import EmailAttachment, EmailMessagePayload, get_email_provider
 from apps.invoicing.pdf_templates import _qr_markup
 
-from .models import PosConfig, PosRefund, PosReturn, PosSale, PosSalePayment
+from .models import PosConfig, PosRefund, PosReturn, PosSale, PosSalePayment, PosShift
 from .services import PosError, get_or_create_pos_config
 
 
@@ -316,3 +316,76 @@ def send_pos_sale_receipt_email(sale: PosSale, *, to_email: str, paper_size: str
         )
     )
     return {"sent": True, "provider": provider.name, "message_id": message_id}
+
+
+def build_shift_close_receipt_html(shift: PosShift, *, paper_size: str | None = None) -> str:
+    """Comprobante interno de cierre de caja (58mm, 80mm o Carta). No es documento fiscal DIAN."""
+    from .services import reconcile_shift_cash
+
+    cfg = get_or_create_pos_config(shift.company)
+    paper = paper_size or cfg.print_paper_size or PosConfig.PAPER_80MM
+    recon = reconcile_shift_cash(shift)
+    cashier_name = (
+        f"{getattr(shift.cashier, 'first_name', '')} {getattr(shift.cashier, 'last_name', '')}".strip()
+        or getattr(shift.cashier, "email", "Cajero")
+    )
+    opened_str = shift.opened_at.strftime("%d/%m/%Y %H:%M")
+    closed_str = shift.closed_at.strftime("%d/%m/%Y %H:%M") if shift.closed_at else "Turno abierto"
+
+    pay_rows = []
+    for label, cat in [
+        ("Efectivo (neto)", "cash"),
+        ("Tarjetas", "card"),
+        ("Transferencias / Billeteras", "transfer"),
+        ("Otros medios", "other"),
+    ]:
+        from django.db.models import Sum
+
+        amt = (
+            shift.payments.filter(status=PosSalePayment.STATUS_REGISTERED, category=cat).aggregate(t=Sum("applied_amount"))["t"]
+            or Decimal("0.00")
+        )
+        pay_rows.append(f'<div class="row"><span>{escape(label)}</span><span>{escape(_cop(amt))}</span></div>')
+
+    diff = shift.cash_difference if shift.cash_difference is not None else Decimal("0.00")
+    diff_label = "Cuadrado" if diff == 0 else ("Sobrante" if diff > 0 else "Faltante")
+    auth_email = getattr(shift.authorized_by, "email", "") if shift.authorized_by_id else ""
+
+    return f"""<!DOCTYPE html>
+<html lang="es">
+<head><meta charset="utf-8" /><title>Cierre {escape(shift.shift_number or str(shift.id)[:8])}</title>
+<style>{_paper_css(paper, cfg.print_margin_mm, cfg.print_font_size_px)}</style></head>
+<body>
+  <div class="center">
+    <div class="bold">{escape(cfg.print_trade_name or shift.company.legal_name)}</div>
+    <div class="muted">NIT: {escape(shift.company.nit)}</div>
+    <div class="muted">{escape(shift.register.establishment.name)} · {escape(shift.register.name)}</div>
+    <div class="doc-title">COMPROBANTE INTERNO DE CIERRE DE CAJA</div>
+  </div>
+  <div class="warn-box">DOCUMENTO OPERATIVO INTERNO · NO EQUIVALE A DOCUMENTO FISCAL DIAN</div>
+  <div class="divider"></div>
+  <div class="row"><span>Turno:</span><span class="bold">{escape(shift.shift_number or str(shift.id)[:8])}</span></div>
+  <div class="row"><span>Cajero:</span><span>{escape(cashier_name)}</span></div>
+  <div class="row"><span>Apertura:</span><span>{escape(opened_str)}</span></div>
+  <div class="row"><span>Cierre:</span><span>{escape(closed_str)}</span></div>
+  <div class="divider"></div>
+  <div class="bold">Resumen por medios de pago</div>
+  {''.join(pay_rows)}
+  <div class="divider"></div>
+  <div class="bold">Conciliación de efectivo físico</div>
+  <div class="row"><span>Fondo inicial</span><span>{escape(_cop(recon["opening_cash_amount"]))}</span></div>
+  <div class="row"><span>+ Ventas en efectivo</span><span>{escape(_cop(recon["cash_sales_net"]))}</span></div>
+  <div class="row"><span>+ Ingresos / Ajustes (+)</span><span>{escape(_cop(recon["cash_in"] + recon["adj_in"]))}</span></div>
+  <div class="row"><span>- Retiros / Entregas</span><span>-{escape(_cop(recon["cash_out"] + recon["security_drop"] + recon["adj_out"] + recon["handover"]))}</span></div>
+  <div class="row"><span>- Devoluciones en efectivo</span><span>-{escape(_cop(recon["cash_refunds"]))}</span></div>
+  <div class="row bold"><span>Efectivo esperado</span><span>{escape(_cop(recon["reconstructed_expected_cash"]))}</span></div>
+  <div class="row bold"><span>Efectivo contado</span><span>{escape(_cop(shift.counted_cash_amount or 0))}</span></div>
+  <div class="row total-row"><span>Diferencia ({diff_label})</span><span>{escape(_cop(diff))}</span></div>
+  {f'<div class="divider"></div><div class="row"><span>Entregado</span><span>{escape(_cop(shift.cash_delivered_amount))}</span></div><div class="row"><span>En caja / Base sig.</span><span>{escape(_cop(shift.cash_kept_in_drawer))} / {escape(_cop(shift.next_shift_base_amount))}</span></div>' if (shift.cash_delivered_amount > 0 or shift.cash_kept_in_drawer > 0) else ''}
+  {f'<div class="muted">Obs. diferencia: {escape(shift.difference_reason)}</div>' if shift.difference_reason else ''}
+  {f'<div class="muted">Autorizado por: {escape(auth_email)}</div>' if auth_email else ''}
+  {f'<div class="warn-box">Docs. fiscales pendientes al cierre: {shift.pending_fiscal_count_at_close}</div>' if shift.pending_fiscal_count_at_close > 0 else ''}
+  <div class="divider"></div>
+  <div class="muted center">Generado con NUVVI</div>
+</body>
+</html>"""

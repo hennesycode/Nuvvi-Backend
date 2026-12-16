@@ -202,13 +202,22 @@ class PosShiftListView(APIView):
 
     def get(self, request):
         company, _, _ = resolve_portal_company(request)
-        qs = PosShift.objects.select_related("register", "register__establishment", "cashier").prefetch_related(
-            "cash_movements", "cash_movements__created_by"
+        cfg = get_or_create_pos_config(company)
+        qs = PosShift.objects.select_related("register", "register__establishment", "cashier", "authorized_by").prefetch_related(
+            "cash_movements", "cash_movements__created_by", "cash_movements__authorized_by"
         ).filter(company=company, environment=company.environment)
         status_filter = request.query_params.get("status")
         if status_filter:
             qs = qs.filter(status=status_filter)
-        return Response({"results": PosShiftSerializer(qs[:50], many=True).data})
+        return Response(
+            {
+                "results": PosShiftSerializer(
+                    qs[:50],
+                    many=True,
+                    context={"request": request, "blind_cash_count": cfg.blind_cash_count},
+                ).data
+            }
+        )
 
 
 class PosShiftOpenView(APIView):
@@ -227,7 +236,7 @@ class PosShiftOpenView(APIView):
             )
         except PosError as exc:
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
-        return Response(PosShiftSerializer(shift).data, status=status.HTTP_201_CREATED)
+        return Response(PosShiftSerializer(shift, context={"request": request}).data, status=status.HTTP_201_CREATED)
 
 
 class PosShiftCloseView(APIView):
@@ -236,17 +245,27 @@ class PosShiftCloseView(APIView):
     def post(self, request, shift_id):
         company, _, _ = resolve_portal_company(request)
         try:
-            counted = _parse_decimal(request.data.get("counted_cash_amount"), "0.00")
+            denoms = request.data.get("denomination_counts")
+            counted = _parse_decimal(request.data.get("counted_cash_amount"), "0.00") if not denoms else None
+            delivered = _parse_decimal(request.data.get("cash_delivered_amount"), "0.00")
+            kept = _parse_decimal(request.data.get("cash_kept_in_drawer"), "0.00")
+            next_base = _parse_decimal(request.data.get("next_shift_base_amount"), "0.00")
             shift = close_pos_shift(
                 company=company,
                 shift_id=shift_id,
                 counted_cash_amount=counted,
+                denomination_counts=denoms,
                 closing_notes=str(request.data.get("closing_notes") or ""),
+                difference_reason=str(request.data.get("difference_reason") or ""),
+                cash_delivered_amount=delivered,
+                cash_kept_in_drawer=kept,
+                next_shift_base_amount=next_base,
+                closing_idempotency_key=request.data.get("closing_idempotency_key"),
                 actor=request.user,
             )
         except PosError as exc:
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
-        return Response(PosShiftSerializer(shift).data)
+        return Response(PosShiftSerializer(shift, context={"request": request}).data)
 
 
 class PosShiftCashMovementView(APIView):
@@ -262,6 +281,7 @@ class PosShiftCashMovementView(APIView):
                 movement_type=str(request.data.get("movement_type") or ""),
                 amount=amount,
                 reason=str(request.data.get("reason") or ""),
+                reference=str(request.data.get("reference") or ""),
                 actor=request.user,
             )
         except PosError as exc:

@@ -11,6 +11,16 @@ from .views import (
     PosShiftListView,
     PosShiftOpenView,
 )
+from .views_reports import (
+    PosControlCenterView,
+    PosGlobalSupervisionView,
+    PosReportsExportView,
+    PosReportsView,
+    PosShiftCloseReceiptHtmlView,
+    PosShiftCloseReceiptPdfView,
+    PosShiftDetailView,
+    PosSmartRecoveryView,
+)
 from .views_returns import (
     PosReturnDetailView,
     PosReturnFiscalRecoverView,
@@ -45,7 +55,15 @@ urlpatterns = [
     path("shifts/", PosShiftListView.as_view(), name="pos-shifts"),
     path("shifts/open/", PosShiftOpenView.as_view(), name="pos-shift-open"),
     path("shifts/<uuid:shift_id>/close/", PosShiftCloseView.as_view(), name="pos-shift-close"),
+    path("shifts/<uuid:shift_id>/detail/", PosShiftDetailView.as_view(), name="pos-shift-detail"),
+    path("shifts/<uuid:shift_id>/receipt/html/", PosShiftCloseReceiptHtmlView.as_view(), name="pos-shift-receipt-html"),
+    path("shifts/<uuid:shift_id>/receipt/pdf/", PosShiftCloseReceiptPdfView.as_view(), name="pos-shift-receipt-pdf"),
     path("shifts/<uuid:shift_id>/cash-movements/", PosShiftCashMovementView.as_view(), name="pos-shift-cash-movement"),
+    path("control-center/", PosControlCenterView.as_view(), name="pos-control-center"),
+    path("reports/", PosReportsView.as_view(), name="pos-reports"),
+    path("reports/export/", PosReportsExportView.as_view(), name="pos-reports-export"),
+    path("smart-recovery/", PosSmartRecoveryView.as_view(), name="pos-smart-recovery"),
+    path("admin-supervision/", PosGlobalSupervisionView.as_view(), name="pos-admin-supervision"),
     path("payment-methods/", PosPaymentMethodListCreateView.as_view(), name="pos-payment-methods"),
     path("payment-methods/<uuid:method_id>/", PosPaymentMethodDetailView.as_view(), name="pos-payment-method-detail"),
     path("terminal/context/", PosTerminalContextView.as_view(), name="pos-terminal-context"),
