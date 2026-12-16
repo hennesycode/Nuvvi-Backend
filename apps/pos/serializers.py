@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from decimal import Decimal
+
+from django.db.models import Sum
 from rest_framework import serializers
 
-from apps.pos.models import PosCashMovement, PosConfig, PosEstablishment, PosRegister, PosShift
+from apps.pos.models import PosCashMovement, PosConfig, PosEstablishment, PosPaymentMethod, PosRegister, PosSalePayment, PosShift
 
 
 class PosConfigSerializer(serializers.ModelSerializer):
@@ -103,6 +106,7 @@ class PosShiftSerializer(serializers.ModelSerializer):
     establishment_name = serializers.CharField(source="register.establishment.name", read_only=True)
     cashier_email = serializers.CharField(source="cashier.email", read_only=True)
     cash_movements = PosCashMovementSerializer(many=True, read_only=True)
+    payment_breakdown = serializers.SerializerMethodField()
 
     class Meta:
         model = PosShift
@@ -125,4 +129,55 @@ class PosShiftSerializer(serializers.ModelSerializer):
             "opening_notes",
             "closing_notes",
             "cash_movements",
+            "payment_breakdown",
+        ]
+
+    def get_payment_breakdown(self, obj: PosShift) -> dict[str, str]:
+        payments = obj.payments.filter(status=PosSalePayment.STATUS_REGISTERED)
+        cash_sales = payments.filter(affects_cash_drawer=True).aggregate(t=Sum("applied_amount"))["t"] or Decimal("0.00")
+        card_sales = payments.filter(category=PosPaymentMethod.CATEGORY_CARD).aggregate(t=Sum("applied_amount"))["t"] or Decimal("0.00")
+        transfer_sales = payments.filter(category=PosPaymentMethod.CATEGORY_TRANSFER).aggregate(t=Sum("applied_amount"))["t"] or Decimal("0.00")
+        other_sales = (
+            payments.filter(affects_cash_drawer=False)
+            .exclude(category__in=[PosPaymentMethod.CATEGORY_CARD, PosPaymentMethod.CATEGORY_TRANSFER])
+            .aggregate(t=Sum("applied_amount"))["t"]
+            or Decimal("0.00")
+        )
+        manual_in = (
+            obj.cash_movements.filter(movement_type=PosCashMovement.TYPE_CASH_IN).aggregate(t=Sum("amount"))["t"]
+            or Decimal("0.00")
+        )
+        manual_out = (
+            obj.cash_movements.filter(movement_type=PosCashMovement.TYPE_CASH_OUT).aggregate(t=Sum("amount"))["t"]
+            or Decimal("0.00")
+        )
+        return {
+            "cash_sales_net": f"{cash_sales:.2f}",
+            "card_sales_total": f"{card_sales:.2f}",
+            "transfer_sales_total": f"{transfer_sales:.2f}",
+            "other_sales_total": f"{other_sales:.2f}",
+            "manual_cash_in": f"{manual_in:.2f}",
+            "manual_cash_out": f"{manual_out:.2f}",
+            "cash_refunds_total": "0.00",
+        }
+
+
+class PosPaymentMethodSerializer(serializers.ModelSerializer):
+    payment_method_id = serializers.IntegerField(source="fiscal_payment_method_id", read_only=True)
+
+    class Meta:
+        model = PosPaymentMethod
+        fields = [
+            "id",
+            "environment",
+            "name",
+            "code",
+            "category",
+            "payment_method_id",
+            "means_payment_id",
+            "means_payment_name",
+            "affects_cash_drawer",
+            "requires_reference",
+            "is_active",
+            "sort_order",
         ]

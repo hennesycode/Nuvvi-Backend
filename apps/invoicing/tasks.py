@@ -114,10 +114,15 @@ def recover_emissions():
     for attempt_id in uncertain:
         reconcile_emission_attempt.delay(str(attempt_id))
 
+    from apps.pos.tasks import recover_abandoned_pos_attempts
+
+    pos_recovery = recover_abandoned_pos_attempts()
+
     return {
         "queued": len(queued),
         "stale_sending": len(stale_sending),
         "uncertain": len(uncertain),
+        **pos_recovery,
     }
 
 

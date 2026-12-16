@@ -209,21 +209,61 @@ class PosSale(models.Model):
 
     COMMERCIAL_DRAFT = "draft"
     COMMERCIAL_SUSPENDED = "suspended"
+    COMMERCIAL_CONFIRMED = "confirmed"
     COMMERCIAL_DISCARDED = "discarded"
+    COMMERCIAL_CANCELLED = "cancelled"
     COMMERCIAL_STATUSES = [
         (COMMERCIAL_DRAFT, "Borrador"),
         (COMMERCIAL_SUSPENDED, "Suspendida"),
+        (COMMERCIAL_CONFIRMED, "Confirmada"),
         (COMMERCIAL_DISCARDED, "Descartada"),
+        (COMMERCIAL_CANCELLED, "Cancelada"),
     ]
 
     PAYMENT_UNPAID = "unpaid"
+    PAYMENT_PAID = "paid"
+    PAYMENT_REVERSED = "reversed"
+    PAYMENT_STATUSES = [
+        (PAYMENT_UNPAID, "Pendiente"),
+        (PAYMENT_PAID, "Registrado"),
+        (PAYMENT_REVERSED, "Reversado"),
+    ]
+
     FISCAL_PENDING = "pending"
+    FISCAL_PROCESSING = "processing"
+    FISCAL_ACCEPTED = "accepted"
+    FISCAL_REJECTED = "rejected"
+    FISCAL_UNCERTAIN = "uncertain"
+    FISCAL_STATUSES = [
+        (FISCAL_PENDING, "Pendiente"),
+        (FISCAL_PROCESSING, "Procesando"),
+        (FISCAL_ACCEPTED, "Aceptado"),
+        (FISCAL_REJECTED, "Rechazado"),
+        (FISCAL_UNCERTAIN, "Incierto"),
+    ]
+
     INVENTORY_NONE = "none"
+    INVENTORY_RESERVED = "reserved"
+    INVENTORY_DEDUCTED = "deducted"
+    INVENTORY_REVERSED = "reversed"
+    INVENTORY_STATUSES = [
+        (INVENTORY_NONE, "Pendiente"),
+        (INVENTORY_RESERVED, "Reservado"),
+        (INVENTORY_DEDUCTED, "Descontado"),
+        (INVENTORY_REVERSED, "Reversado"),
+    ]
+
     DELIVERY_PENDING = "pending"
+    DELIVERY_COMPLETED = "completed"
+    DELIVERY_STATUSES = [
+        (DELIVERY_PENDING, "Pendiente"),
+        (DELIVERY_COMPLETED, "Realizada"),
+    ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="pos_sales")
     environment = models.CharField(max_length=20, default="sandbox")
+    sale_number = models.CharField(max_length=40, blank=True, default="", db_index=True)
     establishment = models.ForeignKey(PosEstablishment, on_delete=models.PROTECT, related_name="sales")
     register = models.ForeignKey(PosRegister, on_delete=models.PROTECT, related_name="sales")
     shift = models.ForeignKey(PosShift, on_delete=models.PROTECT, related_name="sales")
@@ -237,11 +277,21 @@ class PosSale(models.Model):
     document_mode = models.CharField(
         max_length=24, choices=PosConfig.DOC_MODES, default=PosConfig.DOC_MODE_POS_EQUIVALENT
     )
+    sales_invoice = models.ForeignKey(
+        "invoicing.SalesInvoice", on_delete=models.SET_NULL, null=True, blank=True, related_name="pos_sales"
+    )
+    document_uuid = models.UUIDField(null=True, blank=True, db_index=True)
+    fiscal_number = models.CharField(max_length=40, blank=True, default="")
+    cude = models.CharField(max_length=128, blank=True, default="")
+    qr_url = models.TextField(blank=True, default="")
+    qr_data = models.TextField(blank=True, default="")
+    fiscal_metadata = models.JSONField(default=dict, blank=True)
+    last_fiscal_error = models.TextField(blank=True, default="")
     commercial_status = models.CharField(max_length=20, choices=COMMERCIAL_STATUSES, default=COMMERCIAL_DRAFT)
-    payment_status = models.CharField(max_length=20, default=PAYMENT_UNPAID)
-    fiscal_status = models.CharField(max_length=20, default=FISCAL_PENDING)
-    inventory_status = models.CharField(max_length=20, default=INVENTORY_NONE)
-    delivery_status = models.CharField(max_length=20, default=DELIVERY_PENDING)
+    payment_status = models.CharField(max_length=20, choices=PAYMENT_STATUSES, default=PAYMENT_UNPAID)
+    fiscal_status = models.CharField(max_length=20, choices=FISCAL_STATUSES, default=FISCAL_PENDING)
+    inventory_status = models.CharField(max_length=20, choices=INVENTORY_STATUSES, default=INVENTORY_NONE)
+    delivery_status = models.CharField(max_length=20, choices=DELIVERY_STATUSES, default=DELIVERY_PENDING)
     general_discount_type = models.CharField(max_length=16, blank=True, default="")
     general_discount_value = models.DecimalField(max_digits=18, decimal_places=4, default=Decimal("0.0000"))
     subtotal_gross = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
@@ -250,9 +300,20 @@ class PosSale(models.Model):
     tax_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
     rounding_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
     total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    paid_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    change_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    quota_balance = models.ForeignKey(
+        "billing.SubscriptionModuleBalance", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    quota_state = models.CharField(max_length=20, default="none")
+    inventory_movement = models.ForeignKey(
+        "inventory.StockMovement", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
     notes = models.CharField(max_length=255, blank=True, default="")
     version = models.PositiveIntegerField(default=1)
     suspended_at = models.DateTimeField(null=True, blank=True)
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    fiscal_validated_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -262,6 +323,7 @@ class PosSale(models.Model):
         indexes = [
             models.Index(fields=["company", "environment", "commercial_status"], name="pos_sale_comp_env_st_idx"),
             models.Index(fields=["register", "commercial_status"], name="pos_sale_reg_st_idx"),
+            models.Index(fields=["company", "environment", "fiscal_status"], name="pos_sale_comp_env_fis_idx"),
         ]
 
 
@@ -330,3 +392,168 @@ class PosSaleAudit(models.Model):
     class Meta:
         db_table = "pos_sale_audit"
         ordering = ["-created_at"]
+
+
+class PosPaymentMethod(models.Model):
+    """Medios de pago comerciales por empresa mapeados al catálogo fiscal MATIAS/DIAN."""
+
+    CATEGORY_CASH = "cash"
+    CATEGORY_CARD = "card"
+    CATEGORY_TRANSFER = "transfer"
+    CATEGORY_OTHER = "other"
+    CATEGORIES = [
+        (CATEGORY_CASH, "Efectivo"),
+        (CATEGORY_CARD, "Tarjeta"),
+        (CATEGORY_TRANSFER, "Transferencia / Billetera"),
+        (CATEGORY_OTHER, "Otro medio"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="pos_payment_methods")
+    environment = models.CharField(max_length=20, default="sandbox")
+    name = models.CharField(max_length=80)
+    code = models.CharField(max_length=32)
+    category = models.CharField(max_length=16, choices=CATEGORIES, default=CATEGORY_OTHER)
+    fiscal_payment_method_id = models.PositiveIntegerField(default=1)
+    means_payment_id = models.PositiveIntegerField(default=10)
+    means_payment_name = models.CharField(max_length=120, blank=True, default="")
+    affects_cash_drawer = models.BooleanField(default=False)
+    requires_reference = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "pos_payment_method"
+        ordering = ["sort_order", "name"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "environment", "code"], name="pos_pm_comp_env_code_uniq"),
+        ]
+
+
+class PosCheckoutAttempt(models.Model):
+    """Registro idempotente de un intento de confirmación de cobro POS."""
+
+    STATUS_PENDING = "pending"
+    STATUS_CONFIRMED = "confirmed"
+    STATUS_FAILED = "failed"
+    STATUSES = [
+        (STATUS_PENDING, "Pendiente"),
+        (STATUS_CONFIRMED, "Confirmado"),
+        (STATUS_FAILED, "Fallido"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="pos_checkout_attempts")
+    environment = models.CharField(max_length=20, default="sandbox")
+    sale = models.ForeignKey(PosSale, on_delete=models.CASCADE, related_name="checkout_attempts")
+    register = models.ForeignKey(PosRegister, on_delete=models.PROTECT, related_name="+")
+    shift = models.ForeignKey(PosShift, on_delete=models.PROTECT, related_name="+")
+    cashier = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    idempotency_key = models.UUIDField()
+    status = models.CharField(max_length=16, choices=STATUSES, default=STATUS_PENDING)
+    total_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    received_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    applied_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    change_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    error_code = models.CharField(max_length=60, blank=True, default="")
+    error_message = models.CharField(max_length=255, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "pos_checkout_attempt"
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "idempotency_key"], name="pos_chk_comp_idem_uniq"),
+        ]
+
+
+class PosSalePayment(models.Model):
+    """Pago individual aplicado a una venta POS (soporta pagos combinados)."""
+
+    STATUS_REGISTERED = "registered"
+    STATUS_REVERSED = "reversed"
+    STATUSES = [
+        (STATUS_REGISTERED, "Registrado"),
+        (STATUS_REVERSED, "Reversado"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="pos_sale_payments")
+    environment = models.CharField(max_length=20, default="sandbox")
+    sale = models.ForeignKey(PosSale, on_delete=models.CASCADE, related_name="payments")
+    checkout_attempt = models.ForeignKey(
+        PosCheckoutAttempt, on_delete=models.SET_NULL, null=True, blank=True, related_name="payments"
+    )
+    register = models.ForeignKey(PosRegister, on_delete=models.PROTECT, related_name="payments")
+    shift = models.ForeignKey(PosShift, on_delete=models.PROTECT, related_name="payments")
+    cashier = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="pos_payments")
+    payment_method = models.ForeignKey(PosPaymentMethod, on_delete=models.PROTECT, related_name="payments")
+    payment_method_name = models.CharField(max_length=80)
+    category = models.CharField(max_length=16, default=PosPaymentMethod.CATEGORY_OTHER)
+    fiscal_payment_method_id = models.PositiveIntegerField(default=1)
+    means_payment_id = models.PositiveIntegerField(default=10)
+    affects_cash_drawer = models.BooleanField(default=False)
+    received_amount = models.DecimalField(max_digits=18, decimal_places=2)
+    applied_amount = models.DecimalField(max_digits=18, decimal_places=2)
+    change_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    reference = models.CharField(max_length=120, blank=True, default="")
+    status = models.CharField(max_length=16, choices=STATUSES, default=STATUS_REGISTERED)
+    idempotency_key = models.UUIDField()
+    paid_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "pos_sale_payment"
+        ordering = ["paid_at", "id"]
+        indexes = [
+            models.Index(fields=["shift", "status", "affects_cash_drawer"], name="pos_pay_shift_cash_idx"),
+        ]
+
+
+class PosFiscalEmissionAttempt(models.Model):
+    """Intento de emisión/conciliación electrónica para Documento Equivalente POS (tipo 20) o FEV."""
+
+    STATUS_QUEUED = "queued"
+    STATUS_SENDING = "sending"
+    STATUS_VALIDATED = "validated"
+    STATUS_REJECTED = "rejected"
+    STATUS_UNCERTAIN = "uncertain"
+    STATUS_FAILED = "failed"
+    STATUSES = [
+        (STATUS_QUEUED, "En cola"),
+        (STATUS_SENDING, "Enviando"),
+        (STATUS_VALIDATED, "Validado"),
+        (STATUS_REJECTED, "Rechazado"),
+        (STATUS_UNCERTAIN, "Incierto"),
+        (STATUS_FAILED, "Fallido"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="pos_fiscal_attempts")
+    environment = models.CharField(max_length=20, default="sandbox")
+    sale = models.ForeignKey(PosSale, on_delete=models.CASCADE, related_name="fiscal_attempts")
+    document_mode = models.CharField(max_length=24, choices=PosConfig.DOC_MODES, default=PosConfig.DOC_MODE_POS_EQUIVALENT)
+    attempt_number = models.PositiveIntegerField(default=1)
+    document_uuid = models.UUIDField()
+    matias_uuid = models.CharField(max_length=64, blank=True, default="")
+    zip_key = models.CharField(max_length=120, blank=True, default="")
+    status = models.CharField(max_length=16, choices=STATUSES, default=STATUS_QUEUED)
+    http_status = models.PositiveIntegerField(null=True, blank=True)
+    provider_code = models.CharField(max_length=80, blank=True, default="")
+    message = models.TextField(blank=True, default="")
+    payload = models.JSONField(default=dict, blank=True)
+    response_data = models.JSONField(default=dict, blank=True)
+    simulated = models.BooleanField(default=False)
+    simulation_scenario = models.CharField(max_length=40, blank=True, default="")
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "pos_fiscal_emission_attempt"
+        ordering = ["-attempt_number", "-created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["sale", "attempt_number"], name="pos_fis_att_sale_num_uniq"),
+        ]

@@ -118,6 +118,25 @@ def get_pos_terminal_context(company, user) -> dict[str, Any]:
             }
         )
 
+    from .checkout_services import ensure_default_pos_payment_methods
+
+    payment_methods = [
+        {
+            "id": str(pm.id),
+            "name": pm.name,
+            "code": pm.code,
+            "category": pm.category,
+            "payment_method_id": pm.fiscal_payment_method_id,
+            "means_payment_id": pm.means_payment_id,
+            "means_payment_name": pm.means_payment_name,
+            "affects_cash_drawer": pm.affects_cash_drawer,
+            "requires_reference": pm.requires_reference,
+            "is_active": pm.is_active,
+        }
+        for pm in ensure_default_pos_payment_methods(company)
+        if pm.is_active
+    ]
+
     return {
         "company": {
             "id": str(company.id),
@@ -138,6 +157,7 @@ def get_pos_terminal_context(company, user) -> dict[str, Any]:
         },
         "registers": reg_rows,
         "categories": [{"id": str(c["id"]), "name": c["name"]} for c in categories],
+        "payment_methods": payment_methods,
         "suspended_count": suspended_count,
         "default_customer": {
             "id": None,

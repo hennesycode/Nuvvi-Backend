@@ -248,7 +248,8 @@ class StockReservation(models.Model):
     STATUSES = [(STATUS_ACTIVE, "Activa"), (STATUS_CONSUMED, "Consumida"), (STATUS_RELEASED, "Liberada")]
 
     company = models.ForeignKey("companies.Company", on_delete=models.CASCADE, related_name="stock_reservations")
-    invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, related_name="stock_reservations")
+    invoice = models.ForeignKey(SalesInvoice, on_delete=models.CASCADE, null=True, blank=True, related_name="stock_reservations")
+    pos_sale = models.ForeignKey("pos.PosSale", on_delete=models.CASCADE, null=True, blank=True, related_name="stock_reservations")
     variant = models.ForeignKey("inventory.ProductVariant", on_delete=models.PROTECT, related_name="+")
     location = models.ForeignKey("inventory.StorageLocation", on_delete=models.PROTECT, related_name="+")
     quantity = models.DecimalField(max_digits=18, decimal_places=3)
@@ -260,7 +261,10 @@ class StockReservation(models.Model):
 
     class Meta:
         db_table = "invoicing_stock_reservation"
-        constraints = [models.UniqueConstraint(fields=["invoice", "variant", "location"], name="inv_reservation_unique_line")]
+        constraints = [
+            models.UniqueConstraint(fields=["invoice", "variant", "location"], name="inv_reservation_unique_line"),
+            models.UniqueConstraint(fields=["pos_sale", "variant", "location"], name="pos_reservation_unique_line"),
+        ]
         indexes = [models.Index(fields=["company", "status", "location"], name="inv_res_company_status_idx")]
 
 

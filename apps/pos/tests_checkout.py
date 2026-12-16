@@ -1,0 +1,454 @@
+from __future__ import annotations
+
+from decimal import Decimal
+from unittest.mock import patch
+import uuid
+
+from django.contrib.auth import get_user_model
+from django.test import TestCase, override_settings
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from apps.billing.models import SubscriptionModuleBalance
+from apps.companies.models import Company, CompanyProviderLink
+from apps.dian.models import MatiasConnection
+from apps.plans.models import Plan
+from apps.inventory.models import (
+    InventoryUnit,
+    Product,
+    ProductTax,
+    ProductVariant,
+    StockBalance,
+    StockMovement,
+    StorageLocation,
+    Warehouse,
+)
+from apps.invoicing.models import SalesInvoice, StockReservation
+from apps.pos.checkout_services import (
+    build_pos_document_payload,
+    confirm_pos_checkout,
+    ensure_default_pos_payment_methods,
+    retry_or_reconcile_pos_fiscal,
+)
+from apps.pos.models import (
+    PosEstablishment,
+    PosFiscalEmissionAttempt,
+    PosPaymentMethod,
+    PosRegister,
+    PosSale,
+    PosSalePayment,
+    PosShift,
+)
+from apps.pos.services import PosError, close_pos_shift, open_pos_shift
+from apps.pos.tasks import recover_abandoned_pos_attempts
+from apps.subscriptions.models import Subscription
+from apps.tenants.models import Tenant, TenantUser
+
+User = get_user_model()
+
+
+class PosCheckoutAndFiscalTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(email="chk-owner@nuvvi.local", password="Password123!")
+        self.other_user = User.objects.create_user(email="chk-other@nuvvi.local", password="Password123!")
+
+        self.tenant = Tenant.objects.create(name="Tenant Checkout", status=Tenant.Status.ACTIVE)
+        TenantUser.objects.create(tenant=self.tenant, user=self.owner, role=TenantUser.Role.OWNER, is_active=True)
+        self.company = Company.objects.create(
+            tenant=self.tenant,
+            owner_user=self.owner,
+            legal_name="COMERCIAL QA POS SAS",
+            nit="900830830",
+            email="chk@nuvvi.local",
+            address="Cra 7 # 71-21",
+            environment="sandbox",
+        )
+
+        self.other_tenant = Tenant.objects.create(name="Other Checkout", status=Tenant.Status.ACTIVE)
+        TenantUser.objects.create(tenant=self.other_tenant, user=self.other_user, role=TenantUser.Role.OWNER, is_active=True)
+        self.other_company = Company.objects.create(
+            tenant=self.other_tenant,
+            owner_user=self.other_user,
+            legal_name="OTRA EMPRESA SAS",
+            nit="900840840",
+            email="other-chk@nuvvi.local",
+            environment="sandbox",
+        )
+
+        now = timezone.now()
+        self.plan = Plan.objects.create(code="QA-POS", name="Plan QA POS")
+        self.sub = Subscription.objects.create(
+            tenant=self.tenant,
+            plan=self.plan,
+            status=Subscription.Status.ACTIVE,
+            current_period_start=now - timezone.timedelta(days=1),
+            current_period_end=now + timezone.timedelta(days=30),
+        )
+        self.balance = SubscriptionModuleBalance.objects.create(
+            subscription=self.sub,
+            tenant=self.tenant,
+            company=self.company,
+            company_nit_snapshot=self.company.nit,
+            module=SubscriptionModuleBalance.Module.INVOICING,
+            quota=50,
+            consumed_documents=0,
+            committed_documents=0,
+            period_starts_at=now - timezone.timedelta(days=1),
+            period_ends_at=now + timezone.timedelta(days=30),
+            status=SubscriptionModuleBalance.Status.ACTIVE,
+        )
+
+        self.wh = Warehouse.objects.create(company=self.company, name="Principal", code="P1")
+        self.loc = StorageLocation.objects.create(company=self.company, warehouse=self.wh, name="Piso", code="L1")
+        self.est = PosEstablishment.objects.create(
+            company=self.company,
+            environment="sandbox",
+            name="Sede Centro",
+            code="SC1",
+            address="Calle 10 # 5-20",
+            warehouse=self.wh,
+            default_location=self.loc,
+        )
+        self.reg = PosRegister.objects.create(
+            company=self.company,
+            environment="sandbox",
+            establishment=self.est,
+            location=self.loc,
+            name="Caja Principal",
+            terminal_number="CJ01",
+            sales_code_prefix="POS",
+            prefix="FPOS",
+            resolution_number="18760000001",
+        )
+        self.shift = open_pos_shift(
+            company=self.company,
+            register_id=self.reg.id,
+            cashier=self.owner,
+            opening_cash_amount=Decimal("100000.00"),
+        )
+
+        self.unit = InventoryUnit.objects.create(
+            company=self.company, name="Unidad", code="94", matias_unit_id="70", quantity_precision=0
+        )
+        self.prod = Product.objects.create(
+            company=self.company,
+            name="Producto POS 100k",
+            unit=self.unit,
+            tax_behavior=Product.TAX_TAXED,
+        )
+        ProductTax.objects.create(
+            company=self.company, product=self.prod, tax_id="1", code="01", name="IVA 19%", rate=Decimal("19.0000")
+        )
+        # 84033.61 * 1.19 ~= 100000.00 -> use 100000 tax-inclusive so total is exact $100.000
+        self.var = ProductVariant.objects.create(
+            company=self.company,
+            product=self.prod,
+            sku="POS-100K",
+            barcode="7700000000100",
+            base_price=Decimal("100000.0000"),
+            final_price=Decimal("100000.0000"),
+            price_includes_tax=True,
+            is_default=True,
+        )
+        StockBalance.objects.create(company=self.company, variant=self.var, location=self.loc, quantity=Decimal("10.000"))
+
+        self.methods = {m.code: m for m in ensure_default_pos_payment_methods(self.company)}
+
+    def _cart_payload(self, qty="1"):
+        return {
+            "register_id": str(self.reg.id),
+            "customer_name": "Consumidor final",
+            "customer_dni": "222222222222",
+            "document_mode": "pos_equivalent",
+            "lines": [
+                {
+                    "product_id": self.prod.id,
+                    "variant_id": self.var.id,
+                    "quantity": qty,
+                    "unit_price": "100000.0000",
+                    "price_includes_tax": True,
+                }
+            ],
+        }
+
+    def test_exact_cash_change_combined_and_electronic_payments(self):
+        # 1) Pago exacto en efectivo ($100.000)
+        r1 = confirm_pos_checkout(
+            company=self.company,
+            register_id=str(self.reg.id),
+            user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "100000.00"}],
+            document_mode="pos_equivalent",
+            cart_payload=self._cart_payload("1"),
+            simulate=True,
+            simulation_scenario="success",
+        )
+        sale1 = r1["sale"]
+        self.assertEqual(sale1.total, Decimal("100000.00"))
+        self.assertEqual(sale1.paid_total, Decimal("100000.00"))
+        self.assertEqual(sale1.change_total, Decimal("0.00"))
+        self.assertEqual(sale1.fiscal_status, PosSale.FISCAL_ACCEPTED)
+        self.assertEqual(sale1.inventory_status, PosSale.INVENTORY_DEDUCTED)
+        self.shift.refresh_from_db()
+        self.assertEqual(self.shift.expected_cash_amount, Decimal("200000.00"))
+
+        # 2) Pago con cambio ($150.000 recibido -> $50.000 cambio; solo suma $100.000 al cajón)
+        r2 = confirm_pos_checkout(
+            company=self.company,
+            register_id=str(self.reg.id),
+            user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "150000.00"}],
+            document_mode="pos_equivalent",
+            cart_payload=self._cart_payload("1"),
+            simulate=True,
+            simulation_scenario="success",
+        )
+        self.assertEqual(r2["sale"].change_total, Decimal("50000.00"))
+        self.shift.refresh_from_db()
+        self.assertEqual(self.shift.expected_cash_amount, Decimal("300000.00"))
+
+        # 3) Pago combinado ($60.000 Transferencia + $50.000 Efectivo -> $40.000 efectivo neto + $10.000 cambio)
+        r3 = confirm_pos_checkout(
+            company=self.company,
+            register_id=str(self.reg.id),
+            user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            payments_input=[
+                {"payment_method_id": str(self.methods["TRANSFER"].id), "received_amount": "60000.00", "reference": "TRX-991"},
+                {"payment_method_id": str(self.methods["CASH"].id), "received_amount": "50000.00"},
+            ],
+            document_mode="pos_equivalent",
+            cart_payload=self._cart_payload("1"),
+            simulate=True,
+            simulation_scenario="success",
+        )
+        self.assertEqual(r3["sale"].change_total, Decimal("10000.00"))
+        self.shift.refresh_from_db()
+        self.assertEqual(self.shift.expected_cash_amount, Decimal("340000.00"))
+
+        # 4) Pago electrónico puro (Nequi) no toca efectivo esperado
+        r4 = confirm_pos_checkout(
+            company=self.company,
+            register_id=str(self.reg.id),
+            user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            payments_input=[
+                {"payment_method_id": str(self.methods["NEQUI"].id), "received_amount": "100000.00", "reference": "NEQ-123"},
+            ],
+            document_mode="pos_equivalent",
+            cart_payload=self._cart_payload("1"),
+            simulate=True,
+            simulation_scenario="success",
+        )
+        self.assertEqual(r4["sale"].fiscal_status, PosSale.FISCAL_ACCEPTED)
+        self.shift.refresh_from_db()
+        self.assertEqual(self.shift.expected_cash_amount, Decimal("340000.00"))
+
+        # 5) Consumo de cupo e inventario exacto (4 ventas de 1 unidad)
+        self.balance.refresh_from_db()
+        self.assertEqual(self.balance.consumed_documents, 4)
+        self.assertEqual(self.balance.committed_documents, 0)
+        sb = StockBalance.objects.get(variant=self.var, location=self.loc)
+        self.assertEqual(sb.quantity, Decimal("6.000"))
+
+    def test_insufficient_payment_double_click_closed_shift_and_stock_blocking(self):
+        # Pago insuficiente
+        with self.assertRaises(PosError) as ctx:
+            confirm_pos_checkout(
+                company=self.company,
+                register_id=str(self.reg.id),
+                user=self.owner,
+                idempotency_key=str(uuid.uuid4()),
+                payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "50000.00"}],
+                document_mode="pos_equivalent",
+                cart_payload=self._cart_payload("1"),
+                simulate=True,
+            )
+        self.assertEqual(ctx.exception.code, "insufficient_payment")
+
+        # Doble clic con misma idempotency_key
+        idem = str(uuid.uuid4())
+        first = confirm_pos_checkout(
+            company=self.company,
+            register_id=str(self.reg.id),
+            user=self.owner,
+            idempotency_key=idem,
+            payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "100000.00"}],
+            document_mode="pos_equivalent",
+            cart_payload=self._cart_payload("1"),
+            simulate=True,
+        )
+        second = confirm_pos_checkout(
+            company=self.company,
+            register_id=str(self.reg.id),
+            user=self.owner,
+            idempotency_key=idem,
+            payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "100000.00"}],
+            document_mode="pos_equivalent",
+            cart_payload=self._cart_payload("1"),
+            simulate=True,
+        )
+        self.assertFalse(first["idempotent_replay"])
+        self.assertTrue(second["idempotent_replay"])
+        self.assertEqual(first["sale"].id, second["sale"].id)
+        self.assertEqual(PosSalePayment.objects.filter(sale=first["sale"]).count(), 1)
+        self.assertEqual(StockMovement.objects.filter(company=self.company, movement_type=StockMovement.OUT).count(), 1)
+
+        # Stock insuficiente (quedan 9, pide 12)
+        with self.assertRaises(PosError) as ctx_stock:
+            confirm_pos_checkout(
+                company=self.company,
+                register_id=str(self.reg.id),
+                user=self.owner,
+                idempotency_key=str(uuid.uuid4()),
+                payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "1200000.00"}],
+                document_mode="pos_equivalent",
+                cart_payload=self._cart_payload("12"),
+                simulate=True,
+            )
+        self.assertIn(ctx_stock.exception.code, ("insufficient_stock", "stock_insufficient"))
+
+        # Venta con turno cerrado
+        close_pos_shift(company=self.company, shift_id=self.shift.id, counted_cash_amount=Decimal("200000.00"), actor=self.owner)
+        with self.assertRaises(PosError) as ctx_shift:
+            confirm_pos_checkout(
+                company=self.company,
+                register_id=str(self.reg.id),
+                user=self.owner,
+                idempotency_key=str(uuid.uuid4()),
+                payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "200000.00"}],
+                document_mode="pos_equivalent",
+                cart_payload=self._cart_payload("1"),
+                simulate=True,
+            )
+        self.assertIn(ctx_shift.exception.code, ("shift_required", "shift_closed"))
+
+    def test_fev_from_pos_avoids_double_stock_and_double_quota(self):
+        # Simular emission_enabled_for / matias_request for FEV via SalesInvoice
+        with patch("apps.invoicing.emission.emission_enabled_for", return_value=True), patch(
+            "apps.invoicing.emission._connection"
+        ) as mock_conn, patch("apps.invoicing.emission.decrypt_secret", return_value="tok"), patch(
+            "apps.invoicing.emission.matias_request"
+        ) as mock_req:
+            mock_conn.return_value = (
+                MatiasConnection(environment="sandbox"),
+                CompanyProviderLink(company=self.company, matias_client_uuid="client-123"),
+            )
+            mock_req.return_value = {
+                "ok": True,
+                "status_code": 200,
+                "data": {
+                    "uuid": str(uuid.uuid4()),
+                    "document_number": "FEV101",
+                    "XmlDocumentKey": "cufe123456",
+                    "response": {"IsValid": "true", "StatusCode": "00", "StatusMessage": "Autorizada"},
+                },
+            }
+            res = confirm_pos_checkout(
+                company=self.company,
+                register_id=str(self.reg.id),
+                user=self.owner,
+                idempotency_key=str(uuid.uuid4()),
+                payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "200000.00"}],
+                document_mode="fev",
+                cart_payload=self._cart_payload("2"),
+            )
+
+        sale = res["sale"]
+        self.assertIsNotNone(sale.sales_invoice_id)
+        self.assertEqual(sale.fiscal_status, PosSale.FISCAL_ACCEPTED)
+        self.assertEqual(sale.inventory_status, PosSale.INVENTORY_DEDUCTED)
+        # Solo 1 factura y 1 movimiento de salida (sin doble descuento!)
+        self.assertEqual(SalesInvoice.objects.filter(company=self.company).count(), 1)
+        self.assertEqual(StockMovement.objects.filter(company=self.company, movement_type=StockMovement.OUT).count(), 1)
+        sb = StockBalance.objects.get(variant=self.var, location=self.loc)
+        self.assertEqual(sb.quantity, Decimal("8.000"))
+        self.balance.refresh_from_db()
+        self.assertEqual(self.balance.consumed_documents, 1)
+
+    def test_matias_pos_payload_rejection_timeout_recovery_and_worker_restart(self):
+        # 1) Rechazo fiscal después de cobrar: dinero y reserva permanecen intactos
+        res_rej = confirm_pos_checkout(
+            company=self.company,
+            register_id=str(self.reg.id),
+            user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "100000.00"}],
+            document_mode="pos_equivalent",
+            cart_payload=self._cart_payload("1"),
+            simulate=True,
+            simulation_scenario="rejected",
+        )
+        sale_rej = res_rej["sale"]
+        self.assertEqual(sale_rej.payment_status, PosSale.PAYMENT_PAID)
+        self.assertEqual(sale_rej.fiscal_status, PosSale.FISCAL_REJECTED)
+        self.assertEqual(sale_rej.inventory_status, PosSale.INVENTORY_RESERVED)
+        self.shift.refresh_from_db()
+        self.assertEqual(self.shift.expected_cash_amount, Decimal("200000.00"))
+        self.assertEqual(StockReservation.objects.filter(pos_sale=sale_rej, status=StockReservation.STATUS_ACTIVE).count(), 1)
+
+        # Verificar payload oficial MATIAS type_document_id=20
+        payload = build_pos_document_payload(sale_rej, pos_config=self.company.pos_configs.first())
+        self.assertEqual(payload["type_document_id"], 20)
+        self.assertEqual(payload["graphic_representation"], 0)
+        self.assertEqual(payload["send_email"], 0)
+        self.assertEqual(payload["point_of_sale"]["terminal_number"], "CJ01")
+        self.assertIn("software_manufacturer", payload)
+
+        # Recuperar después del rechazo
+        recovered_rej = retry_or_reconcile_pos_fiscal(
+            company=self.company, sale_id=str(sale_rej.id), user=self.owner, simulate=True, simulation_scenario="success"
+        )
+        self.assertEqual(recovered_rej.fiscal_status, PosSale.FISCAL_ACCEPTED)
+        self.assertEqual(recovered_rej.inventory_status, PosSale.INVENTORY_DEDUCTED)
+
+        # 2) Timeout durante emisión -> uncertain -> conciliación posterior
+        res_to = confirm_pos_checkout(
+            company=self.company,
+            register_id=str(self.reg.id),
+            user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "100000.00"}],
+            document_mode="pos_equivalent",
+            cart_payload=self._cart_payload("1"),
+            simulate=True,
+            simulation_scenario="timeout",
+        )
+        sale_to = res_to["sale"]
+        self.assertEqual(sale_to.fiscal_status, PosSale.FISCAL_UNCERTAIN)
+        self.assertEqual(StockReservation.objects.filter(pos_sale=sale_to, status=StockReservation.STATUS_ACTIVE).count(), 1)
+
+        reconciled = retry_or_reconcile_pos_fiscal(
+            company=self.company, sale_id=str(sale_to.id), user=self.owner, simulate=True, simulation_scenario="success"
+        )
+        self.assertEqual(reconciled.fiscal_status, PosSale.FISCAL_ACCEPTED)
+        self.assertEqual(reconciled.inventory_status, PosSale.INVENTORY_DEDUCTED)
+
+        # 3) Reinicio de worker: intento stale en sending pasa a uncertain
+        stale_att = PosFiscalEmissionAttempt.objects.create(
+            company=self.company,
+            environment="sandbox",
+            sale=sale_to,
+            document_mode="pos_equivalent",
+            attempt_number=99,
+            document_uuid=sale_to.document_uuid,
+            status=PosFiscalEmissionAttempt.STATUS_SENDING,
+        )
+        PosFiscalEmissionAttempt.objects.filter(pk=stale_att.pk).update(
+            updated_at=timezone.now() - timezone.timedelta(minutes=10)
+        )
+        rec_stats = recover_abandoned_pos_attempts()
+        self.assertEqual(rec_stats["pos_stale_sending"], 1)
+        stale_att.refresh_from_db()
+        self.assertEqual(stale_att.status, PosFiscalEmissionAttempt.STATUS_UNCERTAIN)
+
+        # 4) Aislamiento entre empresas vía API
+        client = APIClient()
+        client.force_authenticate(user=self.other_user)
+        resp_hist = client.get("/api/pos/sales/history/")
+        self.assertEqual(resp_hist.status_code, 200)
+        self.assertEqual(resp_hist.json()["count"], 0)
+        resp_rec = client.post(f"/api/pos/sales/{sale_to.id}/fiscal-recover/", {})
+        self.assertEqual(resp_rec.status_code, 404)
