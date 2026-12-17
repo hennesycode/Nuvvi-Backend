@@ -499,7 +499,12 @@ class SubscriptionCommercialControlsTests(TestCase):
         self.assertEqual(sub.matias_assigned_documents, 55)
         self.assertEqual(sub.rollover_documents, 5)
         self.assertTrue(SubscriptionHistory.objects.filter(subscription=sub, action="documents_granted").exists())
-        self.assertTrue(SubscriptionPayment.objects.filter(subscription=sub, provider_reference="TRF-9988", status="confirmed").exists())
+        topup_pay = SubscriptionPayment.objects.get(subscription=sub, provider_reference="TRF-9988", status="confirmed")
+        del_topup = self.client.delete(f"/api/subscription-payments/{topup_pay.pk}/")
+        self.assertEqual(del_topup.status_code, 204)
+        sub.refresh_from_db()
+        self.assertEqual(sub.matias_assigned_documents, 50)
+        self.assertEqual(sub.rollover_documents, 0)
 
     def test_verify_renewal_payment_uses_pending_plan_price(self):
         now = timezone.now()

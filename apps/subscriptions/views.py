@@ -762,6 +762,7 @@ class SubscriptionPaymentViewSet(viewsets.ModelViewSet):
     http_method_names = ["get", "post", "delete", "head", "options"]
 
     def destroy(self, request, *args, **kwargs):
+        from apps.billing.models import SubscriptionModuleBalance
         from .services import confirmed_period_total, subscription_period_amount
 
         with transaction.atomic():
@@ -772,6 +773,10 @@ class SubscriptionPaymentViewSet(viewsets.ModelViewSet):
             sub = payment.subscription
             was_confirmed = payment.status == SubscriptionPayment.Status.CONFIRMED
             p_start, p_end = payment.period_start, payment.period_end
+            evidence = payment.external_evidence if isinstance(payment.external_evidence, dict) else {}
+            is_topup = evidence.get("kind") == "document_topup"
+            topup_docs = int(evidence.get("documents_count") or 0) if is_topup else 0
+
             SubscriptionHistory.objects.create(
                 subscription=sub,
                 actor=request.user,
@@ -783,24 +788,50 @@ class SubscriptionPaymentViewSet(viewsets.ModelViewSet):
                     "payment_method": payment.payment_method,
                     "payment_kind": payment.payment_kind,
                     "reference": payment.provider_reference,
+                    "documents_reverted": topup_docs,
                 },
             )
             payment.delete()
 
-            if was_confirmed and p_start == sub.current_period_start and p_end == sub.current_period_end:
+            balances = list(
+                SubscriptionModuleBalance.objects.select_for_update().filter(
+                    subscription=sub,
+                    module=SubscriptionModuleBalance.Module.INVOICING,
+                    status=SubscriptionModuleBalance.Status.ACTIVE,
+                )
+            )
+            if is_topup and topup_docs > 0:
+                sub.matias_assigned_documents = max(
+                    int(sub.matias_consumed_documents or 0),
+                    int(sub.matias_assigned_documents or 0) - topup_docs,
+                )
+                sub.rollover_documents = max(0, int(sub.rollover_documents or 0) - topup_docs)
+                sub.save(update_fields=["matias_assigned_documents", "rollover_documents", "updated_at"])
+                for bal in balances:
+                    bal.quota = max(int(bal.consumed_documents or 0), int(bal.quota or 0) - topup_docs)
+                    bal.save(update_fields=["quota", "updated_at"])
+            elif was_confirmed and p_start == sub.current_period_start and p_end == sub.current_period_end:
                 remaining_paid = confirmed_period_total(sub, p_start, p_end)
                 required = subscription_period_amount(sub, p_start)
-                if remaining_paid < required and sub.status == Subscription.Status.ACTIVE:
+                if remaining_paid < required:
                     previous_status = sub.status
-                    sub.status = Subscription.Status.PAST_DUE
-                    sub.save(update_fields=["status", "updated_at"])
+                    sub.status = Subscription.Status.PENDING if remaining_paid <= 0 else Subscription.Status.PAST_DUE
+                    if remaining_paid <= 0:
+                        sub.matias_assigned_documents = int(sub.matias_consumed_documents or 0)
+                        sub.rollover_documents = 0
+                        for bal in balances:
+                            bal.quota = int(bal.consumed_documents or 0)
+                            bal.save(update_fields=["quota", "updated_at"])
+                        sub.save(update_fields=["status", "matias_assigned_documents", "rollover_documents", "updated_at"])
+                    else:
+                        sub.save(update_fields=["status", "updated_at"])
                     SubscriptionHistory.objects.create(
                         subscription=sub,
                         actor=request.user,
                         action="transition",
                         from_status=previous_status,
                         to_status=sub.status,
-                        details={"reason": "Pago confirmado eliminado; saldo del período pendiente."},
+                        details={"reason": "Pago confirmado eliminado; cupo y saldo del período revertidos."},
                     )
         return Response(status=204)
 
