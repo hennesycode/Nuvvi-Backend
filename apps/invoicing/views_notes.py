@@ -365,7 +365,16 @@ class NoteIssueView(InvoicePortalMixin, APIView):
         try:
             attempt = start_note_emission(note, actor=actor, simulate=simulate)
         except (FiscalError, NoteError) as exc:
-            return Response({"detail": str(exc), "code": getattr(exc, "code", "note_error")}, status=getattr(exc, "status_code", 400))
+            code = getattr(exc, "code", "note_error")
+            if code in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                doc_label = "Nota crédito" if note.note_type == ElectronicNote.TYPE_CREDIT else "Nota débito"
+                return Response(
+                    quota_error_payload(exc, code=code, company=company, document_type=doc_label),
+                    status=getattr(exc, "status_code", 402),
+                )
+            return Response({"detail": str(exc), "code": code}, status=getattr(exc, "status_code", 400))
         note.refresh_from_db()
         return Response(
             {

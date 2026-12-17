@@ -173,6 +173,13 @@ class PosFavoriteToggleView(APIView):
                 user=request.user,
             )
         except PosError as exc:
+            if exc.code in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Documento POS"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response({"is_favorite": is_fav})
 
@@ -197,6 +204,13 @@ class PosSaleCalculateView(APIView):
                 user=request.user,
             )
         except PosError as exc:
+            if exc.code in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Documento POS"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response(
             {
@@ -233,6 +247,13 @@ class PosSaleListCreateView(APIView):
                 suspend=bool(request.data.get("suspend", True)),
             )
         except PosError as exc:
+            if exc.code in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Documento POS"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response(_serialize_sale(sale), status=status.HTTP_201_CREATED)
 
@@ -250,6 +271,13 @@ class PosSaleDetailView(APIView):
                 user=request.user,
             )
         except PosError as exc:
+            if exc.code in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Documento POS"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response({"sale": _serialize_sale(res["sale"]), "stock_warnings": res["stock_warnings"]})
 
@@ -265,6 +293,13 @@ class PosSaleDetailView(APIView):
                 sale_id=str(sale_id),
             )
         except PosError as exc:
+            if exc.code in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Documento POS"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response(_serialize_sale(sale))
 
@@ -311,6 +346,13 @@ class PosPaymentMethodListCreateView(APIView):
         try:
             obj = save_pos_payment_method(company=company, data=request.data)
         except PosError as exc:
+            if exc.code in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Documento POS"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response(PosPaymentMethodSerializer(obj).data, status=status.HTTP_201_CREATED)
 
@@ -325,6 +367,13 @@ class PosPaymentMethodDetailView(APIView):
         try:
             obj = save_pos_payment_method(company=company, data=request.data, method_id=str(method_id))
         except PosError as exc:
+            if exc.code in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Documento POS"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response(PosPaymentMethodSerializer(obj).data)
 
@@ -349,6 +398,13 @@ class PosCheckoutView(APIView):
                 simulation_scenario=str(request.data.get("simulation_scenario") or "success"),
             )
         except PosError as exc:
+            if exc.code in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Documento POS"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response(
             {
@@ -425,5 +481,12 @@ class PosSaleFiscalRecoverView(APIView):
                 simulation_scenario=str(request.data.get("simulation_scenario") or "success"),
             )
         except PosError as exc:
+            if exc.code in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Documento POS"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response({"sale": _serialize_sale(sale)})

@@ -180,6 +180,13 @@ class PosReturnListCreateView(APIView):
                 simulation_scenario=str(request.data.get("simulation_scenario") or "success"),
             )
         except (PosError, NoteError) as exc:
+            if getattr(exc, "code", None) in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Nota crédito POS"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response(
             {"pos_return": _serialize_pos_return(res["pos_return"]), "idempotent_replay": res["idempotent_replay"]},
@@ -217,6 +224,13 @@ class PosReturnFiscalRecoverView(APIView):
                 simulation_scenario=str(request.data.get("simulation_scenario") or "success"),
             )
         except (PosError, NoteError) as exc:
+            if getattr(exc, "code", None) in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Nota crédito POS"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response({"pos_return": _serialize_pos_return(ret)})
 
@@ -258,6 +272,13 @@ class PosSaleReceiptPdfView(APIView):
         try:
             pdf_bytes = render_pos_receipt_pdf(html, paper_size=paper)
         except (PosError, NoteError) as exc:
+            if getattr(exc, "code", None) in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Nota crédito POS"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         fname = f"{sale.fiscal_number or sale.sale_number or sale.id}_{paper}.pdf"
         resp = HttpResponse(pdf_bytes, content_type="application/pdf")
@@ -282,6 +303,13 @@ class PosSaleReceiptEmailView(APIView):
         try:
             res = send_pos_sale_receipt_email(sale, to_email=to_email, paper_size=request.data.get("paper_size"))
         except (PosError, NoteError) as exc:
+            if getattr(exc, "code", None) in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Nota crédito POS"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response(res)
 
@@ -322,6 +350,13 @@ class PosReturnReceiptPdfView(APIView):
         try:
             pdf_bytes = render_pos_receipt_pdf(html, paper_size=paper)
         except (PosError, NoteError) as exc:
+            if getattr(exc, "code", None) in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Nota crédito POS"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         fname = f"{ret.fiscal_number or ret.return_number}_{paper}.pdf"
         resp = HttpResponse(pdf_bytes, content_type="application/pdf")

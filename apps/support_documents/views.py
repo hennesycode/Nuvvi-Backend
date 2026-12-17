@@ -209,6 +209,13 @@ class SupportDocumentEmitView(APIView):
         try:
             emitted = emit_support_document(doc, user=request.user, simulate=simulate)
         except SupportEmissionError as exc:
+            if exc.code in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Documento Soporte"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response(SupportDocumentSerializer(emitted).data)
 

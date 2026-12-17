@@ -202,3 +202,29 @@ class DocumentConsumptionTests(TestCase):
         }, format="json")
         self.assertEqual(response.status_code, 405)
         self.assertFalse(DocumentUsageRecord.objects.exists())
+
+    def test_quota_snapshot_and_error_payload_reflect_exhausted_balance(self):
+        from apps.billing.services import get_quota_snapshot, quota_error_payload
+
+        self.balance.quota = 25
+        self.balance.consumed_documents = 25
+        self.balance.committed_documents = 0
+        self.balance.save(update_fields=["quota", "consumed_documents", "committed_documents"])
+
+        snapshot = get_quota_snapshot(self.company, document_type="Factura electrónica")
+        self.assertEqual(snapshot["total_documents"], 25)
+        self.assertEqual(snapshot["consumed_documents"], 25)
+        self.assertEqual(snapshot["available_documents"], 0)
+        self.assertEqual(snapshot["document_type"], "Factura electrónica")
+        self.assertTrue(snapshot["has_active_quota"])
+
+        payload = quota_error_payload(
+            "El cupo de documentos está agotado.",
+            code="quota_exhausted",
+            company=self.company,
+            document_type="Factura electrónica",
+        )
+        self.assertTrue(payload["quota_exhausted"])
+        self.assertEqual(payload["code"], "quota_exhausted")
+        self.assertEqual(payload["quota_info"]["total_documents"], 25)
+        self.assertEqual(payload["quota_info"]["available_documents"], 0)

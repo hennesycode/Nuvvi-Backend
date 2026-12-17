@@ -246,7 +246,7 @@ def _quota_status(company):
             ).order_by("period_ends_at").first()
     if not balance:
         return ("warning" if company.environment != "production" else "error", "No hay cupo de facturación vigente.")
-    if balance.remaining_documents < 1:
+    if balance.remaining_documents - balance.committed_documents < 1:
         return "error", "El cupo de documentos está agotado."
     return "ok", f"Documentos disponibles: {balance.remaining_documents}."
 
@@ -616,7 +616,7 @@ def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send
             message="Preparación fiscal bloqueada.",
             metadata={"invoice": str(invoice.pk), "version": invoice.version, "blocking": len(blocking)},
         )
-        return {
+        result = {
             "prepared": False,
             "checks": checks,
             "blocking": blocking,
@@ -624,6 +624,12 @@ def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send
             "totals": totals,
             "resolution": resolution,
         }
+        if quota_status == "error":
+            from apps.billing.services import get_quota_snapshot
+
+            result["quota_exhausted"] = True
+            result["quota_info"] = get_quota_snapshot(company, document_type="Factura electrónica")
+        return result
 
     document_uuid = invoice.document_uuid
     if not document_uuid:

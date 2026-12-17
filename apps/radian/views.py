@@ -66,14 +66,24 @@ from apps.tenants.portal_access import resolve_portal_company
 RADIAN_ADMIN_ROLES = {TenantUser.Role.OWNER, TenantUser.Role.ADMIN}
 
 
-def _handle_radian_error(exc: RadianIntegrationError) -> Response:
+def _handle_radian_error(exc: RadianIntegrationError, *, company=None) -> Response:
+    err_upper = (exc.error_code or "").upper()
+    msg_upper = (exc.message or "").upper()
+    is_quota = exc.status_code == 402 or "QUOTA" in err_upper or "CUPO" in msg_upper
+    payload: dict[str, Any] = {
+        "success": False,
+        "detail": exc.message,
+        "error_code": exc.error_code,
+        "payload": exc.payload,
+    }
+    if is_quota:
+        from apps.billing.services import get_quota_snapshot
+
+        payload["code"] = "quota_exhausted"
+        payload["quota_exhausted"] = True
+        payload["quota_info"] = get_quota_snapshot(company, document_type="Evento RADIAN")
     return Response(
-        {
-            "success": False,
-            "detail": exc.message,
-            "error_code": exc.error_code,
-            "payload": exc.payload,
-        },
+        payload,
         status=exc.status_code if 400 <= exc.status_code < 600 else status.HTTP_400_BAD_REQUEST,
     )
 

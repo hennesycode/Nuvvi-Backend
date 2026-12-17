@@ -215,3 +215,89 @@ def require_valid_certificate(*, tenant_id, nit):
     if certificate is None or not certificate.is_valid_for_transmission:
         raise ValidationError("No se puede transmitir: registra y verifica un certificado vigente para el NIT.")
     return certificate
+
+
+def get_quota_snapshot(company, *, module=SubscriptionModuleBalance.Module.INVOICING, document_type=""):
+    """Devuelve el resumen actual de cupos de documentos para mostrar en alertas de agotamiento."""
+    if not company:
+        return {
+            "total_documents": 0,
+            "consumed_documents": 0,
+            "committed_documents": 0,
+            "available_documents": 0,
+            "module": module,
+            "document_type": document_type or "",
+            "has_active_quota": False,
+        }
+    now = timezone.now()
+    base_qs = SubscriptionModuleBalance.objects.filter(
+        company=company,
+        tenant_id=company.tenant_id,
+        module=module,
+    )
+    balance = (
+        base_qs.filter(
+            status=SubscriptionModuleBalance.Status.ACTIVE,
+            period_starts_at__lte=now,
+            period_ends_at__gt=now,
+        )
+        .order_by("period_ends_at")
+        .first()
+    )
+    has_active_quota = balance is not None
+    if balance is None:
+        balance = base_qs.order_by("-period_ends_at", "-id").first()
+    if balance is not None:
+        total_docs = int(balance.quota or 0)
+        consumed_docs = int(balance.consumed_documents or 0)
+        committed_docs = int(balance.committed_documents or 0)
+        available_docs = max(0, total_docs - consumed_docs - committed_docs) if has_active_quota else 0
+        return {
+            "total_documents": total_docs,
+            "consumed_documents": consumed_docs,
+            "committed_documents": committed_docs,
+            "available_documents": available_docs,
+            "module": module,
+            "document_type": document_type or "",
+            "has_active_quota": has_active_quota,
+        }
+
+    from apps.subscriptions.models import Subscription
+
+    sub = (
+        Subscription.objects.filter(tenant_id=company.tenant_id)
+        .order_by("-current_period_end", "-id")
+        .first()
+    )
+    if sub is not None and (sub.matias_assigned_documents or sub.matias_consumed_documents):
+        total_docs = int(sub.matias_assigned_documents or 0)
+        consumed_docs = int(sub.matias_consumed_documents or 0)
+        available_docs = max(0, total_docs - consumed_docs)
+        return {
+            "total_documents": total_docs,
+            "consumed_documents": consumed_docs,
+            "committed_documents": 0,
+            "available_documents": available_docs,
+            "module": module,
+            "document_type": document_type or "",
+            "has_active_quota": False,
+        }
+    return {
+        "total_documents": 0,
+        "consumed_documents": 0,
+        "committed_documents": 0,
+        "available_documents": 0,
+        "module": module,
+        "document_type": document_type or "",
+        "has_active_quota": False,
+    }
+
+
+def quota_error_payload(message, *, code="quota_exhausted", company=None, module=SubscriptionModuleBalance.Module.INVOICING, document_type=""):
+    """Construye la respuesta estándar de error por cupo de documentos agotado o no vigente."""
+    return {
+        "detail": str(message),
+        "code": code,
+        "quota_exhausted": True,
+        "quota_info": get_quota_snapshot(company, module=module, document_type=document_type),
+    }

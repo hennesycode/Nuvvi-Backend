@@ -252,6 +252,13 @@ class InvoicePrepareView(InvoicePortalMixin, APIView):
                 request=request,
             )
         except FiscalError as exc:
+            if exc.code in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=invoice.company, document_type="Factura electrónica"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         return Response(result)
 
@@ -306,6 +313,13 @@ class InvoiceIssueView(InvoicePortalMixin, APIView):
                 simulation_scenario=scenario,
             )
         except EmissionError as exc:
+            if exc.code in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Factura electrónica"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         from .tasks import process_emission_attempt as process_task
 
@@ -401,6 +415,13 @@ class InvoiceReconcileView(InvoicePortalMixin, APIView):
         try:
             attempt = reconcile_attempt(attempt.pk, actor=request.user)
         except EmissionError as exc:
+            if exc.code in ("quota_missing", "quota_exhausted"):
+                from apps.billing.services import quota_error_payload
+
+                return Response(
+                    quota_error_payload(exc, code=exc.code, company=company, document_type="Factura electrónica"),
+                    status=exc.status_code,
+                )
             return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         invoice.refresh_from_db()
         return Response({"attempt_status": attempt.status, "invoice_status": invoice.status, "last_error": invoice.last_error})
