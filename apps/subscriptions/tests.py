@@ -523,3 +523,9 @@ class SubscriptionCommercialControlsTests(TestCase):
         )
         self.assertEqual(ver.status_code, 200, ver.data)
         self.assertEqual(ver.json()["status"], "confirmed")
+
+        # Eliminar pago confirmado queda permitido, auditable y en historial
+        del_pay = self.client.delete(f"/api/subscription-payments/{pay_id}/")
+        self.assertEqual(del_pay.status_code, 204)
+        self.assertFalse(SubscriptionPayment.objects.filter(pk=pay_id).exists())
+        self.assertTrue(SubscriptionHistory.objects.filter(subscription=sub, action="payment_deleted").exists())

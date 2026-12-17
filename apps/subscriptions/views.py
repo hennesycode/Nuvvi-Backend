@@ -728,25 +728,46 @@ class SubscriptionPaymentViewSet(viewsets.ModelViewSet):
     http_method_names = ["get", "post", "delete", "head", "options"]
 
     def destroy(self, request, *args, **kwargs):
+        from .services import confirmed_period_total, subscription_period_amount
+
         with transaction.atomic():
             payment = get_object_or_404(
                 SubscriptionPayment.objects.select_for_update().select_related("subscription"),
                 pk=kwargs["pk"],
             )
-            if payment.status != SubscriptionPayment.Status.PENDING:
-                raise ValidationError("Solo se pueden eliminar pagos pendientes (no verificados).")
+            sub = payment.subscription
+            was_confirmed = payment.status == SubscriptionPayment.Status.CONFIRMED
+            p_start, p_end = payment.period_start, payment.period_end
             SubscriptionHistory.objects.create(
-                subscription=payment.subscription,
+                subscription=sub,
                 actor=request.user,
                 action="payment_deleted",
                 details={
                     "payment_id": payment.pk,
                     "amount": str(payment.amount),
+                    "previous_status": payment.status,
                     "payment_method": payment.payment_method,
                     "payment_kind": payment.payment_kind,
+                    "reference": payment.provider_reference,
                 },
             )
             payment.delete()
+
+            if was_confirmed and p_start == sub.current_period_start and p_end == sub.current_period_end:
+                remaining_paid = confirmed_period_total(sub, p_start, p_end)
+                required = subscription_period_amount(sub, p_start)
+                if remaining_paid < required and sub.status == Subscription.Status.ACTIVE:
+                    previous_status = sub.status
+                    sub.status = Subscription.Status.PAST_DUE
+                    sub.save(update_fields=["status", "updated_at"])
+                    SubscriptionHistory.objects.create(
+                        subscription=sub,
+                        actor=request.user,
+                        action="transition",
+                        from_status=previous_status,
+                        to_status=sub.status,
+                        details={"reason": "Pago confirmado eliminado; saldo del período pendiente."},
+                    )
         return Response(status=204)
 
     def get_queryset(self):
