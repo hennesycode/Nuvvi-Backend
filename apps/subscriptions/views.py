@@ -62,6 +62,16 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
         return qs
 
     def perform_create(self, serializer):
+        tenant = serializer.validated_data["tenant"]
+        existing = Subscription.objects.filter(tenant=tenant).exclude(
+            status__in=[Subscription.Status.CANCELED, Subscription.Status.ARCHIVED, Subscription.Status.EXPIRED]
+        )
+        if existing.exists():
+            raise ValidationError(
+                {
+                    "tenant": "Esta empresa ya tiene una suscripción registrada. Administra o cambia su plan desde el detalle de la suscripción."
+                }
+            )
         with transaction.atomic():
             obj = serializer.save()
             SubscriptionHistory.objects.create(subscription=obj, actor=self.request.user, action="created",
@@ -380,6 +390,24 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
                 )
                 return Response(self.get_serializer(obj).data)
 
+            from apps.billing.models import SubscriptionModuleBalance
+            from .matias_quota_service import ensure_invoicing_module_balance
+
+            now = timezone.now()
+            active_balances = list(
+                SubscriptionModuleBalance.objects.select_for_update().filter(
+                    subscription=obj,
+                    module=SubscriptionModuleBalance.Module.INVOICING,
+                    status=SubscriptionModuleBalance.Status.ACTIVE,
+                )
+            )
+            if active_balances:
+                unused_docs = sum(max(0, int(b.quota or 0) - int(b.consumed_documents or 0)) for b in active_balances)
+                consumed_docs = sum(int(b.consumed_documents or 0) for b in active_balances)
+            else:
+                unused_docs = max(0, int(obj.matias_assigned_documents or 0) - int(obj.matias_consumed_documents or 0))
+                consumed_docs = int(obj.matias_consumed_documents or 0)
+
             obj.billing_cycle = next_cycle
             obj.bundle, obj.plan = target_bundle, target_plan
             obj.pending_plan = obj.pending_bundle = None
@@ -390,17 +418,191 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
                 obj.snapshot_current_plan(agreed_price=agreed_price)
             except DjangoValidationError as exc:
                 raise ValidationError(str(exc)) from exc
+
+            new_plan_docs = int(
+                (obj.limits_snapshot or {}).get("annual_document_quota")
+                or (obj.limits_snapshot or {}).get("documents_quota")
+                or getattr(target_plan, "annual_document_quota", 0)
+                or 0
+            )
+            if unused_docs > 0:
+                obj.rollover_documents = int(obj.rollover_documents or 0) + unused_docs
+                obj.rollover_expires_at = obj.current_period_end
+            total_new_quota = consumed_docs + new_plan_docs + unused_docs if active_balances else new_plan_docs + unused_docs
+            obj.matias_assigned_documents = max(int(obj.matias_assigned_documents or 0), total_new_quota)
             obj.save(update_fields=[
                 "plan", "bundle", "billing_cycle", "plan_snapshot",
                 "permissions_snapshot", "limits_snapshot", "price_snapshot",
                 "pending_plan", "pending_bundle", "pending_billing_cycle",
-                "pending_price", "pending_plan_snapshot", "updated_at",
+                "pending_price", "pending_plan_snapshot",
+                "rollover_documents", "rollover_expires_at", "matias_assigned_documents",
+                "updated_at",
             ])
-            SubscriptionHistory.objects.create(subscription=obj, actor=request.user, action="plan_changed",
-                from_status=obj.status, to_status=obj.status, details={"from": previous, "to": obj.plan_snapshot,
-                    "previous_price": str(previous.get("price", "")), "price": str(obj.price_snapshot)})
+            if active_balances:
+                for bal in active_balances:
+                    bal.quota = max(int(bal.consumed_documents or 0), new_plan_docs + unused_docs + int(bal.consumed_documents or 0))
+                    bal.save(update_fields=["quota", "updated_at"])
+            else:
+                ensure_invoicing_module_balance(obj)
+                for bal in SubscriptionModuleBalance.objects.filter(
+                    subscription=obj, module=SubscriptionModuleBalance.Module.INVOICING, status=SubscriptionModuleBalance.Status.ACTIVE
+                ):
+                    if unused_docs > 0:
+                        bal.quota = int(bal.quota or 0) + unused_docs
+                        bal.save(update_fields=["quota", "updated_at"])
+
+            SubscriptionHistory.objects.create(
+                subscription=obj,
+                actor=request.user,
+                action="plan_changed",
+                from_status=obj.status,
+                to_status=obj.status,
+                details={
+                    "effective_mode": "immediate",
+                    "from": previous,
+                    "to": obj.plan_snapshot,
+                    "previous_price": str(previous.get("price", "")),
+                    "price": str(obj.price_snapshot),
+                    "accumulated_documents": unused_docs,
+                    "new_plan_documents": new_plan_docs,
+                },
+            )
             if obj.matias_sync_status == "synced":
                 sync_subscription_quota(obj, actor=request.user, strict=False)
+        return Response(self.get_serializer(obj).data)
+
+    @action(detail=True, methods=["post"], url_path="grant-documents")
+    def grant_documents(self, request, pk=None):
+        from datetime import datetime, timedelta
+        from decimal import Decimal, InvalidOperation
+        from apps.billing.models import SubscriptionModuleBalance
+        from .matias_quota_service import ensure_invoicing_module_balance
+
+        try:
+            documents_count = int(request.data.get("documents_count") or 0)
+        except (TypeError, ValueError):
+            raise ValidationError({"documents_count": "Indica una cantidad válida de documentos."})
+        if documents_count < 1 or documents_count > 100000:
+            raise ValidationError({"documents_count": "La cantidad debe estar entre 1 y 100.000 documentos."})
+
+        reason = " ".join(str(request.data.get("reason") or "").split())
+        if len(reason) < 3:
+            raise ValidationError({"reason": "Indica el motivo por el cual se agregan los documentos (mínimo 3 caracteres)."})
+
+        validity_preset = str(request.data.get("validity_preset") or "current_period").strip()
+        now = timezone.now()
+        if validity_preset == "1_month":
+            valid_until = now + timedelta(days=30)
+        elif validity_preset == "3_months":
+            valid_until = now + timedelta(days=90)
+        elif validity_preset == "1_year":
+            valid_until = now + timedelta(days=365)
+        elif validity_preset == "custom":
+            raw_exp = str(request.data.get("expires_at") or "").strip()
+            if not raw_exp:
+                raise ValidationError({"expires_at": "Selecciona una fecha de vencimiento personalizada."})
+            try:
+                parsed = datetime.fromisoformat(raw_exp.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = timezone.make_aware(parsed)
+                valid_until = parsed
+            except ValueError as exc:
+                raise ValidationError({"expires_at": "Fecha de vencimiento inválida."}) from exc
+            if valid_until <= now:
+                raise ValidationError({"expires_at": "La fecha de vencimiento debe ser futura."})
+        else:
+            validity_preset = "current_period"
+            valid_until = None
+
+        paid = bool(request.data.get("paid", False))
+        amount = Decimal("0.00")
+        if paid:
+            try:
+                amount = Decimal(str(request.data.get("amount") or "0")).quantize(Decimal("0.01"))
+            except (InvalidOperation, TypeError, ValueError):
+                raise ValidationError({"amount": "Indica un monto válido."})
+            if amount <= 0:
+                raise ValidationError({"amount": "Si el paquete fue pagado, el monto debe ser mayor a 0."})
+
+        payment_method = str(request.data.get("payment_method") or "manual").strip()[:40]
+        provider_reference = str(request.data.get("provider_reference") or "").strip()[:160]
+
+        with transaction.atomic():
+            obj = get_object_or_404(self.get_queryset().select_for_update(), pk=pk)
+            target_end = valid_until or obj.current_period_end
+            ensure_invoicing_module_balance(obj)
+            balances = list(
+                SubscriptionModuleBalance.objects.select_for_update().filter(
+                    subscription=obj,
+                    module=SubscriptionModuleBalance.Module.INVOICING,
+                    status=SubscriptionModuleBalance.Status.ACTIVE,
+                )
+            )
+            for bal in balances:
+                bal.quota = int(bal.quota or 0) + documents_count
+                if target_end and target_end > bal.period_ends_at:
+                    bal.period_ends_at = target_end
+                bal.save(update_fields=["quota", "period_ends_at", "updated_at"])
+
+            obj.matias_assigned_documents = int(obj.matias_assigned_documents or 0) + documents_count
+            obj.rollover_documents = int(obj.rollover_documents or 0) + documents_count
+            obj.rollover_expires_at = target_end
+            if target_end and target_end > obj.current_period_end:
+                obj.current_period_end = target_end
+            obj.save(
+                update_fields=[
+                    "matias_assigned_documents",
+                    "rollover_documents",
+                    "rollover_expires_at",
+                    "current_period_end",
+                    "updated_at",
+                ]
+            )
+
+            payment_id = None
+            if paid and amount > 0:
+                payment = SubscriptionPayment.objects.create(
+                    subscription=obj,
+                    period_start=now,
+                    period_end=target_end,
+                    payment_kind="partial",
+                    plan_name_snapshot=f"+{documents_count} docs · {reason}"[:255],
+                    amount=amount,
+                    currency=obj.currency,
+                    payment_method=payment_method,
+                    status=SubscriptionPayment.Status.CONFIRMED,
+                    provider_reference=provider_reference,
+                    external_evidence={
+                        "kind": "document_topup",
+                        "documents_count": documents_count,
+                        "reason": reason,
+                        "validity_preset": validity_preset,
+                        "valid_until": target_end.isoformat() if target_end else None,
+                    },
+                    paid_at=now,
+                    verified_by=request.user,
+                    externally_verified_at=now,
+                )
+                payment_id = payment.pk
+
+            SubscriptionHistory.objects.create(
+                subscription=obj,
+                actor=request.user,
+                action="documents_granted",
+                from_status=obj.status,
+                to_status=obj.status,
+                details={
+                    "documents_added": documents_count,
+                    "reason": reason,
+                    "validity_preset": validity_preset,
+                    "valid_until": target_end.isoformat() if target_end else None,
+                    "paid": paid,
+                    "amount": str(amount),
+                    "payment_method": payment_method if paid else None,
+                    "reference": provider_reference or None,
+                    "payment_id": payment_id,
+                },
+            )
         return Response(self.get_serializer(obj).data)
 
     @action(detail=True, methods=["get", "post", "delete"], url_path="matias-quota")
@@ -572,23 +774,52 @@ class SubscriptionPaymentViewSet(viewsets.ModelViewSet):
         return qs
 
     def perform_create(self, serializer):
+        from decimal import Decimal
         subscription = serializer.validated_data["subscription"]
         kind = serializer.validated_data.get("payment_kind", "initial")
+        amount = Decimal(str(serializer.validated_data["amount"])).quantize(Decimal("0.01"))
         start = end = None  # Allocation is assigned by the server, never selected by the browser.
         if kind == "renewal":
             start = start or subscription.planned_period_start
             end = end or subscription.planned_period_end
             if not start or not end:
                 raise ValidationError("Planifica la renovación antes de registrar su pago.")
+            expected = subscription.pending_price if subscription.pending_price is not None else subscription.price_snapshot
         else:
             start = start or subscription.current_period_start
             end = end or subscription.current_period_end
-        plan_name = (subscription.plan_snapshot or {}).get("name") or (subscription.plan.name if subscription.plan_id else "")
+            expected = subscription.price_snapshot
+
+        if kind in ("initial", "renewal") and expected is not None:
+            expected_dec = Decimal(str(expected)).quantize(Decimal("0.01"))
+            if amount != expected_dec:
+                raise ValidationError(
+                    {
+                        "amount": f"El monto del pago ({amount}) debe coincidir exactamente con el valor de la suscripción ({expected_dec})."
+                    }
+                )
+
+        plan_name = (
+            (subscription.pending_plan_snapshot or {}).get("name")
+            if kind == "renewal" and subscription.pending_plan_snapshot
+            else (subscription.plan_snapshot or {}).get("name")
+        ) or (subscription.plan.name if subscription.plan_id else "")
         payment = serializer.save(status=SubscriptionPayment.Status.PENDING, period_start=start,
                                   period_end=end, currency=subscription.currency,
                                   plan_name_snapshot=plan_name)
-        SubscriptionHistory.objects.create(subscription=payment.subscription, actor=self.request.user,
-            action="payment_created", details={"payment_id": payment.pk, "amount": str(payment.amount)})
+        SubscriptionHistory.objects.create(
+            subscription=payment.subscription,
+            actor=self.request.user,
+            action="payment_created",
+            details={
+                "payment_id": payment.pk,
+                "amount": str(payment.amount),
+                "payment_kind": kind,
+                "payment_method": payment.payment_method,
+                "reference": payment.provider_reference,
+                "concept": plan_name,
+            },
+        )
 
     @action(detail=True, methods=["post"], url_path="verify")
     def verify(self, request, pk=None):

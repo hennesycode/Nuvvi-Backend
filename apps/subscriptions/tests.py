@@ -172,7 +172,7 @@ class SubscriptionApiTests(TestCase):
 
         already_started = timezone.now() - timedelta(days=2)
         late = self.client.post("/api/subscriptions/", {
-            "tenant": self.tenant.pk, "plan": self.plan.pk, "billing_cycle": "monthly",
+            "tenant": self.other_tenant.pk, "plan": self.plan.pk, "billing_cycle": "monthly",
             "planned_start": already_started.isoformat(),
         }, format="json")
         self.assertEqual(late.status_code, 201, late.data)
@@ -188,7 +188,7 @@ class SubscriptionApiTests(TestCase):
 
     def test_manual_reject_fail_and_refund_actions_are_explicit_and_audited(self):
         sub = self.make_subscription()
-        rejected = self.new_payment(sub, "20")
+        rejected = self.new_payment(sub, "20", payment_kind="partial")
         self.assertEqual(self.verify(rejected, decision="reject").status_code, 200)
         rejected.refresh_from_db()
         self.assertEqual(rejected.status, SubscriptionPayment.Status.FAILED)
@@ -216,7 +216,7 @@ class SubscriptionApiTests(TestCase):
 
     def test_overpayment_does_not_count_as_exact_coverage(self):
         sub = self.make_subscription()
-        payment = self.new_payment(sub, "100.01")
+        payment = self.new_payment(sub, "100.01", payment_kind="partial")
         self.assertEqual(self.verify(payment).status_code, 400)
         sub.refresh_from_db()
         self.assertEqual(sub.status, Subscription.Status.PENDING)
@@ -367,3 +367,114 @@ class SubscriptionApiTests(TestCase):
         self.assertEqual(breakdown["nuvvi_validated_total"], 0)
         self.assertEqual(breakdown["in_flight_committed"], 0)
         self.assertEqual(breakdown["external_or_unlinked"], 12)
+
+
+class SubscriptionCommercialControlsTests(TestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            email="sub-admin@example.com",
+            password="test-password",
+            full_name="Super Admin",
+            admin_role="superadmin",
+        )
+        self.tenant = Tenant.objects.create(name="EMPRESA DEMO SAS", nit="900777888")
+        self.plan_basic = Plan.objects.create(
+            code="nuvvi-inicio-test",
+            name="NUVVI Inicio",
+            monthly_price=Decimal("24900.00"),
+            yearly_price=Decimal("249000.00"),
+            annual_document_quota=10,
+            is_active=True,
+        )
+        self.plan_growth = Plan.objects.create(
+            code="nuvvi-crecimiento-test",
+            name="NUVVI Crecimiento",
+            monthly_price=Decimal("59900.00"),
+            yearly_price=Decimal("599000.00"),
+            annual_document_quota=50,
+            is_active=True,
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.admin)
+
+    def test_duplicate_subscription_blocked_immediate_upgrade_accumulates_and_grant_documents(self):
+        now = timezone.now()
+        # 1. Crear primera suscripción
+        create_res = self.client.post(
+            "/api/subscriptions/",
+            {
+                "tenant": self.tenant.pk,
+                "plan": self.plan_basic.pk,
+                "billing_cycle": "monthly",
+                "planned_start": now.isoformat(),
+            },
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, 201, create_res.data)
+        sub_id = create_res.json()["id"]
+
+        # 2. No permite crear otra suscripción para la misma empresa
+        dup_res = self.client.post(
+            "/api/subscriptions/",
+            {
+                "tenant": self.tenant.pk,
+                "plan": self.plan_growth.pk,
+                "billing_cycle": "monthly",
+                "planned_start": now.isoformat(),
+            },
+            format="json",
+        )
+        self.assertEqual(dup_res.status_code, 400)
+
+        # 3. Pago con monto distinto al valor de la suscripción es rechazado
+        bad_pay = self.client.post(
+            "/api/subscription-payments/",
+            {"subscription": sub_id, "amount": "10000.00", "payment_kind": "initial", "payment_method": "manual"},
+            format="json",
+        )
+        self.assertEqual(bad_pay.status_code, 400)
+
+        good_pay = self.client.post(
+            "/api/subscription-payments/",
+            {"subscription": sub_id, "amount": "24900.00", "payment_kind": "initial", "payment_method": "manual"},
+            format="json",
+        )
+        self.assertEqual(good_pay.status_code, 201)
+
+        # 4. Cambio de plan inmediato acumula los 10 documentos pendientes al nuevo plan (50 + 10 = 60)
+        sub = Subscription.objects.get(pk=sub_id)
+        sub.matias_assigned_documents = 10
+        sub.matias_consumed_documents = 0
+        sub.save(update_fields=["matias_assigned_documents", "matias_consumed_documents"])
+
+        chg = self.client.post(
+            f"/api/subscriptions/{sub_id}/change-plan/",
+            {"plan": self.plan_growth.pk, "billing_cycle": "monthly", "effective_mode": "immediate"},
+            format="json",
+        )
+        self.assertEqual(chg.status_code, 200)
+        sub.refresh_from_db()
+        self.assertEqual(sub.plan_id, self.plan_growth.pk)
+        self.assertEqual(sub.rollover_documents, 10)
+        self.assertEqual(sub.matias_assigned_documents, 60)
+
+        # 5. Agregar 5 documentos adicionales con motivo, vigencia 3 meses y pago
+        grant = self.client.post(
+            f"/api/subscriptions/{sub_id}/grant-documents/",
+            {
+                "documents_count": 5,
+                "reason": "Recarga comercial acordada",
+                "validity_preset": "3_months",
+                "paid": True,
+                "amount": "15000.00",
+                "payment_method": "transfer",
+                "provider_reference": "TRF-9988",
+            },
+            format="json",
+        )
+        self.assertEqual(grant.status_code, 200)
+        sub.refresh_from_db()
+        self.assertEqual(sub.matias_assigned_documents, 65)
+        self.assertEqual(sub.rollover_documents, 15)
+        self.assertTrue(SubscriptionHistory.objects.filter(subscription=sub, action="documents_granted").exists())
+        self.assertTrue(SubscriptionPayment.objects.filter(subscription=sub, provider_reference="TRF-9988", status="confirmed").exists())
