@@ -1,0 +1,43 @@
+from django.urls import path
+
+from .v1_views import (
+    V1CatalogsView,
+    V1CustomersView,
+    V1InvoiceDetailView,
+    V1InvoiceDocumentFileView,
+    V1InvoiceIssueView,
+    V1InvoicePrepareView,
+    V1InvoiceReconcileView,
+    V1InvoicesView,
+    V1NoteDetailView,
+    V1NoteDocumentFileView,
+    V1NoteIssueView,
+    V1NoteReconcileView,
+    V1NotesView,
+    V1ProductsView,
+    V1RadianDocumentsView,
+    V1RadianSendEventView,
+    V1RadianSyncView,
+    V1RadianTacitAcceptanceView,
+)
+
+urlpatterns = [
+    path("catalogs/", V1CatalogsView.as_view(), name="v1-catalogs"),
+    path("customers/", V1CustomersView.as_view(), name="v1-customers"),
+    path("products/", V1ProductsView.as_view(), name="v1-products"),
+    path("invoices/", V1InvoicesView.as_view(), name="v1-invoices"),
+    path("invoices/<uuid:invoice_id>/", V1InvoiceDetailView.as_view(), name="v1-invoice-detail"),
+    path("invoices/<uuid:invoice_id>/prepare/", V1InvoicePrepareView.as_view(), name="v1-invoice-prepare"),
+    path("invoices/<uuid:invoice_id>/issue/", V1InvoiceIssueView.as_view(), name="v1-invoice-issue"),
+    path("invoices/<uuid:invoice_id>/reconcile/", V1InvoiceReconcileView.as_view(), name="v1-invoice-reconcile"),
+    path("invoices/<uuid:invoice_id>/documents/<uuid:document_id>/file/", V1InvoiceDocumentFileView.as_view(), name="v1-invoice-document-file"),
+    path("notes/", V1NotesView.as_view(), name="v1-notes"),
+    path("notes/<uuid:note_id>/", V1NoteDetailView.as_view(), name="v1-note-detail"),
+    path("notes/<uuid:note_id>/issue/", V1NoteIssueView.as_view(), name="v1-note-issue"),
+    path("notes/<uuid:note_id>/reconcile/", V1NoteReconcileView.as_view(), name="v1-note-reconcile"),
+    path("notes/<uuid:note_id>/documents/<uuid:document_id>/file/", V1NoteDocumentFileView.as_view(), name="v1-note-document-file"),
+    path("radian/documents/", V1RadianDocumentsView.as_view(), name="v1-radian-documents"),
+    path("radian/documents/sync/", V1RadianSyncView.as_view(), name="v1-radian-sync"),
+    path("radian/documents/<uuid:document_id>/events/", V1RadianSendEventView.as_view(), name="v1-radian-send-event"),
+    path("radian/documents/<uuid:document_id>/tacit-acceptance/", V1RadianTacitAcceptanceView.as_view(), name="v1-radian-tacit-acceptance"),
+]

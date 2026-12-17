@@ -324,6 +324,22 @@ def _apply_accepted(invoice, attempt, data, actor=None):
         )
     final_invoice = SalesInvoice.objects.get(pk=invoice.pk)
     try:
+        from apps.api_keys.webhook_service import dispatch_webhook_event
+
+        dispatch_webhook_event(
+            final_invoice.company,
+            "invoice.validated",
+            {
+                "invoice_id": str(final_invoice.pk),
+                "fiscal_number": final_invoice.fiscal_number or final_invoice.display_number,
+                "cufe": final_invoice.cufe,
+                "total": str(final_invoice.total),
+                "customer_name": final_invoice.customer_name,
+            },
+        )
+    except Exception:
+        pass
+    try:
         from .documents import schedule_document_recovery
 
         schedule_document_recovery(final_invoice, attempt=attempt)
@@ -527,6 +543,19 @@ def process_attempt(attempt_id, actor=None):
         InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
             status=InvoiceEmissionAttempt.STATUS_REJECTED, is_valid=False, updated_at=timezone.now()
         )
+        try:
+            from apps.api_keys.webhook_service import dispatch_webhook_event
+
+            dispatch_webhook_event(
+                invoice.company,
+                "invoice.rejected",
+                {
+                    "invoice_id": str(invoice.pk),
+                    "reason": str(data.get("message") or "")[:300],
+                },
+            )
+        except Exception:
+            pass
     else:
         err_msg = str(data.get("message") or response.get("error") or "Resultado fiscal incierto.")[:2000]
         SalesInvoice.objects.filter(pk=invoice.pk).update(

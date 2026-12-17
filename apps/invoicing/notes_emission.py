@@ -183,6 +183,22 @@ def _apply_note_accepted(note: ElectronicNote, attempt: ElectronicNoteEmissionAt
         }
         attempt.message = str(response.get("StatusMessage") or data.get("message") or "Validada por la DIAN.")
         attempt.save()
+    try:
+        from apps.api_keys.webhook_service import dispatch_webhook_event
+
+        dispatch_webhook_event(
+            note.company,
+            "note.validated",
+            {
+                "note_id": str(note.pk),
+                "note_type": note.note_type,
+                "fiscal_number": fiscal_number,
+                "cude": cude,
+                "total": str(note.total),
+            },
+        )
+    except Exception:
+        pass
 
     if locked.note_type == ElectronicNote.TYPE_CREDIT and locked.physical_return:
         try:
