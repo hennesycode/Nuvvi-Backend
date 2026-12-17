@@ -29,11 +29,19 @@ def add_billing_period(value, cycle, anchor_day=None):
 
 def subscription_period_amount(subscription, period_start=None):
     period_start = period_start or subscription.current_period_start
+    base_price = subscription.price_snapshot
+    if (
+        period_start is not None
+        and subscription.planned_period_start is not None
+        and period_start == subscription.planned_period_start
+        and subscription.pending_price is not None
+    ):
+        base_price = subscription.pending_price
     addons = sum((addon.total_price for addon in subscription.addons.filter(
         is_active=True, status=SubscriptionAddon.Status.ACTIVE,
     ) if addon.billing_cycle == subscription.billing_cycle or
          (addon.billing_cycle == SubscriptionAddon.BillingCycle.ONE_TIME and period_start == subscription.current_period_start)), Decimal("0.00"))
-    return subscription.price_snapshot + addons
+    return base_price + addons
 
 
 def confirmed_period_total(subscription, start, end):

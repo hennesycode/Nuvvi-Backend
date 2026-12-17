@@ -478,3 +478,48 @@ class SubscriptionCommercialControlsTests(TestCase):
         self.assertEqual(sub.rollover_documents, 15)
         self.assertTrue(SubscriptionHistory.objects.filter(subscription=sub, action="documents_granted").exists())
         self.assertTrue(SubscriptionPayment.objects.filter(subscription=sub, provider_reference="TRF-9988", status="confirmed").exists())
+
+    def test_verify_renewal_payment_uses_pending_plan_price(self):
+        now = timezone.now()
+        sub = Subscription.objects.create(
+            tenant=self.tenant,
+            plan=self.plan_basic,
+            status=Subscription.Status.ACTIVE,
+            billing_cycle=Subscription.BillingCycle.MONTHLY,
+            current_period_start=now - timedelta(days=5),
+            current_period_end=now + timedelta(days=25),
+            planned_period_start=now + timedelta(days=25),
+            planned_period_end=now + timedelta(days=55),
+        )
+        sub.snapshot_current_plan()
+        sub.save()
+
+        # Programar cambio de plan para próximo período (59.900 > 24.900)
+        chg = self.client.post(
+            f"/api/subscriptions/{sub.pk}/change-plan/",
+            {"plan": self.plan_growth.pk, "billing_cycle": "monthly", "effective_mode": "next_period"},
+            format="json",
+        )
+        self.assertEqual(chg.status_code, 200)
+
+        # Registrar pago de renovación por $59.900 y confirmarlo
+        pay = self.client.post(
+            "/api/subscription-payments/",
+            {"subscription": sub.pk, "amount": "59900.00", "payment_kind": "renewal", "payment_method": "manual"},
+            format="json",
+        )
+        self.assertEqual(pay.status_code, 201, pay.data)
+        pay_id = pay.json()["id"]
+
+        ver = self.client.post(
+            f"/api/subscription-payments/{pay_id}/verify/",
+            {
+                "decision": "confirm",
+                "paid_at": now.isoformat(),
+                "evidence_reference": "REF-59900",
+                "notes": "Pago renovación plan crecimiento",
+            },
+            format="json",
+        )
+        self.assertEqual(ver.status_code, 200, ver.data)
+        self.assertEqual(ver.json()["status"], "confirmed")
