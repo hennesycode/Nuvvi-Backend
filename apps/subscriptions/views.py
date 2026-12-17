@@ -392,6 +392,7 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
 
             from apps.billing.models import SubscriptionModuleBalance
             from .matias_quota_service import ensure_invoicing_module_balance
+            from .services import add_billing_period
 
             now = timezone.now()
             active_balances = list(
@@ -401,7 +402,10 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
                     status=SubscriptionModuleBalance.Status.ACTIVE,
                 )
             )
-            if active_balances:
+            if obj.matias_sync_status == "synced":
+                unused_docs = max(0, int(obj.matias_assigned_documents or 0) - int(obj.matias_consumed_documents or 0))
+                consumed_docs = int(obj.matias_consumed_documents or 0)
+            elif active_balances:
                 unused_docs = sum(max(0, int(b.quota or 0) - int(b.consumed_documents or 0)) for b in active_balances)
                 consumed_docs = sum(int(b.consumed_documents or 0) for b in active_balances)
             else:
@@ -414,6 +418,10 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             obj.pending_billing_cycle = ""
             obj.pending_price = None
             obj.pending_plan_snapshot = {}
+            obj.current_period_start = now
+            obj.current_period_end = add_billing_period(now, next_cycle, obj.billing_anchor_day)
+            obj.planned_period_start = None
+            obj.planned_period_end = None
             try:
                 obj.snapshot_current_plan(agreed_price=agreed_price)
             except DjangoValidationError as exc:
@@ -425,23 +433,32 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
                 or getattr(target_plan, "annual_document_quota", 0)
                 or 0
             )
-            if unused_docs > 0:
-                obj.rollover_documents = int(obj.rollover_documents or 0) + unused_docs
-                obj.rollover_expires_at = obj.current_period_end
-            total_new_quota = consumed_docs + new_plan_docs + unused_docs if active_balances else new_plan_docs + unused_docs
-            obj.matias_assigned_documents = max(int(obj.matias_assigned_documents or 0), total_new_quota)
+            # Reemplazar (no sumar al rollover anterior) con los documentos realmente disponibles del plan previo.
+            obj.rollover_documents = unused_docs
+            obj.rollover_expires_at = obj.current_period_end if unused_docs > 0 else None
+            total_new_quota = new_plan_docs + unused_docs
+            obj.matias_assigned_documents = total_new_quota
+
+            previous_status = obj.status
+            if obj.price_snapshot and obj.price_snapshot > 0:
+                obj.status = Subscription.Status.PENDING
+
             obj.save(update_fields=[
                 "plan", "bundle", "billing_cycle", "plan_snapshot",
                 "permissions_snapshot", "limits_snapshot", "price_snapshot",
+                "current_period_start", "current_period_end",
+                "planned_period_start", "planned_period_end",
                 "pending_plan", "pending_bundle", "pending_billing_cycle",
                 "pending_price", "pending_plan_snapshot",
                 "rollover_documents", "rollover_expires_at", "matias_assigned_documents",
-                "updated_at",
+                "status", "updated_at",
             ])
             if active_balances:
                 for bal in active_balances:
                     bal.quota = max(int(bal.consumed_documents or 0), new_plan_docs + unused_docs + int(bal.consumed_documents or 0))
-                    bal.save(update_fields=["quota", "updated_at"])
+                    bal.period_starts_at = obj.current_period_start
+                    bal.period_ends_at = obj.current_period_end
+                    bal.save(update_fields=["quota", "period_starts_at", "period_ends_at", "updated_at"])
             else:
                 ensure_invoicing_module_balance(obj)
                 for bal in SubscriptionModuleBalance.objects.filter(
@@ -451,11 +468,27 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
                         bal.quota = int(bal.quota or 0) + unused_docs
                         bal.save(update_fields=["quota", "updated_at"])
 
+            # Limpiar cobros pendientes previos y generar el cobro pendiente del nuevo plan.
+            obj.payments.filter(status=SubscriptionPayment.Status.PENDING).delete()
+            created_payment = None
+            if obj.price_snapshot and obj.price_snapshot > 0:
+                created_payment = SubscriptionPayment.objects.create(
+                    subscription=obj,
+                    period_start=obj.current_period_start,
+                    period_end=obj.current_period_end,
+                    payment_kind="initial",
+                    plan_name_snapshot=(obj.plan_snapshot or {}).get("name") or target_plan.name,
+                    amount=obj.price_snapshot,
+                    currency=obj.currency,
+                    payment_method="manual",
+                    status=SubscriptionPayment.Status.PENDING,
+                )
+
             SubscriptionHistory.objects.create(
                 subscription=obj,
                 actor=request.user,
                 action="plan_changed",
-                from_status=obj.status,
+                from_status=previous_status,
                 to_status=obj.status,
                 details={
                     "effective_mode": "immediate",
@@ -465,6 +498,7 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
                     "price": str(obj.price_snapshot),
                     "accumulated_documents": unused_docs,
                     "new_plan_documents": new_plan_docs,
+                    "pending_payment_id": created_payment.pk if created_payment else None,
                 },
             )
             if obj.matias_sync_status == "synced":

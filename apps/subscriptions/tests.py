@@ -442,6 +442,7 @@ class SubscriptionCommercialControlsTests(TestCase):
         self.assertEqual(good_pay.status_code, 201)
 
         # 4. Cambio de plan inmediato acumula los 10 documentos pendientes al nuevo plan (50 + 10 = 60)
+        #    y genera automáticamente el pago pendiente por el nuevo plan ($59.900)
         sub = Subscription.objects.get(pk=sub_id)
         sub.matias_assigned_documents = 10
         sub.matias_consumed_documents = 0
@@ -457,6 +458,27 @@ class SubscriptionCommercialControlsTests(TestCase):
         self.assertEqual(sub.plan_id, self.plan_growth.pk)
         self.assertEqual(sub.rollover_documents, 10)
         self.assertEqual(sub.matias_assigned_documents, 60)
+        self.assertEqual(sub.status, Subscription.Status.PENDING)
+        self.assertTrue(
+            SubscriptionPayment.objects.filter(
+                subscription=sub, amount=Decimal("59900.00"), status=SubscriptionPayment.Status.PENDING
+            ).exists()
+        )
+
+        # 4b. Si todos los documentos estaban consumidos (0 disponibles), rollover_documents queda en 0
+        sub.matias_assigned_documents = 13
+        sub.matias_consumed_documents = 13
+        sub.rollover_documents = 3
+        sub.save(update_fields=["matias_assigned_documents", "matias_consumed_documents", "rollover_documents"])
+        chg2 = self.client.post(
+            f"/api/subscriptions/{sub_id}/change-plan/",
+            {"plan": self.plan_growth.pk, "billing_cycle": "monthly", "effective_mode": "immediate"},
+            format="json",
+        )
+        self.assertEqual(chg2.status_code, 200)
+        sub.refresh_from_db()
+        self.assertEqual(sub.rollover_documents, 0)
+        self.assertEqual(sub.matias_assigned_documents, 50)
 
         # 5. Agregar 5 documentos adicionales con motivo, vigencia 3 meses y pago
         grant = self.client.post(
@@ -474,8 +496,8 @@ class SubscriptionCommercialControlsTests(TestCase):
         )
         self.assertEqual(grant.status_code, 200)
         sub.refresh_from_db()
-        self.assertEqual(sub.matias_assigned_documents, 65)
-        self.assertEqual(sub.rollover_documents, 15)
+        self.assertEqual(sub.matias_assigned_documents, 55)
+        self.assertEqual(sub.rollover_documents, 5)
         self.assertTrue(SubscriptionHistory.objects.filter(subscription=sub, action="documents_granted").exists())
         self.assertTrue(SubscriptionPayment.objects.filter(subscription=sub, provider_reference="TRF-9988", status="confirmed").exists())
 
