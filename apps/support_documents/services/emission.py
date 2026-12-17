@@ -203,6 +203,12 @@ def emit_support_document(
                         b.committed_documents = max(b.committed_documents - 1, 0)
                         b.consumed_documents += 1
                         b.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
+                        try:
+                            from apps.subscriptions.matias_quota_service import sync_subscription_counters_from_balance
+
+                            sync_subscription_counters_from_balance(d.company)
+                        except Exception:
+                            pass
                 persist_support_response_files(d, data)
             else:
                 d.status = SupportDocument.STATUS_REJECTED

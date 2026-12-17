@@ -362,10 +362,33 @@ class PortalContextView(APIView):
                 .first()
             )
             if sub:
+                from django.utils import timezone as dj_timezone
+                from apps.subscriptions.matias_quota_service import (
+                    fetch_client_matias_summary,
+                    get_subscription_consumption_breakdown,
+                    reconcile_tenant_module_balances,
+                )
+
+                should_sync = str(request.query_params.get("sync_quota") or "").strip() in {"1", "true", "yes"}
+                if should_sync or (
+                    sub.matias_sync_status == "synced"
+                    and (
+                        sub.matias_last_synced_at is None
+                        or (dj_timezone.now() - sub.matias_last_synced_at).total_seconds() > 300
+                    )
+                ):
+                    try:
+                        fetch_client_matias_summary(sub)
+                        sub.refresh_from_db()
+                    except Exception:
+                        pass
+
+                committed = reconcile_tenant_module_balances(sub)
                 assigned = int(sub.matias_assigned_documents or 0)
                 consumed = int(sub.matias_consumed_documents or 0)
-                available = max(0, assigned - consumed)
+                available = max(0, assigned - consumed - committed)
                 percent = round((consumed / assigned) * 100, 1) if assigned > 0 else 0.0
+                breakdown = get_subscription_consumption_breakdown(sub)
                 subscription_data = {
                     "id": sub.pk,
                     "status": sub.status,
@@ -380,10 +403,13 @@ class PortalContextView(APIView):
                     "quota": {
                         "assigned_documents": assigned,
                         "consumed_documents": consumed,
+                        "committed_documents": committed,
                         "available_documents": available,
                         "consumption_percent": percent,
                         "rollover_documents": int(sub.rollover_documents or 0),
                         "sync_status": sub.matias_sync_status,
+                        "last_synced_at": sub.matias_last_synced_at.isoformat() if sub.matias_last_synced_at else None,
+                        "breakdown": breakdown,
                     },
                     "payments": [
                         {

@@ -326,3 +326,44 @@ class SubscriptionApiTests(TestCase):
             provider_reference="receipt-external", evidence={"signature_valid": True}, actor=self.admin)
         self.assertEqual(confirmed.status, SubscriptionPayment.Status.CONFIRMED)
         self.assertEqual(confirmed.verified_by, self.admin)
+
+    def test_reconcile_tenant_module_balances_and_breakdown(self):
+        from apps.billing.models import SubscriptionModuleBalance
+        from apps.companies.models import Company
+        from apps.subscriptions.matias_quota_service import (
+            get_subscription_consumption_breakdown,
+            reconcile_tenant_module_balances,
+        )
+
+        sub = self.make_subscription(
+            status=Subscription.Status.ACTIVE,
+            matias_assigned_documents=13,
+            matias_consumed_documents=12,
+        )
+        company = Company.objects.create(
+            tenant=self.tenant,
+            nit="900111222",
+            legal_name="Empresa Cuota SAS",
+        )
+        balance = SubscriptionModuleBalance.objects.create(
+            tenant=self.tenant,
+            subscription=sub,
+            company=company,
+            module="invoicing",
+            quota=13,
+            consumed_documents=7,
+            committed_documents=6,
+            period_starts_at=sub.current_period_start,
+            period_ends_at=sub.current_period_end,
+        )
+
+        reconcile_tenant_module_balances(sub, matias_assigned=13, matias_consumed=12)
+        balance.refresh_from_db()
+        self.assertEqual(balance.quota, 13)
+        self.assertEqual(balance.consumed_documents, 12)
+        self.assertEqual(balance.committed_documents, 0)
+
+        breakdown = get_subscription_consumption_breakdown(sub)
+        self.assertEqual(breakdown["nuvvi_validated_total"], 0)
+        self.assertEqual(breakdown["in_flight_committed"], 0)
+        self.assertEqual(breakdown["external_or_unlinked"], 12)

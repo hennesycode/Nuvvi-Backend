@@ -1,9 +1,11 @@
 from datetime import date
 from zoneinfo import ZoneInfo
 
+from django.db.models import Count, Sum
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
+from apps.billing.models import SubscriptionModuleBalance
 from apps.companies.models import Company, CompanyProviderLink
 from apps.dian.matias_service import decrypt_secret, get_connection, matias_request
 from .models import Subscription, SubscriptionHistory
@@ -149,8 +151,6 @@ def fetch_client_matias_summary(subscription):
     data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
     assigned = int(data.get("limit") or subscription.matias_assigned_documents or 0)
     consumed = int(data.get("consumed") or 0)
-    available = max(0, assigned - consumed)
-    percent = round((consumed / assigned) * 100, 1) if assigned > 0 else 0.0
 
     subscription.matias_assigned_documents = assigned
     subscription.matias_consumed_documents = consumed
@@ -169,6 +169,13 @@ def fetch_client_matias_summary(subscription):
         ]
     )
 
+    committed = reconcile_tenant_module_balances(
+        subscription, matias_assigned=assigned, matias_consumed=consumed
+    )
+    available = max(0, assigned - consumed - committed)
+    percent = round((consumed / assigned) * 100, 1) if assigned > 0 else 0.0
+    breakdown = get_subscription_consumption_breakdown(subscription)
+
     return {
         "client_uuid": link.matias_client_uuid,
         "environment": link.environment,
@@ -176,11 +183,13 @@ def fetch_client_matias_summary(subscription):
         "plan_name": data.get("plan_name", ""),
         "assigned_documents": assigned,
         "consumed_documents": consumed,
+        "committed_documents": committed,
         "available_documents": available,
         "consumption_percent": percent,
         "valid_until": data.get("valid_until"),
         "sync_status": subscription.matias_sync_status,
         "last_synced_at": subscription.matias_last_synced_at.isoformat(),
+        "breakdown": breakdown,
     }
 
 
@@ -438,3 +447,179 @@ def delete_client_matias_quota(subscription, *, actor=None):
         details={"client_uuid": link.matias_client_uuid, "environment": link.environment},
     )
     return {"deleted": True, "client_uuid": link.matias_client_uuid}
+
+
+def _count_real_reserved_documents(company_ids: list) -> int:
+    """Cuenta exactamente los documentos actualmente en estado 'reserved' para evitar fugas de committed_documents."""
+    if not company_ids:
+        return 0
+    from apps.invoicing.models import ElectronicNote, SalesInvoice
+    from apps.pos.models import PosReturn, PosSale
+    from apps.support_documents.models import SupportAdjustmentNote, SupportDocument
+
+    inv_res = SalesInvoice.objects.filter(
+        company_id__in=company_ids, quota_state="reserved"
+    ).exclude(status__in=[SalesInvoice.STATUS_VALIDATED, SalesInvoice.STATUS_REJECTED]).count()
+    note_res = ElectronicNote.objects.filter(
+        company_id__in=company_ids, quota_state="reserved"
+    ).exclude(status__in=[ElectronicNote.STATUS_VALIDATED, ElectronicNote.STATUS_REJECTED]).count()
+    pos_res = PosSale.objects.filter(
+        company_id__in=company_ids, document_mode="pos_equivalent", quota_state="reserved"
+    ).exclude(fiscal_status__in=[PosSale.FISCAL_ACCEPTED, PosSale.FISCAL_REJECTED]).count()
+    pos_ret_res = PosReturn.objects.filter(
+        company_id__in=company_ids, electronic_note__isnull=True, quota_state="reserved"
+    ).exclude(fiscal_status__in=[PosSale.FISCAL_ACCEPTED, PosSale.FISCAL_REJECTED]).count()
+    ds_res = SupportDocument.objects.filter(
+        company_id__in=company_ids, status__in=[SupportDocument.STATUS_PROCESSING, SupportDocument.STATUS_VERIFYING]
+    ).count()
+    na_res = SupportAdjustmentNote.objects.filter(
+        company_id__in=company_ids, status__in=[SupportDocument.STATUS_PROCESSING, SupportDocument.STATUS_VERIFYING]
+    ).count()
+    return int(inv_res + note_res + pos_res + pos_ret_res + ds_res + na_res)
+
+
+def reconcile_tenant_module_balances(
+    subscription: Subscription,
+    *,
+    matias_assigned: int | None = None,
+    matias_consumed: int | None = None,
+) -> int:
+    """Sincroniza SubscriptionModuleBalance con MATIAS y recalcula committed_documents real."""
+    now = timezone.now()
+    company_ids = list(
+        Company.objects.filter(tenant_id=subscription.tenant_id, archived_at__isnull=True).values_list("id", flat=True)
+    )
+    real_committed = _count_real_reserved_documents(company_ids)
+    balances = SubscriptionModuleBalance.objects.filter(
+        tenant_id=subscription.tenant_id,
+        module=SubscriptionModuleBalance.Module.INVOICING,
+        status=SubscriptionModuleBalance.Status.ACTIVE,
+        period_starts_at__lte=now,
+        period_ends_at__gt=now,
+    )
+    for bal in balances:
+        new_quota = bal.quota
+        if matias_assigned is not None and matias_assigned > 0:
+            new_quota = max(int(matias_assigned), int(matias_consumed or 0))
+        new_consumed = bal.consumed_documents
+        if matias_consumed is not None:
+            new_consumed = min(int(matias_consumed), new_quota)
+        bal.quota = new_quota
+        bal.consumed_documents = new_consumed
+        bal.committed_documents = real_committed
+        bal.save(update_fields=["quota", "consumed_documents", "committed_documents", "updated_at"])
+    return real_committed
+
+
+def sync_subscription_counters_from_balance(company: Company) -> None:
+    """Mantiene Subscription.matias_consumed_documents al día tras cada emisión aceptada."""
+    if not company.tenant_id:
+        return
+    now = timezone.now()
+    sub = (
+        Subscription.objects.filter(
+            tenant_id=company.tenant_id,
+            status__in=(Subscription.Status.ACTIVE, Subscription.Status.TRIALING, Subscription.Status.PAST_DUE),
+        )
+        .order_by("-created_at")
+        .first()
+    )
+    if not sub:
+        return
+    bal = (
+        SubscriptionModuleBalance.objects.filter(
+            company=company,
+            module=SubscriptionModuleBalance.Module.INVOICING,
+            status=SubscriptionModuleBalance.Status.ACTIVE,
+            period_starts_at__lte=now,
+            period_ends_at__gt=now,
+        )
+        .order_by("-period_ends_at")
+        .first()
+    )
+    if not bal:
+        return
+    new_consumed = max(int(bal.consumed_documents or 0), int(sub.matias_consumed_documents or 0))
+    new_assigned = max(int(bal.quota or 0), int(sub.matias_assigned_documents or 0))
+    if new_consumed != sub.matias_consumed_documents or new_assigned != sub.matias_assigned_documents:
+        sub.matias_consumed_documents = new_consumed
+        sub.matias_assigned_documents = new_assigned
+        sub.matias_last_synced_at = now
+        sub.save(update_fields=["matias_consumed_documents", "matias_assigned_documents", "matias_last_synced_at", "updated_at"])
+
+
+def get_subscription_consumption_breakdown(subscription: Subscription) -> dict:
+    """Desglose transparente de dónde provienen los documentos consumidos por módulo y ubicación."""
+    from apps.invoicing.models import ElectronicNote, SalesInvoice
+    from apps.pos.models import PosReturn, PosSale
+    from apps.support_documents.models import SupportAdjustmentNote, SupportDocument
+
+    companies = list(Company.objects.filter(tenant_id=subscription.tenant_id, archived_at__isnull=True))
+    company_ids = [c.id for c in companies]
+    if not company_ids:
+        return {"by_module": [], "by_location": [], "nuvvi_validated_total": 0, "in_flight_committed": 0, "external_or_unlinked": 0}
+
+    fev_count = SalesInvoice.objects.filter(company_id__in=company_ids, status=SalesInvoice.STATUS_VALIDATED).count()
+    notes_count = ElectronicNote.objects.filter(company_id__in=company_ids, status=ElectronicNote.STATUS_VALIDATED).count()
+    pos_count = PosSale.objects.filter(
+        company_id__in=company_ids, document_mode="pos_equivalent", fiscal_status=PosSale.FISCAL_ACCEPTED
+    ).count()
+    pos_ret_count = PosReturn.objects.filter(
+        company_id__in=company_ids, electronic_note__isnull=True, fiscal_status=PosSale.FISCAL_ACCEPTED
+    ).count()
+    ds_count = SupportDocument.objects.filter(company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED).count()
+    na_count = SupportAdjustmentNote.objects.filter(company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED).count()
+
+    by_module = [
+        {"module": "Facturas electrónicas (FEV)", "count": fev_count},
+        {"module": "Notas crédito y débito", "count": notes_count},
+        {"module": "POS electrónico y notas POS", "count": pos_count + pos_ret_count},
+        {"module": "Documento soporte y notas de ajuste", "count": ds_count + na_count},
+    ]
+
+    loc_map: dict[str, dict] = {}
+    for row in (
+        SalesInvoice.objects.filter(company_id__in=company_ids, status=SalesInvoice.STATUS_VALIDATED)
+        .values("company__legal_name", "location__name")
+        .annotate(count=Count("id"), total=Sum("total"))
+    ):
+        comp = row["company__legal_name"] or "Empresa"
+        loc = row["location__name"] or "Facturación directa"
+        key = f"{comp} · {loc}"
+        entry = loc_map.setdefault(key, {"company": comp, "location": loc, "count": 0, "total": 0.0})
+        entry["count"] += int(row["count"] or 0)
+        entry["total"] += float(row["total"] or 0)
+
+    for row in (
+        PosSale.objects.filter(company_id__in=company_ids, document_mode="pos_equivalent", fiscal_status=PosSale.FISCAL_ACCEPTED)
+        .values("company__legal_name", "establishment__name", "register__name")
+        .annotate(count=Count("id"), total=Sum("total"))
+    ):
+        comp = row["company__legal_name"] or "Empresa"
+        loc = f"POS {row['establishment__name'] or ''} · {row['register__name'] or ''}".strip(" ·")
+        key = f"{comp} · {loc}"
+        entry = loc_map.setdefault(key, {"company": comp, "location": loc, "count": 0, "total": 0.0})
+        entry["count"] += int(row["count"] or 0)
+        entry["total"] += float(row["total"] or 0)
+
+    for row in (
+        SupportDocument.objects.filter(company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED)
+        .values("company__legal_name")
+        .annotate(count=Count("id"), total=Sum("total_fiscal"))
+    ):
+        comp = row["company__legal_name"] or "Empresa"
+        loc = "Compras (Documento soporte)"
+        key = f"{comp} · {loc}"
+        entry = loc_map.setdefault(key, {"company": comp, "location": loc, "count": 0, "total": 0.0})
+        entry["count"] += int(row["count"] or 0)
+        entry["total"] += float(row["total"] or 0)
+
+    nuvvi_total = fev_count + notes_count + pos_count + pos_ret_count + ds_count + na_count
+    matias_consumed = int(subscription.matias_consumed_documents or 0)
+    return {
+        "by_module": [m for m in by_module if m["count"] > 0] or by_module,
+        "by_location": sorted(loc_map.values(), key=lambda x: x["count"], reverse=True),
+        "nuvvi_validated_total": nuvvi_total,
+        "in_flight_committed": _count_real_reserved_documents(company_ids),
+        "external_or_unlinked": max(0, matias_consumed - nuvvi_total),
+    }

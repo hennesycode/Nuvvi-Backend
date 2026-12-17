@@ -141,12 +141,23 @@ class SubscriptionSerializer(serializers.ModelSerializer):
         }
 
     def get_matias_quota(self, obj) -> dict:
-        from .matias_quota_service import compute_base_quota
+        from django.db.models import Max
+        from .matias_quota_service import compute_base_quota, get_subscription_consumption_breakdown
+        from apps.billing.models import SubscriptionModuleBalance
 
         assigned = int(obj.matias_assigned_documents or 0)
         consumed = int(obj.matias_consumed_documents or 0)
-        available = max(0, assigned - consumed)
+        committed = int(
+            SubscriptionModuleBalance.objects.filter(subscription=obj).aggregate(
+                total=Max("committed_documents")
+            )["total"]
+            or 0
+        )
+        available = max(0, assigned - consumed - committed)
         percent = round((consumed / assigned) * 100, 1) if assigned > 0 else 0.0
+        is_detail = bool(
+            self.context.get("view") and getattr(self.context["view"], "action", None) == "retrieve"
+        )
         return {
             "sync_status": obj.matias_sync_status,
             "quota_id": obj.matias_quota_id,
@@ -155,12 +166,14 @@ class SubscriptionSerializer(serializers.ModelSerializer):
             "rollover_expires_at": obj.rollover_expires_at.isoformat() if obj.rollover_expires_at else None,
             "assigned_documents": assigned,
             "consumed_documents": consumed,
+            "committed_documents": committed,
             "available_documents": available,
             "consumption_percent": percent,
             "start_date": obj.matias_quota_start_date.isoformat() if obj.matias_quota_start_date else None,
             "end_date": obj.matias_quota_end_date.isoformat() if obj.matias_quota_end_date else None,
             "last_synced_at": obj.matias_last_synced_at.isoformat() if obj.matias_last_synced_at else None,
             "sync_error": obj.matias_sync_error,
+            "breakdown": get_subscription_consumption_breakdown(obj) if is_detail else None,
         }
 
     @extend_schema_field(serializers.ListField(child=serializers.DictField()))

@@ -280,6 +280,25 @@ def _consume_return_quota(pos_return: PosReturn):
         balance.consumed_documents += 1
         balance.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
         PosReturn.objects.filter(id=locked.id).update(quota_state="consumed", updated_at=timezone.now())
+        try:
+            from apps.subscriptions.matias_quota_service import sync_subscription_counters_from_balance
+
+            sync_subscription_counters_from_balance(locked.company)
+        except Exception:
+            pass
+
+
+def _release_pos_return_quota(ret: PosReturn) -> None:
+    if not ret.quota_balance_id:
+        return
+    with transaction.atomic():
+        locked = PosReturn.objects.select_for_update().get(id=ret.id)
+        if locked.quota_state != "reserved" or not locked.quota_balance_id:
+            return
+        balance = SubscriptionModuleBalance.objects.select_for_update().get(pk=locked.quota_balance_id)
+        balance.committed_documents = max(balance.committed_documents - 1, 0)
+        balance.save(update_fields=["committed_documents", "updated_at"])
+        PosReturn.objects.filter(id=locked.id).update(quota_state="released", updated_at=timezone.now())
 
 
 def confirm_pos_return(
@@ -838,6 +857,7 @@ def process_pos_return_fiscal_attempt(attempt_id, actor=None) -> PosReturnFiscal
         msg = str(data.get("message") or response.get("error") or "Nota POS rechazada.")
         PosReturnFiscalAttempt.objects.filter(pk=attempt.pk).update(status=PosFiscalEmissionAttempt.STATUS_REJECTED, message=msg)
         PosReturn.objects.filter(id=ret.id).update(fiscal_status=PosSale.FISCAL_REJECTED, last_fiscal_error=msg)
+        _release_pos_return_quota(ret)
     else:
         msg = str(data.get("message") or response.get("error") or "Respuesta incierta en nota POS; pendiente de conciliación.")
         PosReturnFiscalAttempt.objects.filter(pk=attempt.pk).update(status=PosFiscalEmissionAttempt.STATUS_UNCERTAIN, message=msg)
@@ -912,6 +932,7 @@ def retry_or_reconcile_pos_return_fiscal(
                 msg = str((extracted.get("raw") or {}).get("message") or "Rechazado en conciliación.")
                 PosReturnFiscalAttempt.objects.filter(pk=last_att.pk).update(status=PosFiscalEmissionAttempt.STATUS_REJECTED, provider_code=code, message=msg)
                 PosReturn.objects.filter(id=ret.id).update(fiscal_status=PosSale.FISCAL_REJECTED, last_fiscal_error=msg)
+                _release_pos_return_quota(ret)
         return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
 
     new_att = PosReturnFiscalAttempt.objects.create(

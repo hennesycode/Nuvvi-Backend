@@ -73,6 +73,12 @@ def _consume_note_quota(note: ElectronicNote):
         balance.consumed_documents += 1
         balance.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
     note.quota_state = ElectronicNote.QUOTA_CONSUMED
+    try:
+        from apps.subscriptions.matias_quota_service import sync_subscription_counters_from_balance
+
+        sync_subscription_counters_from_balance(note.company)
+    except Exception:
+        pass
 
 
 def confirm_note_inventory(note: ElectronicNote, actor=None) -> ElectronicNote:

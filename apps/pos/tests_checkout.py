@@ -452,3 +452,47 @@ class PosCheckoutAndFiscalTests(TestCase):
         self.assertEqual(resp_hist.json()["count"], 0)
         resp_rec = client.post(f"/api/pos/sales/{sale_to.id}/fiscal-recover/", {})
         self.assertEqual(resp_rec.status_code, 404)
+
+    def test_pos_rejection_releases_committed_quota_and_linked_fev_totals_match(self):
+        from apps.billing.models import SubscriptionModuleBalance
+        from apps.invoicing.fiscal import _validate_totals
+        from apps.invoicing.models import SalesInvoice
+
+        balance = SubscriptionModuleBalance.objects.get(subscription=self.sub, company=self.company)
+        balance.committed_documents = 0
+        balance.consumed_documents = 0
+        balance.quota = 10
+        balance.save(update_fields=["committed_documents", "consumed_documents", "quota"])
+
+        res_rej = confirm_pos_checkout(
+            company=self.company,
+            register_id=str(self.reg.id),
+            user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "100000.00"}],
+            document_mode="pos_equivalent",
+            cart_payload=self._cart_payload("1"),
+            simulate=True,
+            simulation_scenario="rejected",
+        )
+        sale_rej = res_rej["sale"]
+        balance.refresh_from_db()
+        self.assertEqual(sale_rej.fiscal_status, PosSale.FISCAL_REJECTED)
+        self.assertEqual(sale_rej.quota_state, "released")
+        self.assertEqual(balance.committed_documents, 0)
+
+        res_fev = confirm_pos_checkout(
+            company=self.company,
+            register_id=str(self.reg.id),
+            user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "100000.00"}],
+            document_mode="fev",
+            cart_payload=self._cart_payload("1"),
+            simulate=True,
+            simulation_scenario="rejected",
+        )
+        sale_fev = res_fev["sale"]
+        inv = SalesInvoice.objects.prefetch_related("lines__taxes").get(pk=sale_fev.sales_invoice_id)
+        self.assertTrue(all(not line.price_includes_tax for line in inv.lines.all()))
+        _validate_totals(inv)

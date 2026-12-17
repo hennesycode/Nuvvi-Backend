@@ -593,7 +593,7 @@ def _create_linked_fev_invoice(*, sale: PosSale, user, pos_config: PosConfig, lo
             quantity=line.quantity,
             unit_price=line.unit_price,
             net_unit_price=line.net_amount / line.quantity if line.quantity > 0 else line.unit_price,
-            price_includes_tax=line.price_includes_tax,
+            price_includes_tax=False,
             discount_amount=line.discount_amount,
             global_discount_amount=line.global_discount_amount,
             gross_amount=line.gross_amount,
@@ -1003,6 +1003,25 @@ def _consume_pos_quota(sale: PosSale):
         balance.consumed_documents += 1
         balance.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
         PosSale.objects.filter(id=locked.id).update(quota_state="consumed", updated_at=timezone.now())
+        try:
+            from apps.subscriptions.matias_quota_service import sync_subscription_counters_from_balance
+
+            sync_subscription_counters_from_balance(locked.company)
+        except Exception:
+            pass
+
+
+def _release_pos_quota(sale: PosSale) -> None:
+    if not sale.quota_balance_id:
+        return
+    with transaction.atomic():
+        locked = PosSale.objects.select_for_update().get(id=sale.id)
+        if locked.quota_state != "reserved" or not locked.quota_balance_id:
+            return
+        balance = SubscriptionModuleBalance.objects.select_for_update().get(pk=locked.quota_balance_id)
+        balance.committed_documents = max(balance.committed_documents - 1, 0)
+        balance.save(update_fields=["committed_documents", "updated_at"])
+        PosSale.objects.filter(id=locked.id).update(quota_state="released", updated_at=timezone.now())
 
 
 def _apply_pos_accepted(sale: PosSale, attempt: PosFiscalEmissionAttempt, extracted: dict[str, Any], actor=None):
@@ -1162,6 +1181,7 @@ def process_pos_fiscal_attempt(attempt_id, actor=None) -> PosFiscalEmissionAttem
             last_fiscal_error=msg,
             updated_at=timezone.now(),
         )
+        _release_pos_quota(sale)
         PosSaleAudit.objects.create(sale=sale, actor=actor, action="pos.fiscal_rejected", details={"code": code, "message": msg})
     else:
         msg = str(data.get("message") or response.get("error") or "Respuesta fiscal POS incierta; pendiente de conciliación.")

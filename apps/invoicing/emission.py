@@ -203,6 +203,12 @@ def _consume_quota(invoice):
         balance.consumed_documents += 1
         balance.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
         SalesInvoice.objects.filter(pk=invoice.pk).update(quota_state="consumed", updated_at=timezone.now())
+        try:
+            from apps.subscriptions.matias_quota_service import sync_subscription_counters_from_balance
+
+            sync_subscription_counters_from_balance(invoice.company)
+        except Exception:
+            pass
 
 
 def confirm_inventory(invoice, actor=None):
