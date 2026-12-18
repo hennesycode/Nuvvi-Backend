@@ -228,3 +228,74 @@ class DocumentConsumptionTests(TestCase):
         self.assertEqual(payload["code"], "quota_exhausted")
         self.assertEqual(payload["quota_info"]["total_documents"], 25)
         self.assertEqual(payload["quota_info"]["available_documents"], 0)
+
+
+class WompiConfigTests(TestCase):
+    def setUp(self):
+        self.admin = get_user_model().objects.create_user(
+            email="wompi-admin@example.com",
+            password="test-password",
+            full_name="Wompi Admin",
+            admin_role="superadmin",
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.admin)
+
+    def test_wompi_config_defaults_encryption_prefix_validation_toggle_and_live_test(self):
+        from unittest.mock import MagicMock
+
+        # 1. Por defecto todos los 11 métodos aparecen desactivados
+        res = self.client.get("/api/billing/wompi-config/")
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(len(data["methods_catalog"]), 11)
+        self.assertTrue(all(not m["enabled"] for m in data["methods_catalog"]))
+
+        # 2. Rechaza llaves de producción en ambiente sandbox
+        bad = self.client.put(
+            "/api/billing/wompi-config/",
+            {"environment": "sandbox", "public_key": "pub_prod_12345"},
+            format="json",
+        )
+        self.assertEqual(bad.status_code, 400)
+
+        # 3. Guarda llaves cifradas y devuelve enmascaradas (nunca en texto plano)
+        save_res = self.client.put(
+            "/api/billing/wompi-config/",
+            {
+                "environment": "sandbox",
+                "is_enabled": True,
+                "public_key": "pub_test_abc123456789",
+                "private_key": "prv_test_secret_987654321",
+                "events_secret": "test_events_evt_987654321",
+                "integrity_secret": "test_integrity_int_987654321",
+            },
+            format="json",
+        )
+        self.assertEqual(save_res.status_code, 200)
+        saved = save_res.json()
+        self.assertTrue(saved["has_private_key"])
+        self.assertIn("••••", saved["private_key_masked"])
+        self.assertNotIn("987654321", saved["private_key_masked"])
+
+        # 4. Toggle individual de un método
+        tog = self.client.post("/api/billing/wompi-config/toggle-method/", {"method": "nequi", "enabled": True}, format="json")
+        self.assertEqual(tog.status_code, 200)
+        self.assertTrue(tog.json()["enabled_methods"]["nequi"])
+
+        # 5. Probar conexión detecta métodos del plan Wompi en tiempo real
+        fake_resp = MagicMock()
+        fake_resp.read.return_value = (
+            b'{"data":{"name":"Comercio Demo SAS","accepted_payment_methods":["CARD","PSE","NEQUI","DAVIPLATA"]}}'
+        )
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.__exit__.return_value = False
+        with patch("apps.billing.wompi_views.urllib.request.urlopen", return_value=fake_resp):
+            test_res = self.client.post("/api/billing/wompi-config/test/", {"auto_enable_plan_methods": True}, format="json")
+        self.assertEqual(test_res.status_code, 200)
+        body = test_res.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["config"]["merchant_name"], "Comercio Demo SAS")
+        self.assertTrue(body["config"]["enabled_methods"]["visa"])
+        self.assertTrue(body["config"]["enabled_methods"]["pse"])
+        self.assertTrue(body["config"]["enabled_methods"]["daviplata"])

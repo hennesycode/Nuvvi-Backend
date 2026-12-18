@@ -208,3 +208,56 @@ class SubscriptionCertificateCharge(models.Model):
         constraints = [
             models.UniqueConstraint(fields=["tenant", "period_start"], condition=Q(status__in=["proposed", "pending_payment", "paid"]), name="billing_one_certificate_charge_per_nit_cycle"),
         ]
+
+
+WOMPI_DEFAULT_METHODS = {
+    "visa": False,
+    "mastercard": False,
+    "amex": False,
+    "bancolombia_button": False,
+    "qr_code": False,
+    "nequi": False,
+    "bnpl": False,
+    "corresponsales": False,
+    "pse": False,
+    "daviplata": False,
+    "supay": False,
+}
+
+
+class WompiGatewayConfig(models.Model):
+    class Environment(models.TextChoices):
+        SANDBOX = "sandbox", "Sandbox (Pruebas)"
+        PRODUCTION = "production", "Producción"
+
+    singleton_key = models.CharField(max_length=24, unique=True, default="wompi")
+    environment = models.CharField(max_length=16, choices=Environment.choices, default=Environment.SANDBOX)
+    is_enabled = models.BooleanField(default=False)
+    public_key = models.CharField(max_length=160, blank=True, default="")
+    encrypted_private_key = models.TextField(blank=True, default="")
+    encrypted_events_secret = models.TextField(blank=True, default="")
+    encrypted_integrity_secret = models.TextField(blank=True, default="")
+    enabled_methods = models.JSONField(default=dict, blank=True)
+    plan_accepted_methods = models.JSONField(default=list, blank=True)
+    merchant_name = models.CharField(max_length=180, blank=True, default="")
+    last_tested_at = models.DateTimeField(null=True, blank=True)
+    last_test_ok = models.BooleanField(default=False)
+    last_test_message = models.CharField(max_length=300, blank=True, default="")
+    updated_by = models.ForeignKey(
+        "accounts.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "billing_wompi_gateway_config"
+
+    def normalized_methods(self) -> dict[str, bool]:
+        base = dict(WOMPI_DEFAULT_METHODS)
+        for key in base:
+            if isinstance(self.enabled_methods, dict) and key in self.enabled_methods:
+                base[key] = bool(self.enabled_methods[key])
+        return base
+
+    def __str__(self):
+        return f"Wompi ({self.environment})"

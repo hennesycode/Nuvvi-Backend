@@ -5,6 +5,7 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 from apps.billing.views import BillingAlertViewSet, DigitalCertificateViewSet, DocumentConsumptionRuleViewSet, DocumentRechargePackageViewSet, DocumentUsageRecordViewSet, ProviderCapacityPoolViewSet, SubscriptionModuleBalanceViewSet
+from apps.billing.wompi_views import WompiConfigView, WompiTestConnectionView, WompiToggleMethodView
 from apps.invoicing.views_contingency import MatiasWebhookView
 
 billing_router = DefaultRouter()
@@ -38,6 +39,9 @@ urlpatterns = [
     path("api/v1/", include("apps.api_keys.v1_urls")),
     path("api/webhooks/matias/", MatiasWebhookView.as_view(), name="matias-webhook"),
     path("api/webhooks/matias/<uuid:subscription_id>/", MatiasWebhookView.as_view(), name="matias-webhook-scoped"),
+    path("api/billing/wompi-config/", WompiConfigView.as_view(), name="wompi-config"),
+    path("api/billing/wompi-config/toggle-method/", WompiToggleMethodView.as_view(), name="wompi-toggle-method"),
+    path("api/billing/wompi-config/test/", WompiTestConnectionView.as_view(), name="wompi-test"),
     path("api/", include(billing_router.urls)),
     path("api/schema/", SpectacularAPIView.as_view(), name="schema"),
     path("api/docs/", SpectacularSwaggerView.as_view(url_name="schema"), name="swagger-ui"),
