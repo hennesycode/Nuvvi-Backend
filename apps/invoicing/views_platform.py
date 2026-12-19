@@ -333,3 +333,136 @@ class PlatformServiceInvoiceDetailView(APIView):
         serializer.is_valid(raise_exception=True)
         updated = _save_service_invoice(serializer.validated_data, company=invoice.company, actor=request.user, instance=invoice)
         return Response(SalesInvoiceSerializer(updated).data)
+
+
+class PlatformInvoiceCatalogView(APIView):
+    """Catálogo unificado para /admin/facturacion/nueva: clientes, planes, combos y catálogos DIAN."""
+    permission_classes = [IsPlatformSuperadmin]
+
+    def get(self, request):
+        from apps.companies.serializers import fetch_catalogs
+        from apps.plans.models import Plan, PlanBundle
+
+        env = resolve_platform_environment(request.query_params.get("environment"))
+        platform_company, _ = get_or_init_platform_issuer(env, actor=request.user)
+
+        # 1. Clientes: empresas registradas en NUVVI + clientes facturados previamente por NUVVI
+        seen_dnis: set[str] = set()
+        clients: list[dict] = []
+
+        company_rows = (
+            Company.objects.filter(environment=env, is_platform_issuer=False, archived_at__isnull=True)
+            .order_by("legal_name")[:200]
+        )
+        for c in company_rows:
+            dni = "".join(ch for ch in str(c.nit or "") if ch.isdigit())
+            if dni:
+                seen_dnis.add(dni)
+            clients.append(
+                {
+                    "key": f"company:{c.id}",
+                    "source": "nuvvi_client",
+                    "company_name": c.legal_name,
+                    "dni": dni or c.nit,
+                    "verification_digit": c.verification_digit or "",
+                    "email": c.email or "",
+                    "mobile": c.mobile or c.phone or "",
+                    "address": c.address or "",
+                    "identity_document_id": c.identity_document_id or "",
+                    "identity_document_code": c.identity_document_code or "NIT",
+                    "type_organization_id": 1 if "jur" in (c.organization_type_name or "").lower() or (c.organization_type_code or "") == "1" else 2,
+                    "tax_regime_id": c.accounting_regime_id or "2",
+                    "tax_level_id": c.fiscal_regime_id or "5",
+                    "country_id": c.country_id or "45",
+                    "department_id": c.department_id or "",
+                    "city_id": c.city_id or "",
+                }
+            )
+
+        past_invoices = (
+            SalesInvoice.objects.filter(company=platform_company)
+            .order_by("-created_at")[:200]
+        )
+        for inv in past_invoices:
+            dni = "".join(ch for ch in str(inv.customer_dni or "") if ch.isdigit())
+            if not dni or dni in seen_dnis:
+                continue
+            seen_dnis.add(dni)
+            snap = inv.customer_snapshot or {}
+            clients.append(
+                {
+                    "key": f"past:{dni}",
+                    "source": "previous_invoice",
+                    "company_name": inv.customer_name,
+                    "dni": dni,
+                    "verification_digit": str(snap.get("verification_digit") or ""),
+                    "email": str(snap.get("email") or ""),
+                    "mobile": str(snap.get("mobile") or ""),
+                    "address": str(snap.get("address") or ""),
+                    "identity_document_id": str(snap.get("identity_document_id") or ""),
+                    "identity_document_code": str(snap.get("identity_document_code") or "NIT"),
+                    "type_organization_id": int(snap.get("type_organization_id") or 1),
+                    "tax_regime_id": str(snap.get("tax_regime_id") or "2"),
+                    "tax_level_id": str(snap.get("tax_level_id") or "5"),
+                    "country_id": str(snap.get("country_id") or "45"),
+                    "department_id": str(snap.get("department_id") or ""),
+                    "city_id": str(snap.get("city_id") or ""),
+                }
+            )
+
+        # 2. Planes y combos activos (como si fueran productos para facturar rápido)
+        plans: list[dict] = []
+        for p in Plan.objects.filter(is_active=True).order_by("display_order", "name"):
+            plans.append(
+                {
+                    "id": p.id,
+                    "code": p.code,
+                    "name": p.name,
+                    "plan_type": p.plan_type,
+                    "short_description": p.short_description or "",
+                    "monthly_price": str(p.monthly_price) if p.monthly_price is not None else None,
+                    "yearly_price": str(p.yearly_price) if p.yearly_price is not None else None,
+                    "max_documents_per_month": p.max_documents_per_month,
+                    "max_employees": p.max_employees,
+                    "quote_only": bool(p.quote_only),
+                }
+            )
+
+        bundles: list[dict] = []
+        for b in (
+            PlanBundle.objects.select_related("billing_plan", "payroll_plan")
+            .filter(is_active=True)
+            .order_by("display_order", "name")
+        ):
+            monthly = getattr(b, "monthly_price", None)
+            yearly = getattr(b, "yearly_price", None)
+            bundles.append(
+                {
+                    "id": b.id,
+                    "slug": b.slug,
+                    "name": b.name,
+                    "short_description": b.short_description or "",
+                    "billing_plan_name": b.billing_plan.name if b.billing_plan_id else "",
+                    "payroll_plan_name": b.payroll_plan.name if b.payroll_plan_id else "",
+                    "discount_percent": str(b.discount_percent or "0"),
+                    "monthly_price": str(monthly) if monthly is not None else None,
+                    "yearly_price": str(yearly) if yearly is not None else None,
+                    "quote_only": bool(b.quote_only),
+                }
+            )
+
+        try:
+            catalogs = fetch_catalogs(env)
+        except Exception:
+            catalogs = {}
+
+        return Response(
+            {
+                "environment": env,
+                "issuer": serialize_platform_issuer(platform_company),
+                "clients": clients,
+                "plans": plans,
+                "bundles": bundles,
+                "catalogs": catalogs,
+            }
+        )

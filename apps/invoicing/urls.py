@@ -62,6 +62,7 @@ from .views_contingency import (
     PaperContingencyRegularizeView,
 )
 from .views_platform import (
+    PlatformInvoiceCatalogView,
     PlatformIssuerSyncView,
     PlatformIssuerView,
     PlatformServiceInvoiceDetailView,
@@ -127,6 +128,7 @@ urlpatterns = [
     path("admin/review-requests/<uuid:pk>/action/", AdminFiscalReviewActionView.as_view(), name="admin-review-request-action"),
     path("platform/issuer/", PlatformIssuerView.as_view(), name="platform-issuer"),
     path("platform/issuer/sync/", PlatformIssuerSyncView.as_view(), name="platform-issuer-sync"),
+    path("platform/invoice-catalog/", PlatformInvoiceCatalogView.as_view(), name="platform-invoice-catalog"),
     path("platform/service-invoices/", PlatformServiceInvoiceView.as_view(), name="platform-service-invoices"),
     path("platform/service-invoices/<uuid:invoice_id>/", PlatformServiceInvoiceDetailView.as_view(), name="platform-service-invoices-detail"),
 ] + router.urls

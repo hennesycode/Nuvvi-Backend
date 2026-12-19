@@ -199,3 +199,56 @@ class PlatformIssuerTests(APITestCase):
         self.assertEqual(inv1.tax_total, Decimal("0.00"))  # never invents IVA 19% for regime 49
         self.assertEqual(inv1.total, Decimal("39900.00"))
         self.assertTrue(inv1.customer_snapshot["skip_inventory_deduction"])
+
+    def test_invoice_catalog_returns_clients_plans_and_bundles_for_superadmin_only(self):
+        from apps.plans.models import Plan, PlanBundle
+
+        billing_plan = Plan.objects.create(
+            code="cat-negocio",
+            name="NUVVI Negocio",
+            plan_type="invoicing",
+            monthly_price=Decimal("39900.00"),
+            yearly_price=Decimal("359000.00"),
+            is_active=True,
+        )
+        payroll_plan = Plan.objects.create(
+            code="cat-nomina",
+            name="Nómina Inicial",
+            plan_type="payroll",
+            monthly_price=Decimal("9900.00"),
+            yearly_price=Decimal("99000.00"),
+            is_active=True,
+        )
+        PlanBundle.objects.create(
+            slug="cat-combo",
+            name="Comercial",
+            billing_plan=billing_plan,
+            payroll_plan=payroll_plan,
+            discount_percent=5,
+            is_active=True,
+        )
+        Company.objects.create(
+            environment="sandbox",
+            legal_name="Cliente Real SAS",
+            nit="900777888",
+            email="real@cliente.co",
+            owner_first_name="Ana",
+            owner_last_name="Diaz",
+            country_id="45",
+            city_id="149",
+            address="Calle 1",
+            mobile="3001234567",
+        )
+
+        # Non-superadmin blocked
+        self.client.force_authenticate(user=self.staff_user)
+        forbidden = self.client.get("/api/invoicing/platform/invoice-catalog/")
+        self.assertEqual(forbidden.status_code, 403)
+
+        # Superadmin gets clients + plans + bundles
+        self.client.force_authenticate(user=self.superadmin)
+        res = self.client.get("/api/invoicing/platform/invoice-catalog/", {"environment": "sandbox"})
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(any(c["company_name"] == "Cliente Real SAS" for c in res.data["clients"]))
+        self.assertTrue(any(p["name"] == "NUVVI Negocio" for p in res.data["plans"]))
+        self.assertTrue(any(b["name"] == "Comercial" for b in res.data["bundles"]))
