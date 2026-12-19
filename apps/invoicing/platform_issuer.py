@@ -156,6 +156,71 @@ def _str_code(value) -> str:
     return str(value or "").strip()
 
 
+def _find_catalog_item(items: list, item_id: str) -> dict | None:
+    if not item_id or not isinstance(items, list):
+        return None
+    target = str(item_id).strip()
+    for row in items:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("id") or "").strip() == target:
+            return row
+    return None
+
+
+def _item_label(item: dict | None) -> str:
+    if not isinstance(item, dict):
+        return ""
+    return str(
+        item.get("name")
+        or item.get("description")
+        or item.get("document_name")
+        or item.get("type_organization")
+        or item.get("regime")
+        or ""
+    ).strip()
+
+
+def _item_code(item: dict | None) -> str:
+    if not isinstance(item, dict):
+        return ""
+    return str(item.get("code") or item.get("abbreviation") or "").strip()
+
+
+def apply_catalog_labels_from_ids(company: Company, env: str, updates: list[str] | None = None) -> list[str]:
+    """Enriquece IDs numéricos de MATIAS con sus códigos y nombres oficiales del catálogo sincronizado."""
+    from apps.companies.serializers import fetch_catalogs
+
+    changed = updates if updates is not None else []
+    try:
+        catalogs = fetch_catalogs(env)
+    except Exception:
+        return changed
+
+    mappings = (
+        ("identity_document_id", "identity_document_code", "identity_document_name", catalogs.get("identity_documents") or []),
+        ("organization_type_id", "organization_type_code", "organization_type_name", catalogs.get("organization_types") or []),
+        ("accounting_regime_id", "accounting_regime_code", "accounting_regime_name", catalogs.get("accounting_regimes") or []),
+        ("fiscal_regime_id", "fiscal_regime_code", "fiscal_regime_name", catalogs.get("fiscal_regimes") or []),
+    )
+    for id_field, code_field, name_field, rows in mappings:
+        raw_id = getattr(company, id_field, "")
+        match = _find_catalog_item(rows, raw_id)
+        if not match:
+            continue
+        code = _item_code(match)
+        name = _item_label(match)
+        if code and getattr(company, code_field) != code:
+            setattr(company, code_field, code)
+            if code_field not in changed:
+                changed.append(code_field)
+        if name and getattr(company, name_field) != name:
+            setattr(company, name_field, name)
+            if name_field not in changed:
+                changed.append(name_field)
+    return changed
+
+
 def sync_platform_issuer_from_matias(environment: str | None = None, *, actor=None) -> dict:
     """Sincroniza los datos fiscales de la cuenta principal Casa de Software desde MATIAS (sin client_uuid)."""
     env = resolve_platform_environment(environment)
@@ -260,6 +325,9 @@ def sync_platform_issuer_from_matias(environment: str | None = None, *, actor=No
     apply("country_id", _str_id(payload.get("country_id") or payload.get("country")))
     apply("department_id", _str_id(payload.get("department_id") or payload.get("department")))
     apply("city_id", _str_id(payload.get("city_id") or payload.get("municipality_id") or payload.get("city")))
+
+    # Cross-reference numeric IDs returned by GET /company against synced MATIAS catalogs
+    apply_catalog_labels_from_ids(company, env, updates)
 
     if updates:
         updates.append("updated_at")

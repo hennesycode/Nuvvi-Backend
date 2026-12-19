@@ -29,6 +29,7 @@ from apps.companies.models import Company
 from .models import SalesInvoice, SalesInvoiceLine, SalesInvoiceLineTax, SalesInvoicePayment
 from .money import MoneyError, compute_document
 from .platform_issuer import (
+    apply_catalog_labels_from_ids,
     get_or_init_platform_issuer,
     get_platform_pool_summary,
     resolve_platform_environment,
@@ -54,13 +55,20 @@ class PlatformIssuerUpdateSerializer(serializers.Serializer):
     email = serializers.EmailField(required=False)
     owner_first_name = serializers.CharField(max_length=120, required=False, allow_blank=True)
     owner_last_name = serializers.CharField(max_length=120, required=False, allow_blank=True)
+    identity_document_id = serializers.CharField(max_length=50, required=False, allow_blank=True)
     identity_document_code = serializers.CharField(max_length=20, required=False, allow_blank=True)
     identity_document_name = serializers.CharField(max_length=120, required=False, allow_blank=True)
+    organization_type_id = serializers.CharField(max_length=50, required=False, allow_blank=True)
     organization_type_name = serializers.CharField(max_length=120, required=False, allow_blank=True)
+    accounting_regime_id = serializers.CharField(max_length=50, required=False, allow_blank=True)
     accounting_regime_code = serializers.CharField(max_length=20, required=False, allow_blank=True)
     accounting_regime_name = serializers.CharField(max_length=160, required=False, allow_blank=True)
+    fiscal_regime_id = serializers.CharField(max_length=50, required=False, allow_blank=True)
     fiscal_regime_code = serializers.CharField(max_length=20, required=False, allow_blank=True)
     fiscal_regime_name = serializers.CharField(max_length=160, required=False, allow_blank=True)
+    country_id = serializers.CharField(max_length=50, required=False, allow_blank=True)
+    department_id = serializers.CharField(max_length=50, required=False, allow_blank=True)
+    city_id = serializers.CharField(max_length=50, required=False, allow_blank=True)
     address = serializers.CharField(max_length=255, required=False, allow_blank=True)
     mobile = serializers.CharField(max_length=50, required=False, allow_blank=True)
     phone = serializers.CharField(max_length=50, required=False, allow_blank=True)
@@ -274,9 +282,12 @@ class PlatformIssuerView(APIView):
                 setattr(company, field, value)
                 updates.append(field)
 
+        # Automatically resolve official MATIAS catalog code & name for any updated ID
+        apply_catalog_labels_from_ids(company, env, updates)
+
         if updates:
             updates.append("updated_at")
-            company.save(update_fields=updates)
+            company.save(update_fields=list(dict.fromkeys(updates)))
             write_audit_log(
                 request=request,
                 actor=request.user,
