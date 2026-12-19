@@ -6,6 +6,14 @@ from rest_framework.routers import DefaultRouter
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 from apps.billing.views import BillingAlertViewSet, DigitalCertificateViewSet, DocumentConsumptionRuleViewSet, DocumentRechargePackageViewSet, DocumentUsageRecordViewSet, ProviderCapacityPoolViewSet, SubscriptionModuleBalanceViewSet
 from apps.billing.wompi_views import WompiConfigView, WompiTestConnectionView, WompiToggleMethodView
+from apps.billing.wompi_checkout import (
+    PublicCheckoutChargeView,
+    PublicCheckoutOrderCreateView,
+    PublicCheckoutOrderStatusView,
+    PublicWompiMethodsView,
+    PublicWompiPseBanksView,
+    WompiWebhookView,
+)
 from apps.invoicing.views_contingency import MatiasWebhookView
 
 billing_router = DefaultRouter()
@@ -24,6 +32,7 @@ urlpatterns = [
     path("api/", include("apps.tenants.urls")),
     path("api/", include("apps.plans.urls")),
     path("api/", include("apps.subscriptions.urls")),
+    path("api/", include("apps.leads.urls")),
     path("api/", include("apps.audit.urls")),
     path("api/", include("apps.dian.urls")),
     path("api/", include("apps.companies.urls")),
@@ -42,6 +51,12 @@ urlpatterns = [
     path("api/billing/wompi-config/", WompiConfigView.as_view(), name="wompi-config"),
     path("api/billing/wompi-config/toggle-method/", WompiToggleMethodView.as_view(), name="wompi-toggle-method"),
     path("api/billing/wompi-config/test/", WompiTestConnectionView.as_view(), name="wompi-test"),
+    path("api/public/checkout/wompi-methods/", PublicWompiMethodsView.as_view(), name="public-wompi-methods"),
+    path("api/public/checkout/pse-banks/", PublicWompiPseBanksView.as_view(), name="public-wompi-pse-banks"),
+    path("api/public/checkout/orders/", PublicCheckoutOrderCreateView.as_view(), name="public-checkout-orders"),
+    path("api/public/checkout/orders/<str:reference>/charge/", PublicCheckoutChargeView.as_view(), name="public-checkout-charge"),
+    path("api/public/checkout/orders/<str:reference>/status/", PublicCheckoutOrderStatusView.as_view(), name="public-checkout-status"),
+    path("api/webhooks/wompi/", WompiWebhookView.as_view(), name="wompi-webhook"),
     path("api/", include(billing_router.urls)),
     path("api/schema/", SpectacularAPIView.as_view(), name="schema"),
     path("api/docs/", SpectacularSwaggerView.as_view(url_name="schema"), name="swagger-ui"),

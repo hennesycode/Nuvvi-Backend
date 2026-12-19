@@ -249,7 +249,7 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             ])
             SubscriptionHistory.objects.create(subscription=obj, actor=request.user, action="renewal_planned",
                 from_status=obj.status, to_status=obj.status, details={"period_start": start.isoformat(), "period_end": end.isoformat(),
-                    "rollover_documents": rollover, "amount_due": str(subscription_period_amount(obj))})
+                    "rollover_documents": rollover, "amount_due": str(subscription_period_amount(obj, start))})
         return Response(self.get_serializer(obj).data)
 
     @action(detail=True, methods=["post"], url_path="whatsapp-reminder")
@@ -870,7 +870,8 @@ class SubscriptionPaymentViewSet(viewsets.ModelViewSet):
             end = end or subscription.planned_period_end
             if not start or not end:
                 raise ValidationError("Planifica la renovación antes de registrar su pago.")
-            expected = subscription.pending_price if subscription.pending_price is not None else subscription.price_snapshot
+            from .services import resolve_renewal_base_price
+            expected = resolve_renewal_base_price(subscription)
         else:
             start = start or subscription.current_period_start
             end = end or subscription.current_period_end

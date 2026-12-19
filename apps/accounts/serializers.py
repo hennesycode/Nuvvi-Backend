@@ -227,6 +227,10 @@ class LoginRateLimitResponseSerializer(DetailResponseSerializer):
 class PasswordSetupInfoSerializer(serializers.Serializer):
     full_name = serializers.CharField()
     email = serializers.EmailField()
+    username = serializers.CharField(required=False, allow_blank=True)
+    identification_type = serializers.CharField(required=False, allow_blank=True)
+    identification_number = serializers.CharField(required=False, allow_blank=True)
+    is_company_account = serializers.BooleanField(required=False, default=False)
 
 
 class ColombiaDepartmentSerializer(serializers.Serializer):

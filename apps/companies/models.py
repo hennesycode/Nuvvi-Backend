@@ -66,6 +66,7 @@ class Company(models.Model):
     assigned_executive = models.CharField(max_length=120, blank=True, default="")
     local_status = models.CharField(max_length=20, choices=LOCAL_STATUS_CHOICES, default=LOCAL_ACTIVE)
     onboarding_status = models.CharField(max_length=40, choices=ONBOARDING_CHOICES, default=ONBOARDING_COMPANY_REGISTERED)
+    is_platform_issuer = models.BooleanField(default=False, db_index=True)
     created_by = models.ForeignKey("accounts.User", on_delete=models.SET_NULL, related_name="companies_created", null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

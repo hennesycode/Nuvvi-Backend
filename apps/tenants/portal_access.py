@@ -56,8 +56,24 @@ def resolve_portal_company(
       ``company_id`` no se elige ninguna automáticamente (evita ambigüedad entre tenants).
     """
     user = request.user
-    companies = authorized_companies(user)
     company_id = _requested_company_id(request)
+    is_superadmin = bool(getattr(user, "is_superuser", False) or getattr(user, "admin_role", "") == "superadmin")
+
+    # Allow superadmin to operate Nuvvi's own Casa de Software issuer company directly
+    if company_id and is_superadmin:
+        try:
+            uuid.UUID(company_id)
+        except ValueError:
+            raise PermissionDenied("No tienes autorización para operar sobre esta empresa.")
+        platform_company = (
+            Company.objects.select_related("tenant")
+            .filter(pk=company_id, is_platform_issuer=True, archived_at__isnull=True)
+            .first()
+        )
+        if platform_company:
+            return platform_company, platform_company.tenant, TenantUser.Role.OWNER
+
+    companies = authorized_companies(user)
 
     if company_id:
         try:

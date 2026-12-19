@@ -556,3 +556,84 @@ class SubscriptionCommercialControlsTests(TestCase):
         self.assertEqual(del_pay.status_code, 204)
         self.assertFalse(SubscriptionPayment.objects.filter(pk=pay_id).exists())
         self.assertTrue(SubscriptionHistory.objects.filter(subscription=sub, action="payment_deleted").exists())
+
+    def test_plan_price_update_preserves_paid_period_and_applies_to_next_renewal(self):
+        from .services import schedule_auto_renewal, subscription_period_amount, expire_due_subscriptions
+
+        now = timezone.now()
+        sub = Subscription.objects.create(
+            tenant=self.tenant,
+            plan=self.plan_basic,  # 24900.00
+            status=Subscription.Status.ACTIVE,
+            billing_cycle=Subscription.BillingCycle.MONTHLY,
+            current_period_start=now - timedelta(days=5),
+            current_period_end=now + timedelta(days=25),
+            auto_renew=True,
+        )
+        sub.snapshot_current_plan()
+        sub.save()
+
+        # Pago confirmado del mes actual por $24.900
+        month1_payment = SubscriptionPayment.objects.create(
+            subscription=sub,
+            period_start=sub.current_period_start,
+            period_end=sub.current_period_end,
+            payment_kind="initial",
+            plan_name_snapshot=self.plan_basic.name,
+            amount=Decimal("24900.00"),
+            currency="COP",
+            payment_method="wompi",
+            status=SubscriptionPayment.Status.CONFIRMED,
+            provider="wompi",
+            provider_reference="REF-M1",
+            externally_verified_at=now - timedelta(days=5),
+            external_evidence={"source": "wompi"},
+            paid_at=now - timedelta(days=5),
+        )
+
+        # Actualizar tarifa del plan en catálogo: $24.900 -> $34.900
+        self.plan_basic.monthly_price = Decimal("34900.00")
+        self.plan_basic.save(update_fields=["monthly_price"])
+
+        sub.refresh_from_db()
+        month1_payment.refresh_from_db()
+        # 1) El pago ya realizado y el mes actual NO se modifican
+        self.assertEqual(month1_payment.amount, Decimal("24900.00"))
+        self.assertEqual(sub.price_snapshot, Decimal("24900.00"))
+        self.assertEqual(subscription_period_amount(sub), Decimal("24900.00"))
+
+        # 2) El siguiente mes (renovación) sí cobra la nueva tarifa ($34.900)
+        renewal_payment = schedule_auto_renewal(sub)
+        self.assertIsNotNone(renewal_payment)
+        self.assertEqual(renewal_payment.amount, Decimal("34900.00"))
+
+        # Rechaza registrar pago manual con tarifa vieja ($24.900)
+        old_pay = self.client.post(
+            "/api/subscription-payments/",
+            {"subscription": sub.pk, "amount": "24900.00", "payment_kind": "renewal", "payment_method": "manual"},
+            format="json",
+        )
+        self.assertEqual(old_pay.status_code, 400)
+
+        # Acepta verificar la renovación por la nueva tarifa ($34.900)
+        ver = self.client.post(
+            f"/api/subscription-payments/{renewal_payment.pk}/verify/",
+            {
+                "decision": "confirm",
+                "paid_at": now.isoformat(),
+                "evidence_reference": "REF-M2-34900",
+                "notes": "Pago renovación con nueva tarifa",
+            },
+            format="json",
+        )
+        self.assertEqual(ver.status_code, 200, ver.data)
+
+        # Al iniciar el nuevo periodo, la suscripción toma el snapshot actualizado ($34.900)
+        expire_due_subscriptions(now=sub.planned_period_start + timedelta(minutes=1))
+        sub.refresh_from_db()
+        month1_payment.refresh_from_db()
+        renewal_payment.refresh_from_db()
+        self.assertEqual(sub.price_snapshot, Decimal("34900.00"))
+        self.assertEqual(renewal_payment.amount, Decimal("34900.00"))
+        # Histórico intacto
+        self.assertEqual(month1_payment.amount, Decimal("24900.00"))

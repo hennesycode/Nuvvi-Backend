@@ -1,3 +1,4 @@
+import uuid
 from django.db import models
 from django.db.models import Q
 from django.utils import timezone
@@ -261,3 +262,87 @@ class WompiGatewayConfig(models.Model):
 
     def __str__(self):
         return f"Wompi ({self.environment})"
+
+
+class CheckoutOrder(models.Model):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Borrador"
+        PENDING = "pending", "Pendiente de pago"
+        APPROVED = "approved", "Aprobado"
+        DECLINED = "declined", "Rechazado"
+        VOIDED = "voided", "Anulado"
+        ERROR = "error", "Error"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    reference = models.CharField(max_length=80, unique=True, db_index=True)
+    lead = models.ForeignKey(
+        "leads.Lead",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="checkout_orders",
+    )
+    environment = models.CharField(max_length=16, default="sandbox")
+    offer_kind = models.CharField(max_length=16)  # "plan" | "bundle"
+    offer_id = models.IntegerField()
+    offer_name = models.CharField(max_length=180)
+    billing_cycle = models.CharField(max_length=16, default="monthly")  # "monthly" | "yearly"
+    currency = models.CharField(max_length=6, default="COP")
+    amount_in_cents = models.BigIntegerField()
+
+    # Payment gateway state
+    selected_method_key = models.CharField(max_length=40, blank=True, default="")
+    wompi_payment_type = models.CharField(max_length=40, blank=True, default="")
+    wompi_transaction_id = models.CharField(max_length=120, blank=True, default="", db_index=True)
+    wompi_status_raw = models.CharField(max_length=40, blank=True, default="")
+    wompi_payment_link_url = models.URLField(max_length=500, blank=True, default="")
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
+    status_message = models.CharField(max_length=300, blank=True, default="")
+
+    # Complete Colombian DIAN invoicing snapshot + optional separate account holder data
+    billing_data = models.JSONField(default=dict, blank=True)
+    account_data = models.JSONField(default=dict, blank=True)
+    wompi_response_snapshot = models.JSONField(default=dict, blank=True)
+
+    # Automatic account & subscription provisioning tracking (idempotent)
+    provisioned_user = models.ForeignKey(
+        "accounts.User",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="checkout_orders",
+    )
+    provisioned_tenant = models.ForeignKey(
+        "tenants.Tenant",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="checkout_orders",
+    )
+    provisioned_company = models.ForeignKey(
+        "companies.Company",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="checkout_orders",
+    )
+    provisioned_subscription = models.ForeignKey(
+        "subscriptions.Subscription",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="checkout_orders",
+    )
+    provisioned_at = models.DateTimeField(null=True, blank=True)
+    welcome_email_sent_at = models.DateTimeField(null=True, blank=True)
+
+    paid_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "billing_checkout_orders"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.reference} · {self.offer_name} ({self.status})"

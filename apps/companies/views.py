@@ -44,7 +44,7 @@ class CompanyListCreateView(APIView):
 
     @extend_schema(operation_id="admin_companies_list", responses=CompanySerializer(many=True))
     def get(self, request):
-        queryset = search_companies(Company.objects.filter(archived_at__isnull=True).prefetch_related("provider_links", "sync_attempts"), request.query_params)
+        queryset = search_companies(Company.objects.filter(archived_at__isnull=True, is_platform_issuer=False).prefetch_related("provider_links", "sync_attempts"), request.query_params)
         return Response(CompanySerializer(queryset, many=True, context={"environment": environment_from_request(request)}).data)
 
     @extend_schema(request=CompanyCreateSerializer, responses={201: CompanySerializer})

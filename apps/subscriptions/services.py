@@ -27,6 +27,58 @@ def add_billing_period(value, cycle, anchor_day=None):
     return date(year, month, day)
 
 
+def resolve_catalog_base_price(subscription, *, plan=None, bundle=None, cycle=None):
+    """Return the current live catalog price for a plan/bundle renewal cycle, or None if quote-only."""
+    from decimal import ROUND_HALF_UP
+
+    target_bundle = bundle if bundle is not None else subscription.bundle
+    target_plan = plan if plan is not None else (target_bundle.billing_plan if target_bundle else subscription.plan)
+    if not target_bundle and not target_plan:
+        return None
+    target_cycle = cycle or subscription.billing_cycle
+    monthly = target_bundle.monthly_price if target_bundle else target_plan.monthly_price
+    yearly = target_bundle.yearly_price if target_bundle else target_plan.yearly_price
+    multiplier = {
+        Subscription.BillingCycle.MONTHLY: 1,
+        Subscription.BillingCycle.QUARTERLY: 3,
+        Subscription.BillingCycle.SEMIANNUAL: 6,
+        Subscription.BillingCycle.YEARLY: 12,
+    }.get(target_cycle, 1)
+
+    if target_cycle == Subscription.BillingCycle.YEARLY and yearly is not None:
+        base_price = yearly
+    elif monthly is not None:
+        base_price = monthly * multiplier
+    else:
+        return None
+
+    disc = Decimal(str(subscription.discount_percent or "0"))
+    if disc > 0:
+        return (base_price * (Decimal("100") - disc) / Decimal("100")).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+    return Decimal(str(base_price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def resolve_renewal_base_price(subscription):
+    """Price for the upcoming renewal period: explicit pending_price > live catalog price > snapshot."""
+    if subscription.pending_price is not None:
+        return subscription.pending_price
+    if subscription.pending_plan_id or subscription.pending_bundle_id:
+        pending_price = resolve_catalog_base_price(
+            subscription,
+            plan=subscription.pending_plan,
+            bundle=subscription.pending_bundle,
+            cycle=subscription.pending_billing_cycle or subscription.billing_cycle,
+        )
+        if pending_price is not None:
+            return pending_price
+    live_catalog_price = resolve_catalog_base_price(subscription)
+    if live_catalog_price is not None:
+        return live_catalog_price
+    return subscription.price_snapshot
+
+
 def subscription_period_amount(subscription, period_start=None):
     period_start = period_start or subscription.current_period_start
     base_price = subscription.price_snapshot
@@ -34,9 +86,9 @@ def subscription_period_amount(subscription, period_start=None):
         period_start is not None
         and subscription.planned_period_start is not None
         and period_start == subscription.planned_period_start
-        and subscription.pending_price is not None
     ):
-        base_price = subscription.pending_price
+        # Future renewal always picks up the updated plan/bundle price (never alters current/past paid periods)
+        base_price = resolve_renewal_base_price(subscription)
     addons = sum((addon.total_price for addon in subscription.addons.filter(
         is_active=True, status=SubscriptionAddon.Status.ACTIVE,
     ) if addon.billing_cycle == subscription.billing_cycle or
@@ -132,6 +184,13 @@ def _activate_fully_paid_period(subscription, start, end, actor):
             subscription.pending_billing_cycle = ""
             subscription.pending_price = None
             subscription.pending_plan_snapshot = {}
+        else:
+            # Refresh current period snapshot to the new live catalog tariff for the new cycle
+            live_price = subscription.pending_price if subscription.pending_price is not None else resolve_catalog_base_price(subscription)
+            if live_price is not None:
+                subscription.snapshot_current_plan(agreed_price=subscription.pending_price)
+            subscription.pending_price = None
+            subscription.pending_plan_snapshot = {}
     old = subscription.status
     subscription.status = Subscription.Status.ACTIVE
     subscription.save(update_fields=[
@@ -182,7 +241,7 @@ def schedule_auto_renewal(subscription, actor=None):
             "updated_at",
         ]
     )
-    amount_due = subscription.pending_price if subscription.pending_price is not None else subscription_period_amount(subscription, start)
+    amount_due = subscription_period_amount(subscription, start)
     plan_name = (
         (subscription.pending_plan_snapshot or {}).get("name")
         or (subscription.plan_snapshot or {}).get("name")
@@ -239,9 +298,26 @@ def expire_due_subscriptions(now=None):
             subscription.current_period_start = subscription.planned_period_start
             subscription.current_period_end = subscription.planned_period_end
             subscription.planned_period_start = subscription.planned_period_end = None
+            if subscription.pending_plan_id or subscription.pending_bundle_id:
+                subscription.plan = subscription.pending_plan or subscription.pending_bundle.billing_plan
+                subscription.bundle = subscription.pending_bundle
+                subscription.billing_cycle = subscription.pending_billing_cycle or subscription.billing_cycle
+                subscription.snapshot_current_plan(agreed_price=subscription.pending_price)
+                subscription.pending_plan = subscription.pending_bundle = None
+                subscription.pending_billing_cycle = ""
+                subscription.pending_price = None
+                subscription.pending_plan_snapshot = {}
+            elif resolve_catalog_base_price(subscription) is not None or subscription.pending_price is not None:
+                subscription.snapshot_current_plan(agreed_price=subscription.pending_price)
+                subscription.pending_price = None
+                subscription.pending_plan_snapshot = {}
             subscription.status = Subscription.Status.ACTIVE
-            subscription.save(update_fields=["current_period_start", "current_period_end", "planned_period_start",
-                                             "planned_period_end", "status", "updated_at"])
+            subscription.save(update_fields=[
+                "current_period_start", "current_period_end", "planned_period_start", "planned_period_end",
+                "plan", "bundle", "billing_cycle", "plan_snapshot", "permissions_snapshot", "limits_snapshot", "price_snapshot",
+                "pending_plan", "pending_bundle", "pending_billing_cycle", "pending_price", "pending_plan_snapshot",
+                "status", "updated_at",
+            ])
             SubscriptionHistory.objects.create(subscription=subscription, action="renewal_effective",
                 from_status=Subscription.Status.ACTIVE, to_status=subscription.status,
                 details={"previous_period_start": previous_start.isoformat(),

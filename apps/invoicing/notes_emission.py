@@ -34,15 +34,18 @@ def reserve_note_quota(note: ElectronicNote):
         if locked.status in (ElectronicNote.STATUS_SENDING, ElectronicNote.STATUS_PENDING, ElectronicNote.STATUS_VALIDATED):
             raise FiscalError("La nota ya está en proceso o validada.", code="already_emitted", status_code=409)
 
-        if locked.quota_state != ElectronicNote.QUOTA_RESERVED:
-            balance = _active_balance(locked.company)
-            if not balance:
-                raise FiscalError("La empresa no tiene cupo de documentos disponible.", code="quota_missing", status_code=402)
-            if balance.consumed_documents + balance.committed_documents + 1 > balance.quota:
-                raise FiscalError("Cupo insuficiente para emitir la nota electrónica.", code="quota_exhausted", status_code=402)
-            balance.committed_documents += 1
-            balance.save(update_fields=["committed_documents", "updated_at"])
-            locked.quota_state = ElectronicNote.QUOTA_RESERVED
+        if locked.quota_state not in (ElectronicNote.QUOTA_RESERVED, "platform_unlimited"):
+            if getattr(locked.company, "is_platform_issuer", False):
+                locked.quota_state = "platform_unlimited"
+            else:
+                balance = _active_balance(locked.company)
+                if not balance:
+                    raise FiscalError("La empresa no tiene cupo de documentos disponible.", code="quota_missing", status_code=402)
+                if balance.consumed_documents + balance.committed_documents + 1 > balance.quota:
+                    raise FiscalError("Cupo insuficiente para emitir la nota electrónica.", code="quota_exhausted", status_code=402)
+                balance.committed_documents += 1
+                balance.save(update_fields=["committed_documents", "updated_at"])
+                locked.quota_state = ElectronicNote.QUOTA_RESERVED
 
         locked.status = ElectronicNote.STATUS_PREPARED
         locked.last_error = ""
@@ -65,6 +68,9 @@ def release_note_quota(note: ElectronicNote):
 
 def _consume_note_quota(note: ElectronicNote):
     if note.quota_state == ElectronicNote.QUOTA_CONSUMED:
+        return
+    if getattr(note.company, "is_platform_issuer", False) or note.quota_state == "platform_unlimited":
+        note.quota_state = ElectronicNote.QUOTA_CONSUMED
         return
     balance = _active_balance(note.company)
     if balance:

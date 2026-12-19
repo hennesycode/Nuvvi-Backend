@@ -458,6 +458,16 @@ class CompanyApplicationService:
 
         nit = normalize_nit(data["nit"])
         email = normalize_email(data["email"])
+        if nit and Company.objects.filter(
+            environment=self.connection.environment,
+            nit=nit,
+            is_platform_issuer=True,
+            archived_at__isnull=True,
+        ).exists():
+            raise CompanyValidationError(
+                "No puedes registrar el NIT titular de la Casa de Software como cliente/subcuenta de sí misma. "
+                "Este emisor factura desde la cuenta principal en /admin/facturacion sin client_uuid."
+            )
         if Company.objects.filter(environment=self.connection.environment, nit=nit, archived_at__isnull=True).exists():
             raise CompanyValidationError("Ya existe una empresa activa con este NIT.")
         if Company.objects.filter(environment=self.connection.environment, email=email, archived_at__isnull=True).exists():
@@ -633,6 +643,16 @@ class CompanyApplicationService:
         self.ensure_ready()
         nit = normalize_nit(data["nit"])
         email = normalize_email(data["email"])
+        if nit and Company.objects.filter(
+            environment=self.connection.environment,
+            nit=nit,
+            is_platform_issuer=True,
+            archived_at__isnull=True,
+        ).exists():
+            raise CompanyValidationError(
+                "No puedes registrar el NIT titular de la Casa de Software como cliente/subcuenta de sí misma. "
+                "Este emisor factura desde la cuenta principal en /admin/facturacion sin client_uuid."
+            )
         previous_attempt = CompanySyncAttempt.objects.filter(
             request_identifier=request_id, operation="CREATE", company__isnull=False
         ).select_related("company").first()

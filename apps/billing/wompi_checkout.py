@@ -1,0 +1,881 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any
+
+from django.conf import settings
+from django.core.cache import cache
+from django.db import transaction
+from django.utils import timezone
+from rest_framework import permissions, status
+from rest_framework.response import Response
+from rest_framework.throttling import AnonRateThrottle
+from rest_framework.views import APIView
+
+from apps.companies.services import calculate_nit_verification_digit
+from apps.dian.matias_service import decrypt_secret
+from apps.leads.models import Lead, LeadActivity
+from apps.plans.models import Plan, PlanBundle
+
+from .models import CheckoutOrder, WompiGatewayConfig
+from .wompi_provisioning import provision_customer_account_for_order, resolve_account_holder
+from .wompi_views import WOMPI_METHODS_CATALOG
+
+
+class CheckoutThrottle(AnonRateThrottle):
+    rate = "60/hour"
+
+
+DIAN_DOCUMENT_TYPES = {"NIT", "CC", "CE", "PP", "TI", "DIE"}
+DIAN_TAX_REGIMES = {
+    "no_responsable_iva",
+    "responsable_iva",
+    "regimen_simple",
+    "gran_contribuyente",
+    "autorretenedor",
+}
+
+WOMPI_WEB_CHECKOUT_URL = "https://checkout.wompi.co/p/"
+
+
+def _wompi_api_base(env: str) -> str:
+    return (
+        "https://sandbox.wompi.co/v1"
+        if env == WompiGatewayConfig.Environment.SANDBOX
+        else "https://production.wompi.co/v1"
+    )
+
+
+def _safe_decrypt(encrypted: str) -> str:
+    if not encrypted:
+        return ""
+    try:
+        return decrypt_secret(encrypted) or ""
+    except Exception:
+        return ""
+
+
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    bearer_token: str = "",
+    timeout: int = 12,
+) -> tuple[int, dict[str, Any]]:
+    headers = {"Accept": "application/json"}
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except Exception:
+            parsed = {"error": {"reason": raw[:300]}}
+        return exc.code, parsed
+
+
+def _to_cents(value: Decimal | str | None) -> int:
+    if value is None or value == "":
+        return 0
+    dec = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return int(dec * 100)
+
+
+def compute_wompi_integrity_signature(
+    reference: str,
+    amount_in_cents: int,
+    currency: str,
+    integrity_secret: str,
+) -> str:
+    raw = f"{reference}{amount_in_cents}{currency}{integrity_secret}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def verify_wompi_event_checksum(payload: dict[str, Any], events_secret: str, header_checksum: str = "") -> bool:
+    if not events_secret:
+        return False
+    signature = payload.get("signature") or {}
+    expected_checksum = str(header_checksum or signature.get("checksum") or "").strip().lower()
+    properties = signature.get("properties") or []
+    timestamp = payload.get("timestamp")
+    data = payload.get("data") or {}
+    if not expected_checksum or not isinstance(properties, list) or timestamp is None:
+        return False
+
+    parts: list[str] = []
+    for prop in properties:
+        node: Any = data
+        for segment in str(prop).split("."):
+            if isinstance(node, dict):
+                node = node.get(segment)
+            else:
+                node = None
+                break
+        if node is None:
+            return False
+        parts.append(str(node))
+
+    parts.append(str(timestamp))
+    parts.append(events_secret)
+    computed = hashlib.sha256("".join(parts).encode("utf-8")).hexdigest().lower()
+    return hmac.compare_digest(computed, expected_checksum)
+
+
+def _fetch_merchant_acceptance(cfg: WompiGatewayConfig) -> dict[str, Any]:
+    if not cfg.public_key:
+        return {}
+    cache_key = f"wompi_merchant_acceptance_{cfg.environment}_{cfg.public_key[:16]}"
+    cached = cache.get(cache_key)
+    if cached:
+        return cached
+    url = f"{_wompi_api_base(cfg.environment)}/merchants/{urllib.parse.quote(cfg.public_key)}"
+    code, body = _http_json(url, method="GET", timeout=8)
+    if code == 200:
+        data = body.get("data") or {}
+        result = {
+            "merchant_name": str(data.get("name") or cfg.merchant_name or ""),
+            "presigned_acceptance": data.get("presigned_acceptance") or {},
+            "presigned_personal_data_auth": data.get("presigned_personal_data_auth") or {},
+            "accepted_payment_methods": [str(x) for x in (data.get("accepted_payment_methods") or [])],
+        }
+        cache.set(cache_key, result, timeout=300)
+        return result
+    return {}
+
+
+def _resolve_offer(offer_kind: str, offer_id: int, billing_cycle: str) -> dict[str, Any] | None:
+    if billing_cycle not in ("monthly", "yearly"):
+        return None
+    if offer_kind == "bundle":
+        bundle = (
+            PlanBundle.objects.select_related("billing_plan", "payroll_plan")
+            .filter(pk=offer_id, is_active=True)
+            .first()
+        )
+        if not bundle or bundle.quote_only:
+            return None
+        price = bundle.monthly_price if billing_cycle == "monthly" else bundle.yearly_price
+        cents = _to_cents(price)
+        if cents <= 0:
+            return None
+        return {
+            "kind": "bundle",
+            "id": bundle.id,
+            "name": f"Combo {bundle.name}",
+            "amount_in_cents": cents,
+            "price": str(price),
+        }
+
+    plan = Plan.objects.filter(
+        pk=offer_id,
+        is_active=True,
+        catalog_status=Plan.CatalogStatus.PUBLISHED,
+    ).first()
+    if not plan or plan.quote_only:
+        return None
+    price = plan.monthly_price if billing_cycle == "monthly" else plan.yearly_price
+    cents = _to_cents(price)
+    if cents <= 0:
+        return None
+    return {
+        "kind": "plan",
+        "id": plan.id,
+        "name": plan.name,
+        "amount_in_cents": cents,
+        "price": str(price),
+    }
+
+
+def _validate_billing_data(raw: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(raw, dict):
+        return None, "Datos de facturación inválidos."
+
+    person_type = str(raw.get("person_type") or "").strip()
+    if person_type not in ("juridica", "natural"):
+        return None, "Selecciona si eres persona jurídica o persona natural."
+
+    doc_type = str(raw.get("document_type") or "").strip().upper()
+    if doc_type not in DIAN_DOCUMENT_TYPES:
+        return None, "Tipo de documento inválido para facturación DIAN."
+
+    doc_number = "".join(ch for ch in str(raw.get("document_number") or "") if ch.isdigit())
+    if not doc_number or len(doc_number) < 5 or len(doc_number) > 15:
+        return None, "Número de documento inválido (solo dígitos, sin puntos ni comas)."
+
+    dv = calculate_nit_verification_digit(doc_number) if doc_type == "NIT" else ""
+
+    legal_name = str(raw.get("legal_name") or "").strip()
+    if len(legal_name) < 2:
+        return None, "Ingresa la razón social o nombre completo para facturación."
+
+    email = str(raw.get("email") or "").strip().lower()
+    if "@" not in email or "." not in email.split("@")[-1]:
+        return None, "Ingresa un correo válido para envío de factura electrónica."
+
+    phone = "".join(ch for ch in str(raw.get("phone") or "") if ch.isdigit())
+    if len(phone) < 10:
+        return None, "Ingresa un número celular válido de 10 dígitos."
+
+    department = str(raw.get("department") or "").strip()
+    city = str(raw.get("city") or "").strip()
+    address = str(raw.get("address") or "").strip()
+    if not department or not city or len(address) < 5:
+        return None, "Completa departamento, ciudad y dirección fiscal."
+
+    tax_regime = str(raw.get("tax_regime") or "no_responsable_iva").strip()
+    if tax_regime not in DIAN_TAX_REGIMES:
+        return None, "Selecciona una responsabilidad fiscal válida."
+
+    return (
+        {
+            "person_type": person_type,
+            "document_type": doc_type,
+            "document_number": doc_number,
+            "verification_digit": dv,
+            "legal_name": legal_name[:200],
+            "email": email[:160],
+            "phone": phone[-10:],
+            "department": department[:100],
+            "city": city[:100],
+            "address": address[:220],
+            "tax_regime": tax_regime,
+            "fiscal_responsibilities": str(raw.get("fiscal_responsibilities") or "R-99-PN")[:60],
+        },
+        None,
+    )
+
+
+def _validate_account_data(raw: Any, billing_data: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(raw, dict) or bool(raw.get("same_as_billing", True)):
+        return {
+            "same_as_billing": True,
+            "document_type": billing_data["document_type"],
+            "document_number": billing_data["document_number"],
+            "email": billing_data["email"],
+            "phone": billing_data["phone"],
+        }, None
+
+    first_name = str(raw.get("first_name") or "").strip()
+    last_name = str(raw.get("last_name") or "").strip()
+    if len(first_name) < 2 or len(last_name) < 2:
+        return None, "Completa nombres y apellidos para crear tu cuenta de acceso."
+
+    doc_type = str(raw.get("document_type") or "CC").strip().upper()
+    if doc_type not in DIAN_DOCUMENT_TYPES:
+        return None, "Selecciona un tipo de documento válido para tu cuenta."
+
+    doc_number = "".join(ch for ch in str(raw.get("document_number") or "") if ch.isdigit())
+    if len(doc_number) < 5 or len(doc_number) > 15:
+        return None, "Ingresa un número de documento válido para tu cuenta (solo dígitos)."
+
+    email = str(raw.get("email") or "").strip().lower()
+    if "@" not in email or "." not in email.split("@")[-1]:
+        return None, "Ingresa un correo electrónico válido para recibir tus credenciales de acceso."
+
+    phone = "".join(ch for ch in str(raw.get("phone") or billing_data.get("phone") or "") if ch.isdigit())
+    if len(phone) < 10:
+        return None, "Ingresa un número celular válido de 10 dígitos para tu cuenta."
+
+    return {
+        "same_as_billing": False,
+        "first_name": first_name[:120],
+        "last_name": last_name[:120],
+        "document_type": doc_type,
+        "document_number": doc_number[:30],
+        "email": email[:160],
+        "phone": phone[-10:],
+    }, None
+
+
+def _map_wompi_status(raw_status: str) -> str:
+    s = str(raw_status or "").upper()
+    if s == "APPROVED":
+        return CheckoutOrder.Status.APPROVED
+    if s == "DECLINED":
+        return CheckoutOrder.Status.DECLINED
+    if s == "VOIDED":
+        return CheckoutOrder.Status.VOIDED
+    if s == "ERROR":
+        return CheckoutOrder.Status.ERROR
+    return CheckoutOrder.Status.PENDING
+
+
+def _sync_order_status(order: CheckoutOrder, tx_data: dict[str, Any]) -> CheckoutOrder:
+    raw_status = str(tx_data.get("status") or "").upper()
+    mapped = _map_wompi_status(raw_status)
+    old_status = order.status
+
+    order.wompi_transaction_id = str(tx_data.get("id") or order.wompi_transaction_id)[:120]
+    order.wompi_status_raw = raw_status[:40]
+    order.status = mapped
+    order.status_message = str(tx_data.get("status_message") or "")[:300]
+    order.wompi_response_snapshot = {
+        "id": tx_data.get("id"),
+        "status": raw_status,
+        "payment_method_type": tx_data.get("payment_method_type"),
+        "finalized_at": tx_data.get("finalized_at"),
+    }
+    if mapped == CheckoutOrder.Status.APPROVED and not order.paid_at:
+        order.paid_at = timezone.now()
+    order.save()
+
+    if order.lead_id and mapped == CheckoutOrder.Status.APPROVED and old_status != CheckoutOrder.Status.APPROVED:
+        lead = order.lead
+        if lead:
+            lead.funnel_stage = Lead.FunnelStage.COMPLETED
+            lead.status = Lead.Status.CONVERTED
+            lead.last_activity_at = timezone.now()
+            lead.save(update_fields=["funnel_stage", "status", "last_activity_at", "updated_at"])
+            LeadActivity.objects.create(
+                lead=lead,
+                activity_type=LeadActivity.ActivityType.STATUS_CHANGED,
+                description=f"Pago aprobado en Wompi ({order.reference} · {order.offer_name}).",
+                metadata={"reference": order.reference, "wompi_tx": order.wompi_transaction_id},
+            )
+    if mapped == CheckoutOrder.Status.APPROVED:
+        provision_customer_account_for_order(order.id)
+        order.refresh_from_db()
+    return order
+
+
+def _build_web_checkout_url(
+    cfg: WompiGatewayConfig,
+    order: CheckoutOrder,
+    integrity_secret: str,
+    redirect_url: str,
+) -> str:
+    params: dict[str, str] = {
+        "public-key": cfg.public_key,
+        "currency": order.currency,
+        "amount-in-cents": str(order.amount_in_cents),
+        "reference": order.reference,
+        "redirect-url": redirect_url,
+    }
+    if integrity_secret:
+        params["signature:integrity"] = compute_wompi_integrity_signature(
+            order.reference, order.amount_in_cents, order.currency, integrity_secret
+        )
+    billing = order.billing_data or {}
+    if billing.get("email"):
+        params["customer-data:email"] = str(billing["email"])
+    if billing.get("legal_name"):
+        params["customer-data:full-name"] = str(billing["legal_name"])
+    if billing.get("phone"):
+        params["customer-data:phone-number"] = str(billing["phone"])
+        params["customer-data:phone-number-prefix"] = "+57"
+    if billing.get("document_number"):
+        params["customer-data:legal-id"] = str(billing["document_number"])
+        params["customer-data:legal-id-type"] = str(billing.get("document_type") or "CC")
+    return f"{WOMPI_WEB_CHECKOUT_URL}?{urllib.parse.urlencode(params)}"
+
+
+def _serialize_public_order(order: CheckoutOrder) -> dict[str, Any]:
+    billing = order.billing_data or {}
+    holder = resolve_account_holder(order)
+    username = (
+        order.provisioned_user.username
+        if order.provisioned_user_id and order.provisioned_user
+        else holder.get("document_number", "")
+    )
+    method_meta = next((m for m in WOMPI_METHODS_CATALOG if m["key"] == order.selected_method_key), None)
+    return {
+        "id": str(order.id),
+        "reference": order.reference,
+        "environment": order.environment,
+        "offer_kind": order.offer_kind,
+        "offer_id": order.offer_id,
+        "offer_name": order.offer_name,
+        "billing_cycle": order.billing_cycle,
+        "currency": order.currency,
+        "amount_in_cents": order.amount_in_cents,
+        "amount_cop": order.amount_in_cents // 100,
+        "selected_method_key": order.selected_method_key,
+        "selected_method_label": method_meta["label"] if method_meta else (order.wompi_payment_type or "Wompi"),
+        "wompi_payment_type": order.wompi_payment_type,
+        "wompi_transaction_id": order.wompi_transaction_id,
+        "status": order.status,
+        "wompi_status_raw": order.wompi_status_raw,
+        "status_message": order.status_message,
+        "payment_url": order.wompi_payment_link_url,
+        "paid_at": order.paid_at,
+        "created_at": order.created_at,
+        "welcome_email_sent": bool(order.welcome_email_sent_at),
+        "billing_summary": {
+            "person_type": billing.get("person_type", ""),
+            "document_type": billing.get("document_type", ""),
+            "document_number": billing.get("document_number", ""),
+            "verification_digit": billing.get("verification_digit", ""),
+            "legal_name": billing.get("legal_name", ""),
+            "email": billing.get("email", ""),
+            "department": billing.get("department", ""),
+            "city": billing.get("city", ""),
+            "address": billing.get("address", ""),
+            "tax_regime": billing.get("tax_regime", ""),
+        },
+        "account_summary": {
+            "same_as_billing": bool((order.account_data or {}).get("same_as_billing", True)),
+            "full_name": holder.get("full_name", ""),
+            "email": holder.get("email", ""),
+            "username": username,
+            "document_type": holder.get("document_type", ""),
+            "document_number": holder.get("document_number", ""),
+        },
+        "subscription_summary": (
+            {
+                "id": order.provisioned_subscription.id,
+                "status": order.provisioned_subscription.status,
+                "period_start": order.provisioned_subscription.current_period_start,
+                "next_billing_date": order.provisioned_subscription.current_period_end,
+                "matias_sync_status": order.provisioned_subscription.matias_sync_status,
+                "matias_assigned_documents": order.provisioned_subscription.matias_assigned_documents,
+            }
+            if order.provisioned_subscription_id and order.provisioned_subscription
+            else None
+        ),
+    }
+
+
+class PublicWompiMethodsView(APIView):
+    """Returns ONLY the enabled Wompi payment methods & safe public metadata."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        cfg = WompiGatewayConfig.objects.filter(singleton_key="wompi").first()
+        if not cfg:
+            return Response(
+                {
+                    "is_enabled": False,
+                    "ready_for_online_payment": False,
+                    "environment": "sandbox",
+                    "public_key": "",
+                    "merchant_name": "",
+                    "methods": [],
+                    "acceptance": {},
+                    "reason": "Wompi aún no está configurado en el panel de administración.",
+                }
+            )
+
+        enabled_map = cfg.normalized_methods()
+        methods = [
+            {
+                "key": item["key"],
+                "label": item["label"],
+                "wompi_code": item["wompi_code"],
+                "category": item["category"],
+            }
+            for item in WOMPI_METHODS_CATALOG
+            if enabled_map.get(item["key"], False)
+        ]
+
+        has_integrity = bool(cfg.encrypted_integrity_secret)
+        has_private = bool(cfg.encrypted_private_key)
+        ready = bool(cfg.is_enabled and cfg.public_key and len(methods) > 0 and (has_integrity or has_private))
+
+        acceptance = _fetch_merchant_acceptance(cfg) if (cfg.is_enabled and cfg.public_key) else {}
+
+        return Response(
+            {
+                "is_enabled": cfg.is_enabled,
+                "ready_for_online_payment": ready,
+                "can_charge_direct_api": bool(ready and has_private and has_integrity),
+                "environment": cfg.environment,
+                "public_key": cfg.public_key if cfg.is_enabled else "",
+                "merchant_name": acceptance.get("merchant_name") or cfg.merchant_name or "Nuvvi",
+                "methods": methods if cfg.is_enabled else [],
+                "acceptance": {
+                    "presigned_acceptance": acceptance.get("presigned_acceptance") or {},
+                    "presigned_personal_data_auth": acceptance.get("presigned_personal_data_auth") or {},
+                },
+                "reason": (
+                    ""
+                    if ready
+                    else "La pasarela de pagos Wompi no tiene credenciales o métodos habilitados actualmente."
+                ),
+            }
+        )
+
+
+class PublicWompiPseBanksView(APIView):
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        cfg = WompiGatewayConfig.objects.filter(singleton_key="wompi").first()
+        if not cfg or not cfg.is_enabled or not cfg.public_key:
+            return Response({"banks": []})
+
+        cache_key = f"wompi_pse_banks_{cfg.environment}"
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return Response({"banks": cached})
+
+        url = f"{_wompi_api_base(cfg.environment)}/pse/financial_institutions"
+        code, body = _http_json(url, method="GET", bearer_token=cfg.public_key, timeout=8)
+        if code == 200:
+            raw_list = body.get("data") or []
+            banks = [
+                {
+                    "code": str(item.get("financial_institution_code") or ""),
+                    "name": str(item.get("financial_institution_name") or ""),
+                }
+                for item in raw_list
+                if item.get("financial_institution_code") and item.get("financial_institution_name")
+            ]
+            cache.set(cache_key, banks, timeout=1800)
+            return Response({"banks": banks})
+        return Response({"banks": []}, status=status.HTTP_200_OK)
+
+
+class PublicCheckoutOrderCreateView(APIView):
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+    throttle_classes = [CheckoutThrottle]
+
+    @transaction.atomic
+    def post(self, request):
+        offer_kind = str(request.data.get("offer_kind") or "").strip()
+        billing_cycle = str(request.data.get("billing_cycle") or "monthly").strip()
+        try:
+            offer_id = int(request.data.get("offer_id"))
+        except (TypeError, ValueError):
+            return Response({"detail": "Debes seleccionar un plan o combo válido."}, status=status.HTTP_400_BAD_REQUEST)
+
+        resolved = _resolve_offer(offer_kind, offer_id, billing_cycle)
+        if not resolved:
+            return Response(
+                {"detail": "El plan o combo seleccionado no está disponible para compra en línea."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        billing_data, billing_err = _validate_billing_data(request.data.get("billing_data") or {})
+        if billing_err or not billing_data:
+            return Response({"detail": billing_err}, status=status.HTTP_400_BAD_REQUEST)
+
+        account_data, account_err = _validate_account_data(request.data.get("account_data"), billing_data)
+        if account_err or not account_data:
+            return Response({"detail": account_err}, status=status.HTTP_400_BAD_REQUEST)
+
+        method_key = str(request.data.get("payment_method_key") or "").strip()
+        cfg = WompiGatewayConfig.objects.filter(singleton_key="wompi").first()
+
+        method_meta = next((m for m in WOMPI_METHODS_CATALOG if m["key"] == method_key), None)
+        wompi_code = method_meta["wompi_code"] if method_meta else ""
+
+        if cfg and cfg.is_enabled and method_key:
+            enabled = cfg.normalized_methods()
+            if not method_meta or not enabled.get(method_key, False):
+                return Response(
+                    {"detail": "El método de pago seleccionado no está habilitado actualmente."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        # Link to lead when session_token is provided
+        lead = None
+        session_token = str(request.data.get("session_token") or "").strip()
+        if session_token:
+            try:
+                parsed_token = uuid.UUID(session_token)
+                lead = Lead.objects.filter(session_token=parsed_token).first()
+            except ValueError:
+                lead = None
+
+        reference = f"NVV-{timezone.now().strftime('%y%m%d')}-{uuid.uuid4().hex[:8].upper()}"
+
+        order = CheckoutOrder.objects.create(
+            reference=reference,
+            lead=lead,
+            environment=cfg.environment if cfg else "sandbox",
+            offer_kind=resolved["kind"],
+            offer_id=resolved["id"],
+            offer_name=resolved["name"],
+            billing_cycle=billing_cycle,
+            currency="COP",
+            amount_in_cents=resolved["amount_in_cents"],
+            selected_method_key=method_key,
+            wompi_payment_type=wompi_code,
+            status=CheckoutOrder.Status.PENDING,
+            billing_data=billing_data,
+            account_data=account_data,
+        )
+
+        if lead:
+            lead.funnel_stage = Lead.FunnelStage.PENDING_PAYMENT
+            lead.billing_cycle = billing_cycle
+            lead.selected_offer = {
+                "kind": resolved["kind"],
+                "id": resolved["id"],
+                "name": resolved["name"],
+                "billingCycle": billing_cycle,
+                "price": resolved["price"],
+                "quoteOnly": False,
+            }
+            lead.last_activity_at = timezone.now()
+            lead.save(
+                update_fields=["funnel_stage", "billing_cycle", "selected_offer", "last_activity_at", "updated_at"]
+            )
+            LeadActivity.objects.create(
+                lead=lead,
+                activity_type=LeadActivity.ActivityType.STAGE_UPDATED,
+                description=f"Orden de pago creada ({reference} · {resolved['name']}).",
+                metadata={"reference": reference, "method": method_key},
+            )
+
+        frontend_base = str(settings.FRONTEND_BASE_URL or "http://localhost:8002").rstrip("/")
+        redirect_url = f"{frontend_base}/pago/resultado?ref={urllib.parse.quote(reference)}"
+
+        integrity_secret = _safe_decrypt(cfg.encrypted_integrity_secret) if cfg else ""
+        web_checkout_url = ""
+        if cfg and cfg.is_enabled and cfg.public_key:
+            web_checkout_url = _build_web_checkout_url(cfg, order, integrity_secret, redirect_url)
+            order.wompi_payment_link_url = web_checkout_url
+            order.save(update_fields=["wompi_payment_link_url", "updated_at"])
+
+        return Response(
+            {
+                "order": _serialize_public_order(order),
+                "web_checkout_url": web_checkout_url,
+                "redirect_url": redirect_url,
+                "wompi_ready": bool(cfg and cfg.is_enabled and cfg.public_key),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class PublicCheckoutChargeView(APIView):
+    """Charges a CheckoutOrder directly via Wompi POST /v1/transactions (server-side private key)."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+    throttle_classes = [CheckoutThrottle]
+
+    def post(self, request, reference: str):
+        order = CheckoutOrder.objects.filter(reference=reference).first()
+        if not order:
+            return Response({"detail": "Orden de pago no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        if order.status == CheckoutOrder.Status.APPROVED:
+            return Response({"order": _serialize_public_order(order), "already_paid": True})
+
+        cfg = WompiGatewayConfig.objects.filter(singleton_key="wompi").first()
+        if not cfg or not cfg.is_enabled or not cfg.public_key:
+            return Response(
+                {"detail": "La pasarela Wompi no está habilitada en este momento."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        private_key = _safe_decrypt(cfg.encrypted_private_key)
+        integrity_secret = _safe_decrypt(cfg.encrypted_integrity_secret)
+        if not private_key or not integrity_secret:
+            return Response(
+                {
+                    "detail": "Faltan credenciales privadas de Wompi para cobro directo. Usa el checkout seguro de Wompi.",
+                    "web_checkout_url": order.wompi_payment_link_url,
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        acceptance_token = str(request.data.get("acceptance_token") or "").strip()
+        accept_personal_auth = str(request.data.get("accept_personal_auth") or "").strip()
+        if not acceptance_token:
+            return Response(
+                {"detail": "Debes aceptar los términos y políticas de Wompi para continuar."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payment_type = str(order.wompi_payment_type or "").upper()
+        billing = order.billing_data or {}
+        payment_input = request.data.get("payment_data") or {}
+        payment_method_payload: dict[str, Any] = {}
+
+        if payment_type == "CARD":
+            card_token = str(payment_input.get("token") or "").strip()
+            installments = int(payment_input.get("installments") or 1)
+            if not card_token:
+                return Response({"detail": "Token de tarjeta inválido."}, status=status.HTTP_400_BAD_REQUEST)
+            payment_method_payload = {
+                "type": "CARD",
+                "token": card_token,
+                "installments": max(1, min(36, installments)),
+            }
+        elif payment_type == "NEQUI":
+            phone = "".join(ch for ch in str(payment_input.get("phone_number") or billing.get("phone") or "") if ch.isdigit())
+            if len(phone) != 10:
+                return Response({"detail": "Ingresa un número Nequi válido de 10 dígitos."}, status=status.HTTP_400_BAD_REQUEST)
+            payment_method_payload = {"type": "NEQUI", "phone_number": phone}
+        elif payment_type == "PSE":
+            bank_code = str(payment_input.get("financial_institution_code") or "").strip()
+            if not bank_code:
+                return Response({"detail": "Selecciona tu banco para pagar con PSE."}, status=status.HTTP_400_BAD_REQUEST)
+            user_type = 1 if billing.get("person_type") == "juridica" else 0
+            payment_method_payload = {
+                "type": "PSE",
+                "user_type": user_type,
+                "user_legal_id_type": str(billing.get("document_type") or "CC"),
+                "user_legal_id": str(billing.get("document_number") or ""),
+                "financial_institution_code": bank_code,
+                "payment_description": f"Suscripcion {order.offer_name} Nuvvi",
+            }
+        elif payment_type == "BANCOLOMBIA_TRANSFER":
+            payment_method_payload = {
+                "type": "BANCOLOMBIA_TRANSFER",
+                "user_type": "Persona Juridica" if billing.get("person_type") == "juridica" else "Persona Natural",
+                "user_legal_id_type": str(billing.get("document_type") or "CC"),
+                "user_legal_id": str(billing.get("document_number") or ""),
+                "payment_description": f"Suscripcion {order.offer_name} Nuvvi",
+            }
+        elif payment_type == "BANCOLOMBIA_QR":
+            payment_method_payload = {
+                "type": "BANCOLOMBIA_QR",
+                "payment_description": f"Suscripcion {order.offer_name} Nuvvi",
+            }
+        else:
+            # Methods best handled via official hosted Wompi Web Checkout
+            return Response(
+                {
+                    "order": _serialize_public_order(order),
+                    "use_web_checkout": True,
+                    "web_checkout_url": order.wompi_payment_link_url,
+                }
+            )
+
+        frontend_base = str(settings.FRONTEND_BASE_URL or "http://localhost:8002").rstrip("/")
+        redirect_url = f"{frontend_base}/pago/resultado?ref={urllib.parse.quote(order.reference)}"
+
+        signature = compute_wompi_integrity_signature(
+            order.reference, order.amount_in_cents, order.currency, integrity_secret
+        )
+
+        tx_payload: dict[str, Any] = {
+            "acceptance_token": acceptance_token,
+            "amount_in_cents": order.amount_in_cents,
+            "currency": order.currency,
+            "customer_email": str(billing.get("email") or ""),
+            "reference": order.reference,
+            "signature": signature,
+            "payment_method": payment_method_payload,
+            "redirect_url": redirect_url,
+            "customer_data": {
+                "full_name": str(billing.get("legal_name") or ""),
+                "phone_number": str(billing.get("phone") or ""),
+                "legal_id": str(billing.get("document_number") or ""),
+                "legal_id_type": str(billing.get("document_type") or "CC"),
+            },
+        }
+        if accept_personal_auth:
+            tx_payload["accept_personal_auth"] = accept_personal_auth
+
+        url = f"{_wompi_api_base(cfg.environment)}/transactions"
+        code, body = _http_json(url, method="POST", payload=tx_payload, bearer_token=private_key, timeout=18)
+
+        if code not in (200, 201):
+            err_msg = (
+                (body.get("error") or {}).get("reason")
+                or str((body.get("error") or {}).get("messages") or "")
+                or "Wompi no pudo procesar la transacción."
+            )
+            order.status = CheckoutOrder.Status.ERROR
+            order.status_message = str(err_msg)[:300]
+            order.save(update_fields=["status", "status_message", "updated_at"])
+            return Response(
+                {"detail": order.status_message, "order": _serialize_public_order(order)},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        tx_data = body.get("data") or {}
+        async_url = str((tx_data.get("payment_method") or {}).get("extra", {}).get("async_payment_url") or "")
+        if async_url:
+            order.wompi_payment_link_url = async_url
+        _sync_order_status(order, tx_data)
+
+        return Response(
+            {
+                "order": _serialize_public_order(order),
+                "async_payment_url": async_url,
+                "transaction": {
+                    "id": tx_data.get("id"),
+                    "status": tx_data.get("status"),
+                    "status_message": tx_data.get("status_message"),
+                    "extra": (tx_data.get("payment_method") or {}).get("extra") or {},
+                },
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class PublicCheckoutOrderStatusView(APIView):
+    """Server-side verification of transaction status (never trusts redirect URL params alone)."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def get(self, request, reference: str):
+        order = CheckoutOrder.objects.filter(reference=reference).first()
+        if not order:
+            return Response({"detail": "Orden no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+
+        tx_id = str(request.query_params.get("id") or order.wompi_transaction_id or "").strip()
+        cfg = WompiGatewayConfig.objects.filter(singleton_key="wompi").first()
+
+        if (
+            tx_id
+            and cfg
+            and cfg.public_key
+            and order.status not in (CheckoutOrder.Status.APPROVED, CheckoutOrder.Status.VOIDED)
+        ):
+            url = f"{_wompi_api_base(cfg.environment)}/transactions/{urllib.parse.quote(tx_id)}"
+            code, body = _http_json(url, method="GET", timeout=10)
+            if code == 200:
+                tx_data = body.get("data") or {}
+                if str(tx_data.get("reference") or "") == order.reference:
+                    _sync_order_status(order, tx_data)
+
+        return Response({"order": _serialize_public_order(order)})
+
+
+class WompiWebhookView(APIView):
+    """Official Wompi Events webhook verified by SHA-256 checksum."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        cfg = WompiGatewayConfig.objects.filter(singleton_key="wompi").first()
+        events_secret = _safe_decrypt(cfg.encrypted_events_secret) if cfg else ""
+        header_checksum = request.META.get("HTTP_X_EVENT_CHECKSUM", "")
+
+        if not events_secret:
+            return Response({"detail": "Webhook events secret not configured."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        payload = request.data if isinstance(request.data, dict) else {}
+        if not verify_wompi_event_checksum(payload, events_secret, header_checksum):
+            return Response({"detail": "Invalid event checksum."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        event_name = str(payload.get("event") or "")
+        if event_name == "transaction.updated":
+            tx_data = ((payload.get("data") or {}).get("transaction")) or {}
+            ref = str(tx_data.get("reference") or "").strip()
+            if ref:
+                order = CheckoutOrder.objects.filter(reference=ref).first()
+                if order:
+                    _sync_order_status(order, tx_data)
+
+        return Response({"received": True})

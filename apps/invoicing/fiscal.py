@@ -43,6 +43,8 @@ def _connection_context(company):
     connection = get_connection(company.environment)
     if not connection.enabled or not connection.base_url or not connection.encrypted_access_token or is_token_expired(connection):
         raise FiscalError("La conexión MATIAS no está activa o el token venció.", code="matias_not_configured")
+    if getattr(company, "is_platform_issuer", False):
+        return connection, None, decrypt_secret(connection.encrypted_access_token)
     link = CompanyProviderLink.objects.filter(
         company=company,
         provider=CompanyProviderLink.PROVIDER_MATIAS,
@@ -113,7 +115,10 @@ def fetch_resolutions(company, *, sync=False):
         warnings.append("La sincronización con la DIAN es explícita; usa actualizar para refrescar rangos.")
     try:
         connection, link, token = _connection_context(company)
-        query = urlencode({"active": 1, "limit": 100, "client_uuid": link.matias_client_uuid})
+        params = {"active": 1, "limit": 100}
+        if link and link.matias_client_uuid:
+            params["client_uuid"] = link.matias_client_uuid
+        query = urlencode(params)
         response = matias_request(connection, f"/resolutions?{query}", token=token, timeout=10)
         if response["ok"]:
             data = response.get("data") or {}
@@ -131,7 +136,7 @@ def fetch_resolutions(company, *, sync=False):
                 payload={"resolutions": resolutions},
                 success=True,
             )
-            if any(item.get("active") for item in resolutions):
+            if any(item.get("active") for item in resolutions) and link is not None:
                 from apps.companies.services import refresh_company_onboarding_status
 
                 refresh_company_onboarding_status(company, link=link, has_resolutions=True)
@@ -159,7 +164,10 @@ def fetch_resolutions(company, *, sync=False):
     if sync or not resolutions:
         try:
             connection, link, token = _connection_context(company)
-            query = urlencode({"type_id": 1, "sync": 1 if sync else 0, "client_uuid": link.matias_client_uuid})
+            params = {"type_id": 1, "sync": 1 if sync else 0}
+            if link and link.matias_client_uuid:
+                params["client_uuid"] = link.matias_client_uuid
+            query = urlencode(params)
             response = matias_request(connection, f"/numbering-range?{query}", token=token, timeout=15)
             if response["ok"]:
                 ranges = _normalize_ranges(response.get("data") or {})
@@ -211,6 +219,8 @@ def _certificate_status(company):
 
 
 def _quota_status(company):
+    if getattr(company, "is_platform_issuer", False):
+        return "ok", "Cuenta principal Casa de Software: sin límite local (consume bolsa global MATIAS)."
     now = timezone.now()
     balance = SubscriptionModuleBalance.objects.filter(
         company=company,
@@ -559,14 +569,17 @@ def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send
         else:
             warn("tax_regime_consistency", "Consistencia tributaria", msg)
 
-    # Existencias
-    stock_problems = _stock_check(invoice)
-    if stock_problems:
-        fail("stock", "Existencias", stock_problems[0])
-    elif invoice.location_id:
-        _check(checks, "stock", "Existencias", "ok", "Disponibilidad verificada por ubicación.")
+    # Existencias (no aplica al emisor propio sin inventario ni a facturas de servicio)
+    if getattr(invoice.company, "is_platform_issuer", False) or (snapshot.get("skip_inventory_deduction")):
+        _check(checks, "stock", "Existencias", "ok", "Facturación de servicios sin inventario.")
     else:
-        warn("stock", "Existencias", "La factura no tiene ubicación de salida; no se pudo verificar stock.")
+        stock_problems = _stock_check(invoice)
+        if stock_problems:
+            fail("stock", "Existencias", stock_problems[0])
+        elif invoice.location_id:
+            _check(checks, "stock", "Existencias", "ok", "Disponibilidad verificada por ubicación.")
+        else:
+            warn("stock", "Existencias", "La factura no tiene ubicación de salida; no se pudo verificar stock.")
 
     # Pagos
     payments = list(invoice.payments.all())

@@ -1,0 +1,578 @@
+"""Gestión del emisor propio de NUVVI (Casa de Software en MATIAS).
+
+Reglas arquitectónicas clave:
+- El emisor propio (``Company.is_platform_issuer=True``) factura en el contexto de la
+  cuenta principal de Casa de Software en MATIAS: **sin ``client_uuid``**.
+- Nunca se crea a sí mismo como cliente/subcuenta en MATIAS.
+- No requiere inventario (``skip_inventory_deduction=True``).
+- No tiene límite local de documentos ni suscripción comercial, pero cada documento
+  validado sí se contabiliza localmente y consume directamente de la bolsa global
+  del plan Casa de Software en MATIAS (``GET /memberships/summary`` sin ``client_uuid``).
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+import uuid
+
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+
+from apps.audit.models import AuditLog
+from apps.audit.services import write_audit_log
+from apps.companies.models import Company
+from apps.dian.matias_service import decrypt_secret, get_connection, is_token_expired, matias_request
+from apps.subscriptions.matias_quota_service import fetch_software_house_pool_summary
+
+from .models import ElectronicNote, SalesInvoice, SalesInvoiceLine, SalesInvoiceLineTax, SalesInvoicePayment
+from .money import compute_document
+
+DEFAULT_PLATFORM_ISSUER_PROFILE = {
+    "legal_name": "Maria Paula Ramirez Ortegon",
+    "trade_name": "NUVVI",
+    "nit": "1006116883",
+    "identity_document_code": "CC",
+    "identity_document_name": "Cédula de ciudadanía",
+    "organization_type_name": "Persona natural",
+    "address": "Carrera 6 33 33",
+    "mobile": "",
+    "email": "facturacion@nuvvi.cloud",
+    "owner_first_name": "Maria Paula",
+    "owner_last_name": "Ramirez Ortegon",
+    "notes": "Emisor principal Casa de Software NUVVI — Villavicencio, Meta, Colombia.",
+}
+
+
+def resolve_platform_environment(environment: str | None = None) -> str:
+    env = (environment or getattr(settings, "DIAN_ENVIRONMENT", "sandbox") or "sandbox").strip().lower()
+    return "production" if env == "production" else "sandbox"
+
+
+def get_platform_issuer_company(environment: str | None = None) -> Company | None:
+    env = resolve_platform_environment(environment)
+    return (
+        Company.objects.filter(
+            environment=env,
+            is_platform_issuer=True,
+            archived_at__isnull=True,
+        )
+        .order_by("created_at")
+        .first()
+    )
+
+
+def get_or_init_platform_issuer(environment: str | None = None, *, actor=None) -> tuple[Company, bool]:
+    """Obtiene o inicializa localmente el emisor Casa de Software (sin crear subcuenta en MATIAS)."""
+    env = resolve_platform_environment(environment)
+    existing = get_platform_issuer_company(env)
+    if existing:
+        return existing, False
+
+    conn = get_connection(env)
+    nit = (conn.external_company_nit or DEFAULT_PLATFORM_ISSUER_PROFILE["nit"]).strip()
+    legal_name = (conn.external_company_name or DEFAULT_PLATFORM_ISSUER_PROFILE["legal_name"]).strip()
+    email = (
+        conn.account_main_email
+        or conn.account_email
+        or conn.authenticated_user_email
+        or DEFAULT_PLATFORM_ISSUER_PROFILE["email"]
+    ).strip().lower()
+
+    # Check if a local row with same NIT/email already exists in this environment
+    conflict = Company.objects.filter(environment=env, nit=nit, archived_at__isnull=True).first()
+    if conflict:
+        if not conflict.is_platform_issuer:
+            conflict.is_platform_issuer = True
+            conflict.save(update_fields=["is_platform_issuer", "updated_at"])
+        return conflict, False
+
+    # Avoid unique email collision in the same environment
+    if Company.objects.filter(environment=env, email__iexact=email).exists():
+        email = f"casa-software-{env}@nuvvi.cloud"
+
+    company = Company.objects.create(
+        tenant=None,
+        environment=env,
+        is_platform_issuer=True,
+        legal_name=legal_name,
+        trade_name=DEFAULT_PLATFORM_ISSUER_PROFILE["trade_name"],
+        nit=nit,
+        email=email,
+        owner_first_name=DEFAULT_PLATFORM_ISSUER_PROFILE["owner_first_name"],
+        owner_last_name=DEFAULT_PLATFORM_ISSUER_PROFILE["owner_last_name"],
+        owner_user=actor if actor and getattr(actor, "is_superuser", False) else None,
+        identity_document_code=DEFAULT_PLATFORM_ISSUER_PROFILE["identity_document_code"],
+        identity_document_name=DEFAULT_PLATFORM_ISSUER_PROFILE["identity_document_name"],
+        organization_type_name=DEFAULT_PLATFORM_ISSUER_PROFILE["organization_type_name"],
+        country_id="",
+        department_id="",
+        city_id="",
+        address=DEFAULT_PLATFORM_ISSUER_PROFILE["address"],
+        mobile=DEFAULT_PLATFORM_ISSUER_PROFILE["mobile"],
+        notes=DEFAULT_PLATFORM_ISSUER_PROFILE["notes"],
+        local_status=Company.LOCAL_ACTIVE,
+        onboarding_status=Company.ONBOARDING_TAX_INFORMATION_PENDING,
+        created_by=actor if actor else None,
+    )
+    return company, True
+
+
+def _extract_company_payload(raw_data: dict) -> dict:
+    """Extrae de forma segura el objeto de empresa devuelto por GET /api/ubl2.1/company."""
+    if not isinstance(raw_data, dict):
+        return {}
+    records = raw_data.get("dataRecords")
+    if isinstance(records, dict):
+        inner = records.get("data")
+        if isinstance(inner, dict):
+            return inner
+        if isinstance(inner, list) and inner and isinstance(inner[0], dict):
+            return inner[0]
+        return records
+    if isinstance(raw_data.get("data"), dict):
+        return raw_data["data"]
+    if isinstance(raw_data.get("company"), dict):
+        return raw_data["company"]
+    return raw_data
+
+
+def _str_id(value) -> str:
+    if value is None or value == "":
+        return ""
+    if isinstance(value, dict):
+        return str(value.get("id") or value.get("code") or "")
+    return str(value).strip()
+
+
+def _str_name(value) -> str:
+    if isinstance(value, dict):
+        return str(value.get("name") or value.get("description") or "")
+    return str(value or "").strip()
+
+
+def _str_code(value) -> str:
+    if isinstance(value, dict):
+        return str(value.get("code") or "")
+    return str(value or "").strip()
+
+
+def sync_platform_issuer_from_matias(environment: str | None = None, *, actor=None) -> dict:
+    """Sincroniza los datos fiscales de la cuenta principal Casa de Software desde MATIAS (sin client_uuid)."""
+    env = resolve_platform_environment(environment)
+    company, _ = get_or_init_platform_issuer(env, actor=actor)
+    conn = get_connection(env)
+
+    if not conn.enabled or not conn.base_url or not conn.encrypted_access_token or is_token_expired(conn):
+        return {
+            "synced": False,
+            "environment": env,
+            "reason": "La conexión con MATIAS no está habilitada o el token no está vigente.",
+            "company": serialize_platform_issuer(company),
+        }
+
+    token = decrypt_secret(conn.encrypted_access_token)
+    # Llamada oficial GET /company SIN client_uuid -> devuelve la cuenta principal Casa de Software
+    resp = matias_request(conn, "/company", method="GET", token=token, timeout=15)
+    if not resp.get("ok"):
+        write_audit_log(
+            actor=actor,
+            action="platform_issuer_matias_sync_failed",
+            entity="companies.Company",
+            entity_id=company.id,
+            status=AuditLog.STATUS_WARNING,
+            message="No se pudo consultar GET /company en MATIAS para la Casa de Software.",
+            error_message=str(resp.get("error") or f"HTTP {resp.get('status_code')}"),
+            metadata={"environment": env, "status_code": resp.get("status_code")},
+        )
+        return {
+            "synced": False,
+            "environment": env,
+            "status_code": resp.get("status_code"),
+            "reason": str(resp.get("error") or "No se pudo consultar los datos de la cuenta principal en MATIAS."),
+            "company": serialize_platform_issuer(company),
+        }
+
+    payload = _extract_company_payload(resp.get("data") or {})
+    if not payload:
+        return {
+            "synced": False,
+            "environment": env,
+            "reason": "MATIAS respondió sin estructura de empresa reconocible.",
+            "company": serialize_platform_issuer(company),
+        }
+
+    updates: list[str] = []
+
+    def apply(field: str, value: str, *, allow_empty: bool = False):
+        val = str(value or "").strip()
+        if not val and not allow_empty:
+            return
+        if getattr(company, field) != val:
+            setattr(company, field, val)
+            updates.append(field)
+
+    legal_name = payload.get("company_name") or payload.get("legal_name") or payload.get("name") or ""
+    trade_name = payload.get("trade_name") or ""
+    raw_nit = payload.get("dni") or payload.get("nit") or payload.get("identification_number") or ""
+    nit_digits = "".join(ch for ch in str(raw_nit) if ch.isdigit())
+    dv = str(payload.get("dv") or payload.get("verification_digit") or "").strip()
+    email = str(payload.get("email") or "").strip().lower()
+    address = str(payload.get("address") or "").strip()
+    mobile = str(payload.get("mobile") or payload.get("phone") or "").strip()
+    phone = str(payload.get("phone") or "").strip()
+
+    apply("legal_name", legal_name)
+    if trade_name:
+        apply("trade_name", trade_name)
+    if nit_digits:
+        if not Company.objects.filter(environment=env, nit=nit_digits).exclude(pk=company.pk).exists():
+            apply("nit", nit_digits)
+    if dv:
+        apply("verification_digit", dv[:2])
+    if email and not Company.objects.filter(environment=env, email__iexact=email).exclude(pk=company.pk).exists():
+        apply("email", email)
+    apply("address", address)
+    apply("mobile", mobile)
+    if phone:
+        apply("phone", phone)
+
+    # Catalog IDs/codes/names directly as returned by MATIAS (never invented)
+    id_doc = payload.get("identity_document") or payload.get("type_document_identification")
+    apply("identity_document_id", _str_id(payload.get("identity_document_id") or payload.get("type_document_identification_id") or id_doc))
+    apply("identity_document_code", _str_code(id_doc))
+    apply("identity_document_name", _str_name(id_doc))
+
+    org = payload.get("type_organization") or payload.get("organization_type")
+    apply("organization_type_id", _str_id(payload.get("type_organization_id") or payload.get("organization_type_id") or org))
+    apply("organization_type_code", _str_code(org))
+    apply("organization_type_name", _str_name(org))
+
+    acc_reg = payload.get("tax_regime") or payload.get("accounting_regime") or payload.get("type_regime")
+    apply("accounting_regime_id", _str_id(payload.get("tax_regime_id") or payload.get("accounting_regime_id") or payload.get("type_regime_id") or acc_reg))
+    apply("accounting_regime_code", _str_code(acc_reg))
+    apply("accounting_regime_name", _str_name(acc_reg))
+
+    fisc_reg = payload.get("tax_level") or payload.get("fiscal_regime") or payload.get("type_liability")
+    apply("fiscal_regime_id", _str_id(payload.get("tax_level_id") or payload.get("fiscal_regime_id") or payload.get("type_liability_id") or fisc_reg))
+    apply("fiscal_regime_code", _str_code(fisc_reg))
+    apply("fiscal_regime_name", _str_name(fisc_reg))
+
+    apply("country_id", _str_id(payload.get("country_id") or payload.get("country")))
+    apply("department_id", _str_id(payload.get("department_id") or payload.get("department")))
+    apply("city_id", _str_id(payload.get("city_id") or payload.get("municipality_id") or payload.get("city")))
+
+    if updates:
+        updates.append("updated_at")
+        company.save(update_fields=updates)
+
+    # Also update cached external identifiers on MatiasConnection without overwriting secrets
+    conn_updates: list[str] = []
+    if legal_name and conn.external_company_name != str(legal_name)[:255]:
+        conn.external_company_name = str(legal_name)[:255]
+        conn_updates.append("external_company_name")
+    if nit_digits and conn.external_company_nit != nit_digits[:50]:
+        conn.external_company_nit = nit_digits[:50]
+        conn_updates.append("external_company_nit")
+    if conn_updates:
+        conn.save(update_fields=conn_updates)
+
+    write_audit_log(
+        actor=actor,
+        action="platform_issuer_matias_synced",
+        entity="companies.Company",
+        entity_id=company.id,
+        status=AuditLog.STATUS_SUCCESS,
+        message="Datos de la cuenta principal Casa de Software sincronizados desde MATIAS.",
+        metadata={"environment": env, "updated_fields": updates},
+    )
+
+    return {
+        "synced": True,
+        "environment": env,
+        "updated_fields": updates,
+        "company": serialize_platform_issuer(company),
+    }
+
+
+def serialize_platform_issuer(company: Company) -> dict:
+    return {
+        "id": str(company.id),
+        "environment": company.environment,
+        "is_platform_issuer": company.is_platform_issuer,
+        "legal_name": company.legal_name,
+        "trade_name": company.trade_name,
+        "nit": company.nit,
+        "verification_digit": company.verification_digit,
+        "email": company.email,
+        "owner_first_name": company.owner_first_name,
+        "owner_last_name": company.owner_last_name,
+        "identity_document_id": company.identity_document_id,
+        "identity_document_code": company.identity_document_code,
+        "identity_document_name": company.identity_document_name,
+        "organization_type_id": company.organization_type_id,
+        "organization_type_code": company.organization_type_code,
+        "organization_type_name": company.organization_type_name,
+        "accounting_regime_id": company.accounting_regime_id,
+        "accounting_regime_code": company.accounting_regime_code,
+        "accounting_regime_name": company.accounting_regime_name,
+        "fiscal_regime_id": company.fiscal_regime_id,
+        "fiscal_regime_code": company.fiscal_regime_code,
+        "fiscal_regime_name": company.fiscal_regime_name,
+        "country_id": company.country_id,
+        "department_id": company.department_id,
+        "city_id": company.city_id,
+        "address": company.address,
+        "mobile": company.mobile,
+        "phone": company.phone,
+        "notes": company.notes,
+        "local_status": company.local_status,
+        "onboarding_status": company.onboarding_status,
+        "updated_at": company.updated_at.isoformat() if company.updated_at else None,
+        "is_iva_responsible": is_platform_issuer_iva_responsible(company),
+    }
+
+
+def is_platform_issuer_iva_responsible(company: Company) -> bool:
+    code = str(company.accounting_regime_code or "").strip()
+    name = str(company.accounting_regime_name or "").lower()
+    if code == "48":
+        return True
+    if code == "49" or "no responsable de iva" in name:
+        return False
+    if "responsable de iva" in name:
+        return True
+    return False
+
+
+def get_platform_pool_summary(environment: str | None = None) -> dict:
+    """Resumen de consumo propio (sin límite local) y bolsa global Casa de Software en MATIAS."""
+    env = resolve_platform_environment(environment)
+    company, _ = get_or_init_platform_issuer(env)
+    pool = fetch_software_house_pool_summary(env)
+
+    inv_qs = SalesInvoice.objects.filter(company=company)
+    note_qs = ElectronicNote.objects.filter(company=company)
+
+    inv_validated = inv_qs.filter(status=SalesInvoice.STATUS_VALIDATED).count()
+    inv_draft = inv_qs.filter(status=SalesInvoice.STATUS_DRAFT).count()
+    inv_pending = inv_qs.filter(
+        status__in=(SalesInvoice.STATUS_PREPARED, SalesInvoice.STATUS_SENDING, SalesInvoice.STATUS_PENDING, SalesInvoice.STATUS_UNCERTAIN)
+    ).count()
+    inv_rejected = inv_qs.filter(status=SalesInvoice.STATUS_REJECTED).count()
+
+    nc_validated = note_qs.filter(note_type=ElectronicNote.TYPE_CREDIT, status=ElectronicNote.STATUS_VALIDATED).count()
+    nd_validated = note_qs.filter(note_type=ElectronicNote.TYPE_DEBIT, status=ElectronicNote.STATUS_VALIDATED).count()
+
+    return {
+        "environment": env,
+        "platform_has_limit": False,
+        "uses_client_uuid": False,
+        "requires_inventory": False,
+        "company": serialize_platform_issuer(company),
+        "local_usage": {
+            "invoices_validated": inv_validated,
+            "invoices_draft": inv_draft,
+            "invoices_pending": inv_pending,
+            "invoices_rejected": inv_rejected,
+            "credit_notes_validated": nc_validated,
+            "debit_notes_validated": nd_validated,
+            "total_documents_consumed": inv_validated + nc_validated + nd_validated,
+        },
+        "matias_pool": pool,
+    }
+
+
+def _wompi_method_to_dian_means(selected_method_key: str) -> int:
+    key = (selected_method_key or "").lower()
+    if key in ("pse", "bancolombia_transfer", "nequi", "daviplata", "qr"):
+        return 47  # Transferencia débito bancaria (catálogo medios DIAN)
+    if key in ("visa", "mastercard", "amex", "card"):
+        return 48  # Tarjeta Crédito
+    return 10  # Efectivo / default estándar
+
+
+def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, actor=None) -> SalesInvoice | None:
+    """Crea la factura electrónica de NUVVI (Casa de Software) por el pago de una suscripción Wompi.
+
+    Respeta estrictamente las compuertas fail-closed de MATIAS/DIAN:
+    - Si la emisión no está habilitada o faltan datos/resolución, queda como borrador lista en /admin/facturacion.
+    - Nunca asume IVA 19% si el emisor Persona Natural no figura como Responsable de IVA (48).
+    """
+    env = resolve_platform_environment(order.environment)
+    company, _ = get_or_init_platform_issuer(env, actor=actor)
+
+    existing = SalesInvoice.objects.filter(
+        company=company,
+        customer_snapshot__checkout_order_reference=order.reference,
+    ).first()
+    if existing:
+        return existing
+
+    billing = order.billing_data or {}
+    doc_type = str(billing.get("document_type") or "NIT").upper()
+    doc_num = "".join(ch for ch in str(billing.get("document_number") or "") if ch.isdigit())
+    legal_name = str(billing.get("legal_name") or "Cliente Nuvvi").strip()[:255]
+    email = str(billing.get("email") or "").strip().lower()
+    phone = "".join(ch for ch in str(billing.get("phone") or "") if ch.isdigit())[-10:]
+    address = str(billing.get("address") or "").strip()[:255]
+    person_type = str(billing.get("person_type") or "juridica").lower()
+
+    amount_cop = (Decimal(order.amount_in_cents or 0) / Decimal("100")).quantize(Decimal("0.01"))
+    if amount_cop <= 0:
+        return None
+
+    charge_iva = is_platform_issuer_iva_responsible(company)
+    taxes = (
+        [{"tax_id": "1", "code": "01", "name": "IVA", "rate": Decimal("19.00"), "fixed_amount": Decimal("0")}]
+        if charge_iva
+        else []
+    )
+    cycle_label = "Anual" if order.billing_cycle == "yearly" else "Mensual"
+    service_name = f"Suscripción {order.offer_name} ({cycle_label})"
+    service_desc = f"Servicio SaaS NUVVI · {order.offer_name} · Ciclo {cycle_label} · Ref. {order.reference}"
+
+    line_input = {
+        "quantity": Decimal("1.00"),
+        "unit_price": amount_cop,
+        "price_includes_tax": charge_iva,
+        "taxes": taxes,
+        "discount_type": "",
+        "discount_value": Decimal("0"),
+        "tax_behavior": "taxed" if charge_iva else "excluded",
+    }
+    computed = compute_document([line_input], {})
+    calc_line = computed["lines"][0]
+
+    customer_snapshot = {
+        "company_name": legal_name,
+        "dni": doc_num,
+        "email": email,
+        "identity_document_code": doc_type,
+        "verification_digit": str(billing.get("verification_digit") or ""),
+        "type_organization_id": 1 if person_type == "juridica" else 2,
+        "address": address,
+        "department_name": str(billing.get("department") or ""),
+        "city_name": str(billing.get("city") or ""),
+        "mobile": f"+57{phone}" if phone else "",
+        "skip_inventory_deduction": True,
+        "source": "wompi_subscription_checkout",
+        "checkout_order_reference": order.reference,
+        "wompi_transaction_id": order.wompi_transaction_id,
+    }
+
+    with transaction.atomic():
+        invoice = SalesInvoice.objects.create(
+            company=company,
+            customer=None,
+            customer_name=legal_name,
+            customer_dni=doc_num,
+            customer_snapshot=customer_snapshot,
+            environment=company.environment,
+            status=SalesInvoice.STATUS_DRAFT,
+            notes=f"Factura generada automáticamente por pago Wompi {order.reference}.",
+            payment_terms=SalesInvoice.PAYMENT_CASH,
+            subtotal_gross=computed["subtotal_gross"],
+            line_discount_total=computed["line_discount_total"],
+            global_discount_total=computed["global_discount_total"],
+            subtotal_net=computed["subtotal_net"],
+            tax_total=computed["tax_total"],
+            total=computed["total"],
+            currency=order.currency or "COP",
+            client_uuid=uuid.uuid4(),
+            quota_state="platform_unlimited",
+            inventory_state="skipped",
+            created_by=actor,
+            version=1,
+        )
+        line = SalesInvoiceLine.objects.create(
+            invoice=invoice,
+            product=None,
+            variant=None,
+            product_name=service_name[:200],
+            variant_sku="SAAS-NUVVI",
+            variant_label="",
+            description=service_desc[:500],
+            unit_code="94",
+            unit_name="Unidad",
+            tax_behavior="taxed" if charge_iva else "excluded",
+            quantity=Decimal("1.00"),
+            unit_price=amount_cop,
+            net_unit_price=calc_line["net_unit_price"],
+            price_includes_tax=charge_iva,
+            gross_amount=calc_line["gross_amount"],
+            discount_percent=Decimal("0"),
+            discount_amount=calc_line["discount_amount"],
+            global_discount_amount=calc_line["global_discount_amount"],
+            net_amount=calc_line["net_amount"],
+            tax_amount=calc_line["tax_amount"],
+            total=calc_line["total"],
+            position=0,
+        )
+        for tax in calc_line["taxes"]:
+            SalesInvoiceLineTax.objects.create(
+                line=line,
+                tax_id=tax["tax_id"],
+                code=tax["code"],
+                name=tax["name"],
+                rate=tax["rate"],
+                kind=tax["kind"],
+                taxable_base=tax["taxable_base"],
+                amount=tax["amount"],
+            )
+        SalesInvoicePayment.objects.create(
+            invoice=invoice,
+            payment_method_id=1,
+            means_payment_id=_wompi_method_to_dian_means(order.selected_method_key),
+            means_payment_name=f"Wompi ({order.selected_method_key or 'online'})",
+            value_paid=computed["total"],
+            reference=order.reference,
+            position=0,
+        )
+
+    write_audit_log(
+        actor=actor,
+        action="platform_subscription_invoice_created",
+        entity="invoicing.SalesInvoice",
+        entity_id=None,
+        status=AuditLog.STATUS_SUCCESS,
+        message=f"Factura propia NUVVI creada en borrador para orden Wompi {order.reference}.",
+        metadata={
+            "invoice_id": str(invoice.id),
+            "order_reference": order.reference,
+            "total": str(invoice.total),
+            "charge_iva": charge_iva,
+        },
+    )
+
+    if auto_emit:
+        try:
+            from .emission import emission_enabled_for, process_attempt, start_emission
+            from .fiscal import fetch_resolutions, prepare_invoice
+
+            if emission_enabled_for(company):
+                res_data = fetch_resolutions(company, sync=False)
+                active_res = next((r for r in (res_data.get("resolutions") or []) if r.get("active")), None)
+                if active_res and customer_snapshot.get("identity_document_id"):
+                    prep = prepare_invoice(
+                        invoice,
+                        resolution_id=active_res["id"],
+                        user=actor,
+                        send_email=bool(email),
+                        graphic_representation=True,
+                    )
+                    if prep.get("prepared"):
+                        attempt = start_emission(invoice, actor=actor)
+                        process_attempt(attempt.id)
+                        invoice.refresh_from_db()
+        except Exception as exc:  # noqa: BLE001 - fail-closed: factura queda lista en borrador
+            write_audit_log(
+                actor=actor,
+                action="platform_subscription_invoice_auto_emit_deferred",
+                entity="invoicing.SalesInvoice",
+                entity_id=None,
+                status=AuditLog.STATUS_WARNING,
+                message=f"Factura {order.reference} quedó en borrador lista para emisión manual.",
+                error_message=str(exc)[:300],
+                metadata={"invoice_id": str(invoice.id)},
+            )
+    return invoice

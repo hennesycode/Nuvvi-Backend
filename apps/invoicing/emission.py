@@ -47,6 +47,9 @@ def _connection(company):
     connection = get_connection(company.environment)
     if not connection.enabled or not connection.base_url or not connection.encrypted_access_token or is_token_expired(connection):
         raise EmissionError("La conexión MATIAS no está activa o el token venció.", code="matias_not_configured")
+    if getattr(company, "is_platform_issuer", False):
+        # La cuenta principal de Casa de Software factura sin client_uuid
+        return connection, None
     link = CompanyProviderLink.objects.filter(
         company=company,
         provider=CompanyProviderLink.PROVIDER_MATIAS,
@@ -111,7 +114,9 @@ def reserve_resources(invoice):
         invoice = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
         if invoice.status == SalesInvoice.STATUS_VALIDATED:
             raise EmissionError("La factura ya está validada.", code="invoice_final")
-        skip_inventory = bool((invoice.customer_snapshot or {}).get("skip_inventory_deduction"))
+        skip_inventory = bool((invoice.customer_snapshot or {}).get("skip_inventory_deduction")) or getattr(invoice.company, "is_platform_issuer", False)
+        if getattr(invoice.company, "is_platform_issuer", False):
+            invoice.inventory_state = "skipped"
         if invoice.inventory_state != "confirmed" and invoice.inventory_state != "reserved" and not skip_inventory:
             if not invoice.location_id:
                 raise EmissionError("La factura no tiene ubicación de salida.", code="location_required")
@@ -157,16 +162,19 @@ def reserve_resources(invoice):
                     },
                 )
             invoice.inventory_state = "reserved"
-        if invoice.quota_state not in ("reserved", "consumed"):
-            balance = _active_balance(invoice.company)
-            if not balance:
-                raise EmissionError("No hay cupo de facturación vigente.", code="quota_missing")
-            if balance.remaining_documents - balance.committed_documents < 1:
-                raise EmissionError("El cupo de documentos está agotado.", code="quota_exhausted")
-            balance.committed_documents += 1
-            balance.save(update_fields=["committed_documents", "updated_at"])
-            invoice.quota_balance = balance
-            invoice.quota_state = "reserved"
+        if invoice.quota_state not in ("reserved", "consumed", "platform_unlimited"):
+            if getattr(invoice.company, "is_platform_issuer", False):
+                invoice.quota_state = "platform_unlimited"
+            else:
+                balance = _active_balance(invoice.company)
+                if not balance:
+                    raise EmissionError("No hay cupo de facturación vigente.", code="quota_missing")
+                if balance.remaining_documents - balance.committed_documents < 1:
+                    raise EmissionError("El cupo de documentos está agotado.", code="quota_exhausted")
+                balance.committed_documents += 1
+                balance.save(update_fields=["committed_documents", "updated_at"])
+                invoice.quota_balance = balance
+                invoice.quota_state = "reserved"
         invoice.save(update_fields=["inventory_state", "quota_state", "quota_balance", "updated_at"])
         return invoice
 
@@ -213,8 +221,12 @@ def _consume_quota(invoice):
 
 def confirm_inventory(invoice, actor=None):
     """Confirma la salida una sola vez. Si falla, la factura sigue validada con inventario pendiente."""
-    invoice = SalesInvoice.objects.get(pk=invoice.pk)
-    if invoice.inventory_state == "confirmed":
+    invoice = SalesInvoice.objects.select_related("company").get(pk=invoice.pk)
+    if (
+        invoice.inventory_state in ("confirmed", "skipped")
+        or getattr(invoice.company, "is_platform_issuer", False)
+        or (invoice.customer_snapshot or {}).get("skip_inventory_deduction")
+    ):
         return invoice
     key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"invoice-stock:{invoice.id}"))
     existing = StockMovement.objects.filter(company=invoice.company, idempotency_key=key).first()
@@ -459,7 +471,7 @@ def process_attempt(attempt_id, actor=None):
             )
             release_resources(invoice)
             return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
-        query = urlencode({"client_uuid": link.matias_client_uuid})
+        query = urlencode({"client_uuid": link.matias_client_uuid}) if link and link.matias_client_uuid else ""
         prior_rejected_uuid = (
             invoice.emission_attempts.filter(
                 status=InvoiceEmissionAttempt.STATUS_REJECTED,
@@ -471,7 +483,8 @@ def process_attempt(attempt_id, actor=None):
             or ""
         )
         is_patch_retry = bool(prior_rejected_uuid)
-        endpoint = f"/auto-increment/invoices/{prior_rejected_uuid}?{query}" if is_patch_retry else f"/auto-increment/invoices?{query}"
+        base_endpoint = f"/auto-increment/invoices/{prior_rejected_uuid}" if is_patch_retry else "/auto-increment/invoices"
+        endpoint = f"{base_endpoint}?{query}" if query else base_endpoint
         method = "PATCH" if is_patch_retry else "POST"
         SalesInvoice.objects.filter(pk=invoice.pk).update(status=SalesInvoice.STATUS_SENDING, sent_at=timezone.now(), updated_at=timezone.now())
         try:
@@ -672,7 +685,7 @@ def reconcile_attempt(attempt_id, actor=None):
     q_res = query_matias_status(
         connection,
         token=token,
-        client_uuid=link.matias_client_uuid,
+        client_uuid=link.matias_client_uuid if link else "",
         lookup_uuid=lookup,
         track_id=track_id,
         zip_key=zip_key,

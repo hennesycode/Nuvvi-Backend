@@ -257,7 +257,6 @@ class PasswordSetupView(APIView):
             password_setup_token_hash=token_hash,
             password_setup_used_at__isnull=True,
             password_setup_expires_at__gt=timezone.now(),
-            is_staff=True,
         ).first()
 
     @extend_schema(responses={200: PasswordSetupInfoSerializer, 404: DetailResponseSerializer})
@@ -265,7 +264,7 @@ class PasswordSetupView(APIView):
         user = self.get_user(token)
         if not user:
             return Response({"detail": "El enlace no es válido o expiró."}, status=status.HTTP_404_NOT_FOUND)
-        return Response({"full_name": user.full_name, "email": user.email})
+        return Response({"full_name": user.full_name, "email": user.email, "username": user.username or user.identification_number or user.email, "identification_type": (user.identification_type or "").upper(), "identification_number": user.identification_number or "", "is_company_account": not user.is_staff})
 
     @extend_schema(request=PasswordSetupSerializer, responses={200: DetailResponseSerializer, 404: DetailResponseSerializer})
     def post(self, request, token):

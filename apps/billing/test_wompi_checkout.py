@@ -1,0 +1,216 @@
+import hashlib
+import json
+
+from django.test import override_settings
+from rest_framework.test import APITestCase
+
+from apps.leads.models import Lead
+from apps.plans.models import Plan
+
+from .models import CheckoutOrder, WompiGatewayConfig
+from .wompi_checkout import compute_wompi_integrity_signature, verify_wompi_event_checksum
+
+
+class WompiCheckoutTests(APITestCase):
+    def setUp(self):
+        self.plan = Plan.objects.create(
+            code="test-negocio",
+            name="NUVVI Negocio",
+            plan_type="invoicing",
+            catalog_status=Plan.CatalogStatus.PUBLISHED,
+            visibility=Plan.Visibility.PUBLIC,
+            monthly_price="39900.00",
+            yearly_price="359000.00",
+            max_documents_per_month=50,
+            is_active=True,
+        )
+        self.cfg = WompiGatewayConfig.objects.create(
+            singleton_key="wompi",
+            environment=WompiGatewayConfig.Environment.SANDBOX,
+            is_enabled=True,
+            public_key="pub_test_demo123456",
+            enabled_methods={"nequi": True, "pse": True, "visa": False},
+        )
+
+    def test_public_methods_only_exposes_enabled_methods_and_no_secrets(self):
+        res = self.client.get("/api/public/checkout/wompi-methods/")
+        self.assertEqual(res.status_code, 200)
+        keys = [m["key"] for m in res.data["methods"]]
+        self.assertEqual(set(keys), {"nequi", "pse"})
+        self.assertNotIn("private_key", res.data)
+        self.assertNotIn("integrity_secret", res.data)
+        self.assertNotIn("events_secret", res.data)
+
+        # Disabling PSE immediately removes it from public checkout
+        self.cfg.enabled_methods = {"nequi": True, "pse": False}
+        self.cfg.save(update_fields=["enabled_methods"])
+        res2 = self.client.get("/api/public/checkout/wompi-methods/")
+        keys2 = [m["key"] for m in res2.data["methods"]]
+        self.assertEqual(keys2, ["nequi"])
+
+    def test_order_creation_uses_server_price_and_rejects_disabled_method(self):
+        lead = Lead.objects.create(
+            source="comenzar",
+            first_name="Laura",
+            last_name="Gómez",
+            email="laura@empresa.co",
+            phone="+573001234567",
+            funnel_stage=Lead.FunnelStage.STEP_3,
+        )
+        billing = {
+            "person_type": "juridica",
+            "document_type": "NIT",
+            "document_number": "800.197.268",
+            "legal_name": "Comercializadora Nuvvi S.A.S.",
+            "email": "facturas@nuvvi.co",
+            "phone": "3001234567",
+            "department": "Antioquia",
+            "city": "Medellín",
+            "address": "Cra 43A # 1-50",
+            "tax_regime": "responsable_iva",
+        }
+
+        # Disabled method rejected
+        bad = self.client.post(
+            "/api/public/checkout/orders/",
+            {
+                "offer_kind": "plan",
+                "offer_id": self.plan.id,
+                "billing_cycle": "monthly",
+                "payment_method_key": "visa",
+                "billing_data": billing,
+            },
+            format="json",
+        )
+        self.assertEqual(bad.status_code, 400)
+
+        # Valid order ignores any tampered client amount
+        res = self.client.post(
+            "/api/public/checkout/orders/",
+            {
+                "offer_kind": "plan",
+                "offer_id": self.plan.id,
+                "billing_cycle": "monthly",
+                "amount_in_cents": 100,  # tampered!
+                "payment_method_key": "nequi",
+                "session_token": str(lead.session_token),
+                "billing_data": billing,
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(res.data["order"]["amount_in_cents"], 3990000)
+        order = CheckoutOrder.objects.get(reference=res.data["order"]["reference"])
+        self.assertEqual(order.billing_data["document_number"], "800197268")
+        self.assertEqual(order.billing_data["verification_digit"], "4")
+        lead.refresh_from_db()
+        self.assertEqual(lead.funnel_stage, Lead.FunnelStage.PENDING_PAYMENT)
+
+    def test_integrity_signature_and_webhook_checksum(self):
+        sig = compute_wompi_integrity_signature("REF-1", 3990000, "COP", "test_integrity_xyz")
+        expected = hashlib.sha256(b"REF-13990000COPtest_integrity_xyz").hexdigest()
+        self.assertEqual(sig, expected)
+
+        payload = {
+            "event": "transaction.updated",
+            "data": {"transaction": {"id": "tx-1", "status": "APPROVED", "amount_in_cents": 3990000}},
+            "signature": {
+                "properties": ["transaction.id", "transaction.status", "transaction.amount_in_cents"],
+            },
+            "timestamp": 1700000000,
+        }
+        checksum = hashlib.sha256(b"tx-1APPROVED39900001700000000test_events_secret").hexdigest()
+        self.assertTrue(verify_wompi_event_checksum(payload, "test_events_secret", checksum))
+        self.assertFalse(verify_wompi_event_checksum(payload, "wrong_secret", checksum))
+
+    @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+    def test_approved_order_provisions_customer_user_and_password_setup_link(self):
+        from django.contrib.auth import get_user_model
+        from django.core import mail
+        from .wompi_checkout import _sync_order_status
+
+        User = get_user_model()
+        order = CheckoutOrder.objects.create(
+            reference="NVV-TEST-PROV-1",
+            environment="sandbox",
+            offer_kind="plan",
+            offer_id=self.plan.id,
+            offer_name=self.plan.name,
+            billing_cycle="monthly",
+            currency="COP",
+            amount_in_cents=3990000,
+            selected_method_key="nequi",
+            wompi_payment_type="NEQUI",
+            billing_data={
+                "person_type": "juridica",
+                "document_type": "NIT",
+                "document_number": "901234567",
+                "verification_digit": "7",
+                "legal_name": "Empresa Demo S.A.S.",
+                "email": "facturas@empresademo.co",
+                "phone": "3001234567",
+                "department": "Antioquia",
+                "city": "Medellín",
+                "address": "Cra 43A # 1-50",
+                "tax_regime": "responsable_iva",
+            },
+            account_data={
+                "same_as_billing": False,
+                "first_name": "Sofía",
+                "last_name": "Gómez",
+                "document_type": "CC",
+                "document_number": "1020345678",
+                "email": "sofia@empresademo.co",
+                "phone": "3112223344",
+            },
+        )
+
+        _sync_order_status(order, {"id": "tx-ok-1", "status": "APPROVED", "payment_method_type": "NEQUI"})
+        order.refresh_from_db()
+        self.assertEqual(order.status, CheckoutOrder.Status.APPROVED)
+        self.assertIsNotNone(order.provisioned_user_id)
+        self.assertIsNotNone(order.provisioned_tenant_id)
+        self.assertIsNotNone(order.provisioned_company_id)
+        self.assertIsNotNone(order.provisioned_subscription_id)
+        self.assertIsNotNone(order.welcome_email_sent_at)
+
+        sub = order.provisioned_subscription
+        self.assertEqual(sub.status, "active")
+        self.assertEqual(sub.tenant_id, order.provisioned_tenant_id)
+        self.assertEqual(sub.payments.filter(status="confirmed", provider="wompi").count(), 1)
+        self.assertGreater(sub.current_period_end, sub.current_period_start)
+
+        user = User.objects.get(pk=order.provisioned_user_id)
+        self.assertEqual(user.email, "sofia@empresademo.co")
+        self.assertEqual(user.username, "1020345678")
+        self.assertFalse(user.is_staff)
+        self.assertFalse(user.has_usable_password())
+
+        # Email sent with password setup link (not plain password), next billing date and billing email note
+        self.assertEqual(len(mail.outbox), 1)
+        sent = mail.outbox[0]
+        self.assertEqual(sent.to, ["sofia@empresademo.co"])
+        self.assertIn("1020345678", sent.body)
+        self.assertIn("facturas@empresademo.co", sent.body)
+        self.assertIn("Próxima fecha de pago", sent.body)
+        self.assertIn("/crear-contrasena/", sent.body)
+
+        # Extract token and verify customer (is_staff=False) can set password
+        token = sent.body.split("/crear-contrasena/")[1].split()[0].strip()
+        info_res = self.client.get(f"/api/auth/set-password/{token}/")
+        self.assertEqual(info_res.status_code, 200)
+        self.assertEqual(info_res.data["username"], "1020345678")
+        self.assertTrue(info_res.data["is_company_account"])
+
+        pwd_res = self.client.post(
+            f"/api/auth/set-password/{token}/",
+            {"password": "PasswordFuerte2026*", "password_confirm": "PasswordFuerte2026*"},
+            format="json",
+        )
+        self.assertEqual(pwd_res.status_code, 200)
+        user.refresh_from_db()
+        self.assertTrue(user.check_password("PasswordFuerte2026*"))
+
+        # Idempotency: re-syncing APPROVED must NOT send a duplicate email
+        _sync_order_status(order, {"id": "tx-ok-1", "status": "APPROVED", "payment_method_type": "NEQUI"})
+        self.assertEqual(len(mail.outbox), 1)
