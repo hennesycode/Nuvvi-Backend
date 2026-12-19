@@ -491,6 +491,17 @@ class PublicWompiMethodsView(APIView):
         has_private = bool(cfg.encrypted_private_key)
         ready = bool(cfg.is_enabled and cfg.public_key and len(methods) > 0 and (has_integrity or has_private))
 
+        if ready:
+            reason = ""
+        elif not cfg.is_enabled:
+            reason = "La pasarela Wompi está pausada en Configuración → Métodos de pago. Activa el interruptor para habilitar cobros."
+        elif not cfg.public_key:
+            reason = "Falta la llave pública de Wompi en Configuración → Métodos de pago."
+        elif not (has_integrity or has_private):
+            reason = "Falta el Secreto de Integridad o la Llave Privada de Wompi en Configuración → Métodos de pago."
+        else:
+            reason = "No hay medios de pago activos en Configuración → Métodos de pago."
+
         acceptance = _fetch_merchant_acceptance(cfg) if (cfg.is_enabled and cfg.public_key) else {}
 
         return Response(
@@ -506,11 +517,7 @@ class PublicWompiMethodsView(APIView):
                     "presigned_acceptance": acceptance.get("presigned_acceptance") or {},
                     "presigned_personal_data_auth": acceptance.get("presigned_personal_data_auth") or {},
                 },
-                "reason": (
-                    ""
-                    if ready
-                    else "La pasarela de pagos Wompi no tiene credenciales o métodos habilitados actualmente."
-                ),
+                "reason": reason,
             }
         )
 
