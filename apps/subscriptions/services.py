@@ -210,6 +210,27 @@ def _activate_fully_paid_period(subscription, start, end, actor):
         except ValidationError:
             pass
     ensure_invoicing_module_balance(subscription)
+
+    # Auto-convert any matching open Lead(s) in /admin/prospectos when subscription activates
+    try:
+        from apps.leads.services import mark_matching_leads_converted
+
+        tenant = subscription.tenant
+        if tenant is not None:
+            mark_matching_leads_converted(
+                emails=[tenant.email or ""],
+                document_numbers=[tenant.nit or ""],
+                phones=[tenant.phone or ""],
+                reason=f"Convertido automáticamente por activación de suscripción (#{subscription.id}).",
+                metadata={
+                    "source": "subscription_activated",
+                    "subscription_id": subscription.id,
+                    "plan_name": (subscription.plan_snapshot or {}).get("name") or "",
+                },
+                actor=actor,
+            )
+    except Exception:
+        pass
     return True
 
 

@@ -97,6 +97,56 @@ class LeadFlowTests(APITestCase):
         self.assertEqual(lead.first_name, "Laura Sofía")
         self.assertEqual(lead.funnel_stage, "step_2")
 
+    def test_re_registration_reuses_open_lead_and_auto_converts_on_payment(self):
+        from .services import mark_matching_leads_converted
+
+        # First visit creates open lead
+        res1 = self.client.post(
+            "/api/public/leads/",
+            {
+                "source": "comenzar",
+                "first_name": "ALEJANDRO",
+                "last_name": "MARTINEZ",
+                "phone": "+573003117559",
+                "email": "alejandro@empresa.co",
+                "accepted_terms": True,
+                "accepted_privacy": True,
+                "document_type": "CC",
+                "document_number": "1006858288",
+                "funnel_stage": "pending_payment",
+            },
+            format="json",
+        )
+        self.assertEqual(res1.status_code, 201)
+        token1 = res1.data["session_token"]
+        lead_id = Lead.objects.get(session_token=token1).id
+
+        # Customer comes back in a NEW browser session (no session_token) -> reuses open lead!
+        res2 = self.client.post(
+            "/api/public/leads/",
+            {
+                "source": "comenzar",
+                "first_name": "ALEJANDRO",
+                "email": "ALEJANDRO@EMPRESA.CO",
+                "funnel_stage": "step_1",
+            },
+            format="json",
+        )
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.data["session_token"], token1)
+        self.assertEqual(Lead.objects.count(), 1)
+
+        # Payment/subscription activation converts lead automatically (even without session_token)
+        converted = mark_matching_leads_converted(
+            document_numbers=["1006858288"],
+            reason="Pago Wompi aprobado.",
+        )
+        self.assertEqual(converted, 1)
+        lead = Lead.objects.get(pk=lead_id)
+        self.assertEqual(lead.status, Lead.Status.CONVERTED)
+        self.assertEqual(lead.funnel_stage, Lead.FunnelStage.COMPLETED)
+        self.assertTrue(lead.activities.filter(activity_type="status_changed").exists())
+
     def test_admin_endpoints_reject_anonymous_and_company_users(self):
         self.assertEqual(self.client.get("/api/leads/").status_code, 401)
         self.client.force_authenticate(user=self.company_user)

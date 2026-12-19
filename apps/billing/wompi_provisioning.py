@@ -596,6 +596,40 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
             )
             token_to_send = raw_token
 
+    # Auto-convert any matching open Lead(s) in /admin/prospectos
+    try:
+        from apps.leads.services import mark_matching_leads_converted
+
+        billing_data = order.billing_data or {}
+        acct_data = order.account_data or {}
+        mark_matching_leads_converted(
+            lead_id=order.lead_id,
+            emails=[
+                str(billing_data.get("email") or ""),
+                str(acct_data.get("email") or ""),
+                user.email if user else "",
+            ],
+            document_numbers=[
+                str(billing_data.get("document_number") or ""),
+                str(acct_data.get("document_number") or ""),
+                user.identification_number if user else "",
+            ],
+            phones=[
+                str(billing_data.get("phone") or ""),
+                str(acct_data.get("phone") or ""),
+                user.phone_number if user else "",
+            ],
+            reason=f"Convertido automáticamente por pago Wompi aprobado ({order.reference} · {order.offer_name}).",
+            metadata={
+                "source": "wompi_approved",
+                "order_reference": order.reference,
+                "wompi_transaction_id": order.wompi_transaction_id,
+                "subscription_id": subscription.id if subscription else None,
+            },
+        )
+    except Exception:
+        pass
+
     # External side-effects outside DB lock (fail-safe)
     if company is not None and subscription is not None:
         _sync_company_and_quota_with_matias(company, subscription, order)

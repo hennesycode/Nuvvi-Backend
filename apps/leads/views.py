@@ -13,6 +13,7 @@ from rest_framework.throttling import AnonRateThrottle
 from rest_framework.views import APIView
 
 from .models import Lead, LeadActivity
+from .services import find_reusable_open_lead
 from .serializers import (
     LeadAdminUpdateSerializer,
     LeadAssigneeSerializer,
@@ -66,6 +67,13 @@ class PublicLeadCaptureView(APIView):
 
         token = data.get("session_token") or uuid.uuid4()
         lead = Lead.objects.select_for_update().filter(session_token=token).first()
+        if lead is None:
+            # If the same person restarts /comenzar on another tab/device, reuse their open lead instead of duplicating
+            lead = find_reusable_open_lead(
+                email=data.get("email") or "",
+                document_number=data.get("document_number") or "",
+                phone=data.get("phone") or "",
+            )
         created = False
 
         now = timezone.now()
