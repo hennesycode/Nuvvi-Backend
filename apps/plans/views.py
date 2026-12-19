@@ -23,6 +23,8 @@ class PlanViewSet(ModelViewSet):
     serializer_class = PlanSerializer
 
     def get_permissions(self):
+        if self.action == "commercial_proposals":
+            return [AllowAny()]
         permission = IsAuthenticated if self.action in ("list", "retrieve") else IsSuperAdmin
         return [permission()]
 
