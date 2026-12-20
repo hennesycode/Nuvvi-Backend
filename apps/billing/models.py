@@ -295,7 +295,7 @@ class CheckoutOrder(models.Model):
     wompi_payment_type = models.CharField(max_length=40, blank=True, default="")
     wompi_transaction_id = models.CharField(max_length=120, blank=True, default="", db_index=True)
     wompi_status_raw = models.CharField(max_length=40, blank=True, default="")
-    wompi_payment_link_url = models.URLField(max_length=500, blank=True, default="")
+    wompi_payment_link_url = models.TextField(blank=True, default="")
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
     status_message = models.CharField(max_length=300, blank=True, default="")
 
