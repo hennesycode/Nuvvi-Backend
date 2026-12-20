@@ -36,9 +36,9 @@ fi
 echo "==> Starting application..."
 
 if [ "$ENVIRONMENT" = "production" ]; then
-    echo "==> Running Gunicorn (production)"
-    exec gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 120
+    echo "==> Running Daphne ASGI (production, HTTP + WebSocket)"
+    exec daphne -b 0.0.0.0 -p 8000 --proxy-headers config.asgi:application
 else
-    echo "==> Running Django development server"
+    echo "==> Running Django development server (ASGI + WebSocket)"
     exec python manage.py runserver 0.0.0.0:8000
 fi

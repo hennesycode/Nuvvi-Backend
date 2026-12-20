@@ -1,0 +1,687 @@
+"""Servicios de dominio de NuvviPay: suscripción, vinculación, movimientos y broadcast."""
+from __future__ import annotations
+
+import hashlib
+import logging
+import secrets
+import uuid
+from datetime import datetime, time, timedelta
+
+from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
+from django.conf import settings
+from django.core.cache import cache
+from django.db import IntegrityError, transaction
+from django.db.models import Count, Q, Sum
+from django.utils import timezone
+from rest_framework.exceptions import PermissionDenied
+from rest_framework_simplejwt.authentication import JWTAuthentication
+
+from apps.companies.models import Company
+from apps.subscriptions.models import Subscription
+from apps.subscriptions.services import subscription_has_paid_access_at
+from apps.tenants.models import TenantUser
+from apps.tenants.portal_access import authorized_companies
+
+from .models import NuvviPayConfig, NuvviPayDevice, NuvviPayMovement, NuvviPayPairingCode
+
+logger = logging.getLogger("django")
+
+PAIRING_TTL_MINUTES = 10
+ONLINE_TTL_SECONDS = 90
+PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+STATUS_LABELS = {
+    "pending": "Pendiente",
+    "active": "Activa",
+    "past_due": "Vencida",
+    "inactive": "Inactiva",
+    "archived": "Archivada",
+    "trialing": "Prueba",
+    "suspended": "Suspendida",
+    "canceled": "Cancelada",
+    "expired": "Expirada",
+}
+
+
+class NuvviPayError(Exception):
+    """Error de dominio con código estable para API y WebSocket."""
+
+    def __init__(self, code: str, detail: str, status_code: int = 400, extra: dict | None = None):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+        self.status_code = status_code
+        self.extra = extra or {}
+
+    def as_dict(self) -> dict:
+        payload = {"code": self.code, "detail": self.detail}
+        payload.update(self.extra)
+        return payload
+
+
+def company_group_name(company_id) -> str:
+    return f"nuvvipay_company_{str(company_id).replace('-', '')}"
+
+
+def _iso(value):
+    return value.isoformat() if value else None
+
+
+def _role_info(user, company: Company) -> tuple[str, str]:
+    if company.owner_user_id == user.id:
+        return TenantUser.Role.OWNER, TenantUser.Role.OWNER.label
+    membership = TenantUser.objects.filter(
+        tenant=company.tenant,
+        user=user,
+        is_active=True,
+    ).first()
+    if not membership:
+        raise PermissionDenied("No tienes autorización para operar sobre esta empresa.")
+    return membership.role, membership.get_role_display()
+
+
+def resolve_company_for_user(user, company_id=None):
+    """Resuelve una empresa autorizada (nunca confía en un company_id arbitrario)."""
+    companies = authorized_companies(user)
+    if company_id:
+        try:
+            uuid.UUID(str(company_id))
+        except (ValueError, TypeError) as exc:
+            raise PermissionDenied("No tienes autorización para acceder a esta empresa.") from exc
+        company = companies.filter(pk=company_id).first()
+        if not company:
+            raise PermissionDenied("No tienes autorización para acceder a esta empresa.")
+    else:
+        listed = list(companies[:2])
+        if not listed:
+            raise PermissionDenied("No tienes una empresa activa asociada.")
+        company = listed[0]
+    role, role_label = _role_info(user, company)
+    return company, company.tenant, role, role_label
+
+
+def get_company_for_user(user, company_id=None):
+    return resolve_company_for_user(user, company_id)[0]
+
+
+def get_or_create_config(company: Company) -> NuvviPayConfig:
+    config, _ = NuvviPayConfig.objects.get_or_create(company=company)
+    return config
+
+
+def serialize_config(config: NuvviPayConfig) -> dict:
+    return {
+        "is_active": config.is_active,
+        "capture_notifications": config.capture_notifications,
+        "capture_sms": config.capture_sms,
+        "local_alerts_enabled": config.local_alerts_enabled,
+        "updated_at": _iso(config.updated_at),
+    }
+
+
+def device_online_cache_key(device_id) -> str:
+    return f"nuvvipay:device:online:{device_id}"
+
+
+def device_is_online(device_id) -> bool:
+    return bool(cache.get(device_online_cache_key(device_id)))
+
+
+def serialize_device(device: NuvviPayDevice) -> dict:
+    return {
+        "id": str(device.id),
+        "name": device.name or device.device_uid,
+        "device_uid": device.device_uid,
+        "platform": device.platform,
+        "platform_label": device.platform_label,
+        "app_version": device.app_version,
+        "is_active": device.is_active,
+        "is_online": bool(device.is_active and device_is_online(device.id)),
+        "last_seen_at": _iso(device.last_seen_at),
+        "last_sync_at": _iso(device.last_sync_at),
+        "revoked_at": _iso(device.revoked_at),
+        "created_at": _iso(device.created_at),
+        "paired_by_name": device.paired_by.full_name if device.paired_by_id else "",
+    }
+
+
+def serialize_movement(movement: NuvviPayMovement) -> dict:
+    return {
+        "id": str(movement.id),
+        "client_event_id": movement.client_event_id,
+        "source": movement.source,
+        "source_label": movement.get_source_display(),
+        "kind": movement.kind,
+        "kind_label": movement.get_kind_display(),
+        "amount_cop": movement.amount_cop,
+        "sender_name": movement.sender_name,
+        "title": movement.title,
+        "body": movement.body,
+        "raw_text": movement.raw_text,
+        "received_at": _iso(movement.received_at),
+        "created_at": _iso(movement.created_at),
+        "confidence": round(float(movement.confidence or 0), 4),
+        "rule": movement.rule,
+        "reason": movement.reason,
+        "device_id": str(movement.device_id) if movement.device_id else None,
+        "device_name": movement.device.name if movement.device_id and movement.device else "",
+        "company_id": str(movement.company_id),
+    }
+
+
+def get_subscription_summary(company: Company) -> dict:
+    """Evalúa la cobertura real de suscripción con el contrato compartido de billing."""
+    if not company.tenant_id:
+        return {
+            "exists": False,
+            "id": None,
+            "status": "",
+            "status_label": "Sin suscripción",
+            "plan_name": "",
+            "billing_cycle": "",
+            "current_period_start": None,
+            "current_period_end": None,
+            "is_active": False,
+            "access_covered": False,
+            "reason": "La empresa no tiene un tenant con suscripción asociada.",
+        }
+    sub = (
+        Subscription.objects.select_related("plan", "bundle")
+        .filter(tenant_id=company.tenant_id)
+        .exclude(status=Subscription.Status.ARCHIVED)
+        .order_by("-created_at")
+        .first()
+    )
+    if not sub:
+        return {
+            "exists": False,
+            "id": None,
+            "status": "",
+            "status_label": "Sin suscripción",
+            "plan_name": "",
+            "billing_cycle": "",
+            "current_period_start": None,
+            "current_period_end": None,
+            "is_active": False,
+            "access_covered": False,
+            "reason": "La empresa aún no tiene una suscripción Nuvvi registrada.",
+        }
+
+    is_active = bool(subscription_has_paid_access_at(sub, company=company))
+    reason = ""
+    if not is_active:
+        status = sub.status
+        if status not in (Subscription.Status.ACTIVE, Subscription.Status.PAST_DUE):
+            reason = f"La suscripción está en estado {STATUS_LABELS.get(status, status)}."
+        elif not sub.current_period_start or not sub.current_period_end or not (
+            sub.current_period_start <= timezone.now() < sub.current_period_end + timedelta(days=5)
+        ):
+            reason = "El período actual de la suscripción no está vigente."
+        else:
+            reason = "La suscripción no tiene un pago confirmado que cubra el período actual."
+
+    plan_name = (sub.plan_snapshot or {}).get("name") or (sub.plan.name if sub.plan_id else "")
+    return {
+        "exists": True,
+        "id": sub.pk,
+        "status": sub.status,
+        "status_label": STATUS_LABELS.get(sub.status, sub.status),
+        "plan_name": plan_name,
+        "billing_cycle": sub.billing_cycle,
+        "current_period_start": _iso(sub.current_period_start),
+        "current_period_end": _iso(sub.current_period_end),
+        "auto_renew": sub.auto_renew,
+        "is_active": is_active,
+        "access_covered": is_active,
+        "reason": reason,
+    }
+
+
+def require_active_subscription(company: Company) -> dict:
+    summary = get_subscription_summary(company)
+    if not summary["is_active"]:
+        raise NuvviPayError(
+            "subscription_required",
+            "Tu suscripción Nuvvi debe estar activa para usar NuvviPay.",
+            status_code=403,
+            extra={"subscription": summary},
+        )
+    return summary
+
+
+def get_authorized_company_options(user) -> list[dict]:
+    items = []
+    for company in authorized_companies(user):
+        role, role_label = _role_info(user, company)
+        summary = get_subscription_summary(company)
+        items.append(
+            {
+                "id": str(company.id),
+                "tenant_id": company.tenant_id,
+                "legal_name": company.legal_name,
+                "trade_name": company.trade_name,
+                "nit": company.nit,
+                "verification_digit": company.verification_digit,
+                "role": role,
+                "role_label": role_label,
+                "subscription": summary,
+                "has_active_subscription": summary["is_active"],
+            }
+        )
+    return items
+
+
+def create_pairing_code(company: Company, user) -> NuvviPayPairingCode:
+    now = timezone.now()
+    with transaction.atomic():
+        # Un código nuevo invalida los códigos anteriores aún no usados de la empresa.
+        NuvviPayPairingCode.objects.filter(
+            company=company,
+            used_at__isnull=True,
+            expires_at__gt=now,
+        ).update(expires_at=now)
+        for _ in range(12):
+            code = "".join(secrets.choice(PAIRING_ALPHABET) for _ in range(6))
+            if not NuvviPayPairingCode.objects.filter(code=code).exists():
+                return NuvviPayPairingCode.objects.create(
+                    tenant=company.tenant,
+                    company=company,
+                    code=code,
+                    created_by=user,
+                    expires_at=now + timedelta(minutes=PAIRING_TTL_MINUTES),
+                )
+    raise NuvviPayError("pairing_code_error", "No se pudo generar el código de vinculación.", 500)
+
+
+def serialize_pairing(pairing: NuvviPayPairingCode | None) -> dict | None:
+    if not pairing:
+        return None
+    remaining = max(0, int((pairing.expires_at - timezone.now()).total_seconds()))
+    return {
+        "code": pairing.code,
+        "expires_at": _iso(pairing.expires_at),
+        "expires_in_seconds": remaining,
+        "created_at": _iso(pairing.created_at),
+    }
+
+
+def get_active_pairing(company: Company) -> NuvviPayPairingCode | None:
+    now = timezone.now()
+    return (
+        NuvviPayPairingCode.objects.filter(
+            company=company,
+            used_at__isnull=True,
+            expires_at__gt=now,
+        )
+        .order_by("-created_at")
+        .first()
+    )
+
+
+def claim_pairing_code(
+    user,
+    *,
+    code: str,
+    device_uid: str,
+    name: str,
+    platform: str,
+    app_version: str,
+):
+    normalized_code = (code or "").strip().upper()
+    if not normalized_code:
+        raise NuvviPayError("invalid_pairing_code", "Ingresa el código de vinculación.", 400)
+    pairing = (
+        NuvviPayPairingCode.objects.select_related("company", "tenant")
+        .filter(code=normalized_code)
+        .first()
+    )
+    if not pairing:
+        raise NuvviPayError("invalid_pairing_code", "El código de vinculación no es válido.", 400)
+    company, tenant, _, _ = resolve_company_for_user(user, str(pairing.company_id))
+    require_active_subscription(company)
+    if pairing.used_at is not None:
+        raise NuvviPayError("pairing_code_used", "Este código ya fue utilizado. Genera uno nuevo en NuvviPay.", 400)
+    if pairing.expires_at <= timezone.now():
+        raise NuvviPayError("pairing_code_expired", "El código expiró. Genera uno nuevo en NuvviPay.", 400)
+
+    platform_value = platform if platform in NuvviPayDevice.Platform.values else NuvviPayDevice.Platform.UNKNOWN
+    clean_uid = (device_uid or "").strip()[:120]
+    if not clean_uid:
+        raise NuvviPayError("invalid_device", "El identificador del dispositivo es requerido.", 400)
+    clean_name = (name or "").strip()[:120] or ("Android · NuvviPay" if platform_value == "android" else "iPhone · NuvviPay")
+
+    with transaction.atomic():
+        locked = NuvviPayPairingCode.objects.select_for_update().get(pk=pairing.pk)
+        if locked.used_at is not None:
+            raise NuvviPayError("pairing_code_used", "Este código ya fue utilizado. Genera uno nuevo en NuvviPay.", 400)
+        if locked.expires_at <= timezone.now():
+            raise NuvviPayError("pairing_code_expired", "El código expiró. Genera uno nuevo en NuvviPay.", 400)
+        locked.used_at = timezone.now()
+        locked.used_by = user
+        locked.save(update_fields=["used_at", "used_by"])
+
+        device, _ = NuvviPayDevice.objects.select_for_update().get_or_create(
+            company=company,
+            device_uid=clean_uid,
+            defaults={
+                "tenant": tenant,
+                "name": clean_name,
+                "platform": platform_value,
+                "app_version": (app_version or "").strip()[:40],
+                "paired_by": user,
+                "is_active": True,
+            },
+        )
+        device.tenant = tenant
+        device.name = clean_name
+        device.platform = platform_value
+        device.app_version = (app_version or "").strip()[:40]
+        device.paired_by = user
+        device.is_active = True
+        device.revoked_at = None
+        device.last_seen_at = timezone.now()
+        device.save()
+
+    broadcast_device_updated(device)
+    return device, company, tenant, locked
+
+
+def get_active_device(company: Company, device_id) -> NuvviPayDevice | None:
+    if not device_id:
+        return None
+    try:
+        parsed = uuid.UUID(str(device_id))
+    except (ValueError, TypeError):
+        return None
+    return NuvviPayDevice.objects.filter(
+        pk=parsed,
+        company=company,
+        is_active=True,
+    ).first()
+
+
+def revoke_device(company: Company, device_id) -> NuvviPayDevice:
+    device = get_active_device(company, device_id)
+    if not device:
+        raise NuvviPayError("device_not_found", "El dispositivo no existe o ya fue desvinculado.", 404)
+    device.is_active = False
+    device.revoked_at = timezone.now()
+    device.save(update_fields=["is_active", "revoked_at", "updated_at"])
+    cache.delete(device_online_cache_key(device.id))
+    broadcast_device_updated(device)
+    broadcast_company(
+        company.id,
+        {
+            "type": "nuvvipay.device.revoked",
+            "device": serialize_device(device),
+        },
+    )
+    return device
+
+
+def mark_device_online(device: NuvviPayDevice) -> NuvviPayDevice:
+    cache.set(device_online_cache_key(device.id), True, timeout=ONLINE_TTL_SECONDS)
+    now = timezone.now()
+    NuvviPayDevice.objects.filter(pk=device.pk).update(last_seen_at=now, updated_at=now)
+    device.last_seen_at = now
+    return device
+
+
+def mark_device_seen(device: NuvviPayDevice, *, sync: bool = False) -> None:
+    cache.set(device_online_cache_key(device.id), True, timeout=ONLINE_TTL_SECONDS)
+    now = timezone.now()
+    fields = {"last_seen_at": now, "updated_at": now}
+    if sync:
+        fields["last_sync_at"] = now
+    NuvviPayDevice.objects.filter(pk=device.pk).update(**fields)
+    device.last_seen_at = now
+    if sync:
+        device.last_sync_at = now
+
+
+def mark_device_offline(device: NuvviPayDevice | None) -> NuvviPayDevice | None:
+    if not device:
+        return None
+    cache.delete(device_online_cache_key(device.id))
+    fresh = NuvviPayDevice.objects.filter(pk=device.pk).first()
+    return fresh or device
+
+
+def update_config(company: Company, data: dict, user) -> NuvviPayConfig:
+    config = get_or_create_config(company)
+    allowed = ("is_active", "capture_notifications", "capture_sms", "local_alerts_enabled")
+    for field in allowed:
+        if field in data:
+            config.__setattr__(field, bool(data[field]))
+    config.updated_by = user
+    config.save()
+    payload = serialize_config(config)
+    broadcast_company(
+        company.id,
+        {"type": "nuvvipay.config.updated", "config": payload},
+    )
+    return config
+
+
+def movement_stats(company: Company) -> dict:
+    now = timezone.localtime()
+    start_today = timezone.make_aware(datetime.combine(now.date(), time.min))
+    base = NuvviPayMovement.objects.filter(company=company)
+    today = base.filter(received_at__gte=start_today)
+    today_agg = today.aggregate(total=Sum("amount_cop"), count=Count("id"))
+    total_agg = base.aggregate(total=Sum("amount_cop"), count=Count("id"))
+    by_source = {
+        row["source"]: {"count": row["count"], "total": int(row["total"] or 0)}
+        for row in today.values("source").annotate(count=Count("id"), total=Sum("amount_cop"))
+    }
+    devices = list(NuvviPayDevice.objects.filter(company=company, is_active=True))
+    online = sum(1 for device in devices if device_is_online(device.id))
+    return {
+        "today_count": int(today_agg["count"] or 0),
+        "today_total": int(today_agg["total"] or 0),
+        "nequi_today_count": int(by_source.get("nequi", {}).get("count", 0)),
+        "nequi_today_total": int(by_source.get("nequi", {}).get("total", 0)),
+        "daviplata_today_count": int(by_source.get("daviplata", {}).get("count", 0)),
+        "daviplata_today_total": int(by_source.get("daviplata", {}).get("total", 0)),
+        "total_count": int(total_agg["count"] or 0),
+        "total_amount": int(total_agg["total"] or 0),
+        "active_devices": len(devices),
+        "online_devices": online,
+    }
+
+
+def _normalize_received_at(value):
+    if value is None or value == "":
+        return timezone.now()
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        from django.utils.dateparse import parse_datetime
+
+        dt = parse_datetime(str(value).strip())
+        if dt is None:
+            raise NuvviPayError("validation_error", "received_at no tiene un formato ISO-8601 válido.", 400)
+    if timezone.is_naive(dt):
+        dt = timezone.make_aware(dt, timezone.get_current_timezone())
+    return dt
+
+
+def create_movement(company: Company, tenant, device: NuvviPayDevice, validated_data: dict):
+    """Crea un movimiento de forma idempotente por dispositivo + client_event_id."""
+    fresh_device = NuvviPayDevice.objects.filter(
+        pk=device.pk if device else None,
+        company=company,
+        is_active=True,
+    ).first()
+    if not fresh_device:
+        code = "device_revoked" if device and not device.is_active else "device_not_linked"
+        raise NuvviPayError(
+            code,
+            "Este dispositivo no está vinculado o fue desvinculado de NuvviPay.",
+            403,
+        )
+    device = fresh_device
+    client_event_id = str(validated_data.get("client_event_id") or "").strip()[:120]
+    if not client_event_id:
+        raise NuvviPayError("validation_error", "client_event_id es requerido.", 400)
+    idempotency_key = hashlib.sha256(
+        f"{company.id}|{device.id}|{client_event_id}".encode("utf-8"),
+    ).hexdigest()
+    existing = NuvviPayMovement.objects.select_related("device").filter(idempotency_key=idempotency_key).first()
+    if existing:
+        return existing, False
+
+    received_at = _normalize_received_at(validated_data.get("received_at"))
+    payload = {
+        "tenant": tenant,
+        "company": company,
+        "device": device,
+        "idempotency_key": idempotency_key,
+        "client_event_id": client_event_id,
+        "source": validated_data["source"],
+        "kind": validated_data.get("kind") or NuvviPayMovement.Kind.NOTIFICATION,
+        "amount_cop": int(validated_data["amount_cop"]),
+        "sender_name": str(validated_data.get("sender_name") or "").strip()[:160],
+        "title": str(validated_data.get("title") or "").strip()[:255],
+        "body": str(validated_data.get("body") or "")[:4000],
+        "raw_text": str(validated_data.get("raw_text") or "")[:8000],
+        "received_at": received_at,
+        "confidence": max(0.0, min(1.0, float(validated_data.get("confidence") or 0))),
+        "rule": str(validated_data.get("rule") or "").strip()[:255],
+        "reason": str(validated_data.get("reason") or "")[:1000],
+    }
+    try:
+        with transaction.atomic():
+            movement = NuvviPayMovement.objects.create(**payload)
+            mark_device_seen(device, sync=True)
+    except IntegrityError:
+        movement = NuvviPayMovement.objects.select_related("device").filter(idempotency_key=idempotency_key).first()
+        if movement:
+            return movement, False
+        raise
+    return movement, True
+
+
+def broadcast_company(company_id, event: dict) -> None:
+    try:
+        layer = get_channel_layer()
+        if layer is None:
+            return
+        async_to_sync(layer.group_send)(company_group_name(company_id), event)
+    except Exception as exc:  # El broadcast nunca debe tumbar la petición HTTP.
+        logger.warning("NUVVIPAY: no se pudo emitir evento WebSocket: %s", exc)
+
+
+def broadcast_movement(movement: NuvviPayMovement) -> None:
+    broadcast_company(
+        movement.company_id,
+        {
+            "type": "nuvvipay.movement.created",
+            "movement": serialize_movement(movement),
+        },
+    )
+
+
+def broadcast_device_updated(device: NuvviPayDevice) -> None:
+    broadcast_company(
+        device.company_id,
+        {
+            "type": "nuvvipay.device.updated",
+            "device": serialize_device(device),
+        },
+    )
+
+
+def build_context_payload(user, company_id=None) -> dict:
+    company, tenant, role, role_label = resolve_company_for_user(user, company_id)
+    summary = get_subscription_summary(company)
+    config = get_or_create_config(company)
+    payload = {
+        "company": {
+            "id": str(company.id),
+            "tenant_id": company.tenant_id,
+            "legal_name": company.legal_name,
+            "trade_name": company.trade_name,
+            "nit": company.nit,
+            "verification_digit": company.verification_digit,
+            "role": role,
+            "role_label": role_label,
+        },
+        "subscription": summary,
+        "subscription_active": summary["is_active"],
+        "config": serialize_config(config),
+        "devices": [],
+        "active_pairing": None,
+        "stats": {
+            "today_count": 0,
+            "today_total": 0,
+            "nequi_today_count": 0,
+            "nequi_today_total": 0,
+            "daviplata_today_count": 0,
+            "daviplata_today_total": 0,
+            "total_count": 0,
+            "total_amount": 0,
+            "active_devices": 0,
+            "online_devices": 0,
+        },
+        "server_time": _iso(timezone.now()),
+        "websocket_path": "/ws/nuvvipay/",
+    }
+    if summary["is_active"]:
+        devices = list(
+            NuvviPayDevice.objects.select_related("paired_by")
+            .filter(company=company, is_active=True)
+            .order_by("-created_at"),
+        )
+        payload["devices"] = [serialize_device(device) for device in devices]
+        payload["active_pairing"] = serialize_pairing(get_active_pairing(company))
+        payload["stats"] = movement_stats(company)
+    return payload
+
+
+def authenticate_ws_token(raw_token: str | None):
+    if not raw_token:
+        return None
+    token = raw_token.strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    try:
+        jwt_auth = JWTAuthentication()
+        validated = jwt_auth.get_validated_token(token)
+        user = jwt_auth.get_user(validated)
+        if user and user.is_active:
+            return user
+    except Exception:
+        return None
+    return None
+
+
+def resolve_ws_context(user, company_id=None, device_id=None) -> dict:
+    company, tenant, role, role_label = resolve_company_for_user(user, company_id)
+    summary = get_subscription_summary(company)
+    if not summary["is_active"]:
+        raise NuvviPayError(
+            "subscription_required",
+            "Tu suscripción Nuvvi debe estar activa para conectarte a NuvviPay.",
+            403,
+            {"subscription": summary},
+        )
+    device = None
+    if device_id:
+        device = get_active_device(company, device_id)
+        if not device:
+            raise NuvviPayError(
+                "device_not_linked",
+                "El dispositivo no está vinculado o fue desvinculado.",
+                403,
+            )
+    config = get_or_create_config(company)
+    return {
+        "company": company,
+        "tenant": tenant,
+        "role": role,
+        "role_label": role_label,
+        "subscription": summary,
+        "device": device,
+        "config": config,
+    }

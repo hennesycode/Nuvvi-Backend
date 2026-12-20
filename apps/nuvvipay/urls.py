@@ -1,0 +1,14 @@
+from django.urls import path
+
+from . import views
+
+urlpatterns = [
+    path("app/login/", views.NuvviPayAppLoginView.as_view(), name="nuvvipay-app-login"),
+    path("app/pairing/claim/", views.NuvviPayAppPairingClaimView.as_view(), name="nuvvipay-app-pairing-claim"),
+    path("context/", views.NuvviPayContextView.as_view(), name="nuvvipay-context"),
+    path("config/", views.NuvviPayConfigView.as_view(), name="nuvvipay-config"),
+    path("pairing/", views.NuvviPayPairingCreateView.as_view(), name="nuvvipay-pairing"),
+    path("devices/", views.NuvviPayDeviceListView.as_view(), name="nuvvipay-devices"),
+    path("devices/<uuid:device_id>/revoke/", views.NuvviPayDeviceRevokeView.as_view(), name="nuvvipay-device-revoke"),
+    path("movements/", views.NuvviPayMovementListCreateView.as_view(), name="nuvvipay-movements"),
+]

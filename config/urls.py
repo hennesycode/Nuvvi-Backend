@@ -46,6 +46,7 @@ urlpatterns = [
     path("api/pos/", include("apps.pos.urls")),
     path("api/api-keys/", include("apps.api_keys.urls")),
     path("api/v1/", include("apps.api_keys.v1_urls")),
+    path("api/nuvvipay/", include("apps.nuvvipay.urls")),
     path("api/webhooks/matias/", MatiasWebhookView.as_view(), name="matias-webhook"),
     path("api/webhooks/matias/<uuid:subscription_id>/", MatiasWebhookView.as_view(), name="matias-webhook-scoped"),
     path("api/billing/wompi-config/", WompiConfigView.as_view(), name="wompi-config"),

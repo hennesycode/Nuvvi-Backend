@@ -20,6 +20,7 @@ ALLOWED_HOSTS = env.list("DJANGO_ALLOWED_HOSTS", default=["localhost", "127.0.0.
 ENVIRONMENT = env("ENVIRONMENT", default="development")
 
 INSTALLED_APPS = [
+    "daphne",
     "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
@@ -53,6 +54,7 @@ INSTALLED_APPS = [
     "apps.leads",
     "apps.audit",
     "apps.core",
+    "apps.nuvvipay",
 ]
 
 MIDDLEWARE = [
@@ -101,6 +103,15 @@ CACHES = {
     "default": {
         "BACKEND": "django.core.cache.backends.redis.RedisCache",
         "LOCATION": REDIS_URL,
+    }
+}
+
+# Django Channels / NuvviPay WebSocket (Redis channel layer)
+CHANNEL_REDIS_URL = env("CHANNEL_REDIS_URL", default=REDIS_URL)
+CHANNEL_LAYERS = {
+    "default": {
+        "BACKEND": "channels_redis.core.RedisChannelLayer",
+        "CONFIG": {"hosts": [CHANNEL_REDIS_URL]},
     }
 }
 
