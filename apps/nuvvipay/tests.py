@@ -143,7 +143,14 @@ class NuvviPayLoginAndAccessTests(NuvviPayTestMixin, TransactionTestCase):
         api = APIClient()
         response = api.post(
             "/api/nuvvipay/app/login/",
-            {"email": "cliente@nuvvipay.test", "password": "ClaveSegura123"},
+            {
+                "email": "cliente@nuvvipay.test",
+                "password": "ClaveSegura123",
+                "device_uid": "device-login-1",
+                "name": "Google Pixel 9 Pro XL",
+                "platform": "android",
+                "app_version": "1.0.0",
+            },
             format="json",
         )
         self.assertEqual(response.status_code, 200, response.data)
@@ -154,6 +161,61 @@ class NuvviPayLoginAndAccessTests(NuvviPayTestMixin, TransactionTestCase):
         self.assertEqual(response.data["config"]["is_active"], True)
         self.assertEqual(response.data["websocket_path"], "/ws/nuvvipay/")
         self.assertEqual(response.data["user"]["email"], "cliente@nuvvipay.test")
+        self.assertEqual(response.data["device_id"], response.data["device"]["id"])
+        self.assertEqual(response.data["device_name"], "Google Pixel 9 Pro XL")
+        device = NuvviPayDevice.objects.get(pk=response.data["device_id"])
+        self.assertEqual(device.company_id, self.company.id)
+        self.assertEqual(device.device_uid, "device-login-1")
+        self.assertEqual(device.paired_by_id, self.owner.id)
+        self.assertTrue(device.is_active)
+
+    def test_mobile_login_auto_links_device_once_and_reactivates_it(self):
+        payload = {
+            "email": "cliente@nuvvipay.test",
+            "password": "ClaveSegura123",
+            "device_uid": "device-auto-1",
+            "name": "Pixel 9 Pro XL",
+            "platform": "android",
+            "app_version": "1.0.0",
+        }
+        api = APIClient()
+        first = api.post("/api/nuvvipay/app/login/", payload, format="json")
+        self.assertEqual(first.status_code, 200, first.data)
+        device_id = first.data["device_id"]
+        self.assertEqual(NuvviPayDevice.objects.filter(company=self.company, device_uid="device-auto-1").count(), 1)
+
+        payload["name"] = "Google Pixel 9 Pro XL"
+        payload["app_version"] = "1.1.0"
+        second = api.post("/api/nuvvipay/app/login/", payload, format="json")
+        self.assertEqual(second.status_code, 200, second.data)
+        self.assertEqual(second.data["device_id"], device_id)
+        self.assertEqual(second.data["device_name"], "Google Pixel 9 Pro XL")
+        self.assertEqual(NuvviPayDevice.objects.filter(company=self.company, device_uid="device-auto-1").count(), 1)
+
+        NuvviPayDevice.objects.filter(pk=device_id).update(is_active=False, revoked_at=timezone.now())
+        third = api.post("/api/nuvvipay/app/login/", payload, format="json")
+        self.assertEqual(third.status_code, 200, third.data)
+        device = NuvviPayDevice.objects.get(pk=device_id)
+        self.assertTrue(device.is_active)
+        self.assertIsNone(device.revoked_at)
+
+    def test_authenticated_device_register_links_without_code(self):
+        self.client.force_authenticate(self.owner)
+        response = self.client.post(
+            "/api/nuvvipay/app/device/",
+            {
+                "device_uid": "legacy-device",
+                "name": "Google Pixel 9 Pro XL",
+                "platform": "android",
+                "app_version": "1.0.0",
+            },
+            format="json",
+            HTTP_X_COMPANY_ID=str(self.company.id),
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["device"]["name"], "Google Pixel 9 Pro XL")
+        self.assertEqual(response.data["device"]["device_uid"], "legacy-device")
+        self.assertTrue(NuvviPayDevice.objects.filter(company=self.company, device_uid="legacy-device", is_active=True).exists())
 
     def test_context_scopes_company_and_blocks_foreign_company(self):
         other = User.objects.create_user("otro@nuvvipay.test", "ClaveSegura123", full_name="Otro")

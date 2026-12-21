@@ -57,7 +57,32 @@ class NuvviPayMovementInputSerializer(serializers.Serializer):
         return cleaned
 
 
+class NuvviPayDeviceRegisterSerializer(serializers.Serializer):
+    device_uid = serializers.CharField(max_length=120)
+    name = serializers.CharField(max_length=120, required=False, allow_blank=True, default="")
+    platform = serializers.ChoiceField(
+        choices=("android", "ios", "unknown"),
+        required=False,
+        default="android",
+    )
+    app_version = serializers.CharField(max_length=40, required=False, allow_blank=True, default="")
+
+    def validate_device_uid(self, value):
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("El identificador del dispositivo es requerido.")
+        return cleaned
+
+
 class NuvviPayLoginSerializer(serializers.Serializer):
     email = serializers.CharField(max_length=255)
     password = serializers.CharField(write_only=True, trim_whitespace=False)
     company_id = serializers.UUIDField(required=False)
+    device_uid = serializers.CharField(max_length=120, required=False, allow_blank=True)
+    name = serializers.CharField(max_length=120, required=False, allow_blank=True)
+    platform = serializers.ChoiceField(
+        choices=("android", "ios", "unknown"),
+        required=False,
+        default="android",
+    )
+    app_version = serializers.CharField(max_length=40, required=False, allow_blank=True, default="")

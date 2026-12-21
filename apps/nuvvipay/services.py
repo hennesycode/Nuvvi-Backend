@@ -377,6 +377,62 @@ def claim_pairing_code(
     return device, company, tenant, locked
 
 
+def auto_link_device(
+    user,
+    company: Company,
+    tenant,
+    *,
+    device_uid: str,
+    name: str = "",
+    platform: str = "android",
+    app_version: str = "",
+) -> NuvviPayDevice | None:
+    """Vincula o actualiza automáticamente el dispositivo al iniciar sesión.
+
+    No requiere código: la identidad del usuario autenticado y la empresa
+    resuelta determinan el vínculo. Reutiliza el registro por (empresa, uid)
+    para no duplicar dispositivos entre inicios de sesión.
+    """
+    clean_uid = (device_uid or "").strip()[:120]
+    if not clean_uid:
+        return None
+    platform_value = platform if platform in NuvviPayDevice.Platform.values else NuvviPayDevice.Platform.UNKNOWN
+    fallback_name = {
+        "android": "Android · NuvviPay",
+        "ios": "iPhone · NuvviPay",
+    }.get(platform_value, "Dispositivo · NuvviPay")
+    clean_name = (name or "").strip()[:120] or fallback_name
+    version = (app_version or "").strip()[:40]
+    now = timezone.now()
+
+    with transaction.atomic():
+        device, _created = NuvviPayDevice.objects.select_for_update().get_or_create(
+            company=company,
+            device_uid=clean_uid,
+            defaults={
+                "tenant": tenant,
+                "name": clean_name,
+                "platform": platform_value,
+                "app_version": version,
+                "paired_by": user,
+                "is_active": True,
+                "last_seen_at": now,
+            },
+        )
+        device.tenant = tenant
+        device.name = clean_name
+        device.platform = platform_value
+        device.app_version = version
+        device.paired_by = user
+        device.is_active = True
+        device.revoked_at = None
+        device.save()
+
+    mark_device_online(device)
+    broadcast_device_updated(device)
+    return device
+
+
 def get_active_device(company: Company, device_id) -> NuvviPayDevice | None:
     if not device_id:
         return None

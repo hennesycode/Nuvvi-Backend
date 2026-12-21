@@ -19,12 +19,14 @@ from apps.audit.services import write_audit_log
 from .models import NuvviPayDevice, NuvviPayMovement
 from .serializers import (
     NuvviPayConfigUpdateSerializer,
+    NuvviPayDeviceRegisterSerializer,
     NuvviPayLoginSerializer,
     NuvviPayMovementInputSerializer,
     NuvviPayPairingClaimSerializer,
 )
 from .services import (
     NuvviPayError,
+    auto_link_device,
     broadcast_movement,
     build_context_payload,
     claim_pairing_code,
@@ -336,6 +338,15 @@ class NuvviPayAppLoginView(APIView):
         user.save(update_fields=["last_login", "updated_at"])
         refresh = RefreshToken.for_user(user)
         config = serialize_config(get_or_create_config(company))
+        device = auto_link_device(
+            user,
+            company,
+            company.tenant,
+            device_uid=str(request.data.get("device_uid") or ""),
+            name=str(request.data.get("name") or ""),
+            platform=str(request.data.get("platform") or "android"),
+            app_version=str(request.data.get("app_version") or ""),
+        )
         write_audit_log(
             request=request,
             actor=user,
@@ -345,8 +356,29 @@ class NuvviPayAppLoginView(APIView):
             entity_id=company.id,
             status=AuditLog.STATUS_SUCCESS,
             message="Inicio de sesión exitoso en NuvviPay móvil.",
-            metadata={"credential": credential, "company_id": str(company.id), "ip": client_ip},
+            metadata={
+                "credential": credential,
+                "company_id": str(company.id),
+                "ip": client_ip,
+                "device_id": str(device.id) if device else None,
+            },
         )
+        if device:
+            write_audit_log(
+                request=request,
+                actor=user,
+                tenant=company.tenant,
+                action="nuvvipay_dispositivo_vinculado_automatico",
+                entity="nuvvipay.device",
+                entity_id=device.id,
+                message="Dispositivo vinculado automáticamente a NuvviPay.",
+                metadata={
+                    "company_id": str(company.id),
+                    "device_id": str(device.id),
+                    "platform": device.platform,
+                    "device_name": device.name,
+                },
+            )
         return Response(
             {
                 "access": str(refresh.access_token),
@@ -363,6 +395,9 @@ class NuvviPayAppLoginView(APIView):
                 "subscription": selected["subscription"],
                 "subscription_active": True,
                 "config": config,
+                "device": serialize_device(device) if device else None,
+                "device_id": str(device.id) if device else None,
+                "device_name": device.name if device else "",
                 "websocket_path": "/ws/nuvvipay/",
             },
         )
@@ -378,6 +413,56 @@ def authorized_companies_for_login(user):
     from apps.tenants.portal_access import authorized_companies
 
     return authorized_companies(user)
+
+
+class NuvviPayAppDeviceRegisterView(NuvviPayBaseView):
+    """Registra o re-vincula automáticamente el dispositivo autenticado (sin código)."""
+
+    @extend_schema(request=NuvviPayDeviceRegisterSerializer, responses={200: dict})
+    def post(self, request):
+        company, tenant, _role, _role_label, summary = self.resolve_company(request, require_active=True)
+        serializer = NuvviPayDeviceRegisterSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        device = auto_link_device(
+            request.user,
+            company,
+            tenant,
+            device_uid=serializer.validated_data["device_uid"],
+            name=serializer.validated_data.get("name", ""),
+            platform=serializer.validated_data.get("platform", "android"),
+            app_version=serializer.validated_data.get("app_version", ""),
+        )
+        config = get_or_create_config(company)
+        write_audit_log(
+            request=request,
+            actor=request.user,
+            tenant=tenant,
+            action="nuvvipay_dispositivo_vinculado_automatico",
+            entity="nuvvipay.device",
+            entity_id=device.id,
+            message="Dispositivo vinculado automáticamente a NuvviPay.",
+            metadata={
+                "company_id": str(company.id),
+                "device_id": str(device.id),
+                "platform": device.platform,
+                "device_name": device.name,
+            },
+        )
+        return Response(
+            {
+                "device": serialize_device(device),
+                "company": {
+                    "id": str(company.id),
+                    "tenant_id": company.tenant_id,
+                    "legal_name": company.legal_name,
+                    "trade_name": company.trade_name,
+                    "nit": company.nit,
+                },
+                "subscription": summary,
+                "config": serialize_config(config),
+                "websocket_path": "/ws/nuvvipay/",
+            },
+        )
 
 
 class NuvviPayAppPairingClaimView(NuvviPayBaseView):

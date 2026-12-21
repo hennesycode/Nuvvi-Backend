@@ -4,6 +4,7 @@ from . import views
 
 urlpatterns = [
     path("app/login/", views.NuvviPayAppLoginView.as_view(), name="nuvvipay-app-login"),
+    path("app/device/", views.NuvviPayAppDeviceRegisterView.as_view(), name="nuvvipay-app-device"),
     path("app/pairing/claim/", views.NuvviPayAppPairingClaimView.as_view(), name="nuvvipay-app-pairing-claim"),
     path("context/", views.NuvviPayContextView.as_view(), name="nuvvipay-context"),
     path("config/", views.NuvviPayConfigView.as_view(), name="nuvvipay-config"),
