@@ -1,6 +1,7 @@
 import uuid
 
 from django.conf import settings
+from django.contrib.auth.hashers import check_password
 from django.db import models
 from django.utils import timezone
 
@@ -24,6 +25,12 @@ class NuvviPayConfig(models.Model):
         blank=True,
         related_name="+",
     )
+    # Token de conexión para iPhone por Atajos (se guarda solo el hash).
+    shortcut_token_prefix = models.CharField(max_length=32, blank=True, default="", db_index=True)
+    shortcut_token_last4 = models.CharField(max_length=8, blank=True, default="")
+    shortcut_token_hash = models.CharField(max_length=255, blank=True, default="")
+    shortcut_token_created_at = models.DateTimeField(null=True, blank=True)
+    shortcut_token_last_used_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -34,6 +41,21 @@ class NuvviPayConfig(models.Model):
 
     def __str__(self):
         return f"NuvviPay · {self.company_id}"
+
+    def verify_shortcut_token(self, raw_token: str) -> bool:
+        if not raw_token or not self.shortcut_token_hash:
+            return False
+        return check_password(raw_token, self.shortcut_token_hash)
+
+    @property
+    def has_shortcut_token(self) -> bool:
+        return bool(self.shortcut_token_hash)
+
+    @property
+    def masked_shortcut_token(self) -> str:
+        if not self.shortcut_token_hash:
+            return ""
+        return f"{self.shortcut_token_prefix}{'*' * 12}{self.shortcut_token_last4}"
 
 
 class NuvviPayDevice(models.Model):
@@ -152,6 +174,7 @@ class NuvviPayMovement(models.Model):
     class Source(models.TextChoices):
         NEQUI = "nequi", "Nequi"
         DAVIPLATA = "daviplata", "Daviplata"
+        BANCOLOMBIA = "bancolombia", "Bancolombia"
 
     class Kind(models.TextChoices):
         NOTIFICATION = "notification", "Notificación"

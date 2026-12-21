@@ -3,6 +3,7 @@ from __future__ import annotations
 from django.contrib.auth import authenticate
 from django.core.paginator import EmptyPage, PageNotAnInteger, Paginator
 from django.db.models import Q
+from django.urls import reverse
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
@@ -15,11 +16,13 @@ from apps.accounts.login_view import LoginRateLimiter
 from apps.accounts.serializers import DetailResponseSerializer
 from apps.audit.models import AuditLog
 from apps.audit.services import write_audit_log
+from apps.tenants.models import TenantUser
 
 from .models import NuvviPayDevice, NuvviPayMovement
 from .serializers import (
     NuvviPayConfigUpdateSerializer,
     NuvviPayDeviceRegisterSerializer,
+    NuvviPayIngestSerializer,
     NuvviPayLoginSerializer,
     NuvviPayMovementInputSerializer,
     NuvviPayPairingClaimSerializer,
@@ -32,13 +35,17 @@ from .services import (
     claim_pairing_code,
     create_movement,
     create_pairing_code,
+    generate_shortcut_token,
     get_active_device,
     get_authorized_company_options,
     get_or_create_config,
     get_subscription_summary,
+    ingest_nuvvipay_event,
     require_active_subscription,
     resolve_company_for_user,
+    resolve_shortcut_token,
     revoke_device,
+    revoke_shortcut_token,
     serialize_config,
     serialize_device,
     serialize_movement,
@@ -413,6 +420,157 @@ def authorized_companies_for_login(user):
     from apps.tenants.portal_access import authorized_companies
 
     return authorized_companies(user)
+
+
+def _iso_value(value):
+    return value.isoformat() if value else None
+
+
+def _shortcut_status_payload(request, company, config) -> dict:
+    ingest_url = request.build_absolute_uri(reverse("nuvvipay-shortcuts-ingest"))
+    devices = list(
+        NuvviPayDevice.objects.filter(
+            company=company,
+            platform=NuvviPayDevice.Platform.IOS,
+            is_active=True,
+        ).order_by("-last_seen_at", "-created_at")
+    )
+    serialized_devices = [serialize_device(device) for device in devices]
+    return {
+        "configured": config.has_shortcut_token,
+        "token_prefix": config.shortcut_token_prefix if config.has_shortcut_token else "",
+        "token_last4": config.shortcut_token_last4 if config.has_shortcut_token else "",
+        "token_masked": config.masked_shortcut_token,
+        "created_at": _iso_value(config.shortcut_token_created_at),
+        "last_used_at": _iso_value(config.shortcut_token_last_used_at),
+        "ingest_url": ingest_url,
+        "connected": any(device["is_online"] for device in serialized_devices),
+        "ios_devices": serialized_devices,
+        "supported_sources": [
+            {"code": "nequi", "label": "Nequi"},
+            {"code": "daviplata", "label": "Daviplata"},
+            {"code": "bancolombia", "label": "Bancolombia"},
+        ],
+    }
+
+
+class NuvviPayShortcutTokenView(NuvviPayBaseView):
+    """Estado, generación/rotación y revocación del token de conexión iPhone por Atajos."""
+
+    def get(self, request):
+        company, _tenant, _role, _label, _summary = self.resolve_company(request, require_active=True)
+        config = get_or_create_config(company)
+        return Response(_shortcut_status_payload(request, company, config))
+
+    def post(self, request):
+        company, tenant, role, _label, _summary = self.resolve_company(request, require_active=True)
+        if role not in (TenantUser.Role.OWNER, TenantUser.Role.ADMIN):
+            raise NuvviPayError(
+                "forbidden",
+                "Solo el propietario o administrador puede gestionar la conexión iPhone.",
+                403,
+            )
+        config, raw_token = generate_shortcut_token(company, request.user)
+        write_audit_log(
+            request=request,
+            actor=request.user,
+            tenant=tenant,
+            action="nuvvipay_token_ios_generado",
+            entity="nuvvipay.config",
+            entity_id=company.id,
+            message="Token de conexión iPhone por Atajos generado.",
+            metadata={
+                "company_id": str(company.id),
+                "token_prefix": config.shortcut_token_prefix,
+                "token_last4": config.shortcut_token_last4,
+            },
+        )
+        payload = _shortcut_status_payload(request, company, config)
+        payload["token"] = raw_token
+        payload["webhook_url"] = f"{payload['ingest_url']}?token={raw_token}"
+        payload["header_name"] = "X-NuvviPay-Key"
+        payload["sample_connection"] = {
+            "type": "connection",
+            "device_name": "iPhone del negocio",
+            "device_platform": "ios",
+            "app_version": "Atajos iOS",
+        }
+        payload["sample_notification"] = {
+            "type": "notification",
+            "device_name": "iPhone del negocio",
+            "text": "Nequi: Recibiste $50.000 de Juan Pérez",
+        }
+        return Response(payload)
+
+    def delete(self, request):
+        company, tenant, role, _label, _summary = self.resolve_company(request, require_active=True)
+        if role not in (TenantUser.Role.OWNER, TenantUser.Role.ADMIN):
+            raise NuvviPayError(
+                "forbidden",
+                "Solo el propietario o administrador puede gestionar la conexión iPhone.",
+                403,
+            )
+        config = revoke_shortcut_token(company, request.user)
+        write_audit_log(
+            request=request,
+            actor=request.user,
+            tenant=tenant,
+            action="nuvvipay_token_ios_revocado",
+            entity="nuvvipay.config",
+            entity_id=company.id,
+            message="Token de conexión iPhone por Atajos revocado.",
+            metadata={"company_id": str(company.id)},
+        )
+        return Response(_shortcut_status_payload(request, company, config))
+
+
+class NuvviPayShortcutIngestView(APIView):
+    """Webhook de ingesta para Atajos iOS y automatizaciones del teléfono."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def _extract_token(self, request) -> str:
+        raw = (request.META.get("HTTP_X_NUVVIPAY_KEY") or "").strip()
+        if raw:
+            return raw
+        header = (request.META.get("HTTP_AUTHORIZATION") or "").strip()
+        if header.lower().startswith("bearer "):
+            header_token = header[7:].strip()
+            if header_token:
+                return header_token
+        query_token = (request.query_params.get("token") or "").strip()
+        if query_token:
+            return query_token
+        data = request.data if isinstance(request.data, dict) else {}
+        return str(data.get("token") or "").strip()
+
+    def post(self, request):
+        raw_token = self._extract_token(request)
+        config, company = resolve_shortcut_token(raw_token)
+        if not config or not company:
+            return Response(
+                {"code": "invalid_token", "detail": "Token de conexión iPhone inválido o revocado."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+        try:
+            require_active_subscription(company)
+            serializer = NuvviPayIngestSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            result = ingest_nuvvipay_event(
+                company,
+                company.tenant,
+                serializer.validated_data,
+                channel="ios_shortcut",
+                identity=config.shortcut_token_prefix,
+            )
+        except NuvviPayError as exc:
+            return Response(exc.as_dict(), status=exc.status_code)
+        config.shortcut_token_last_used_at = timezone.now()
+        config.save(update_fields=["shortcut_token_last_used_at", "updated_at"])
+        result["channel"] = "ios_shortcut"
+        response_status = status.HTTP_201_CREATED if result.get("created") else status.HTTP_200_OK
+        return Response(result, status=response_status)
 
 
 class NuvviPayAppDeviceRegisterView(NuvviPayBaseView):

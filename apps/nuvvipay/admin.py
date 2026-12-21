@@ -6,6 +6,13 @@ from .models import NuvviPayConfig, NuvviPayDevice, NuvviPayMovement, NuvviPayPa
 @admin.register(NuvviPayConfig)
 class NuvviPayConfigAdmin(admin.ModelAdmin):
     list_display = ("company", "is_active", "capture_notifications", "capture_sms", "local_alerts_enabled", "updated_at")
+    readonly_fields = (
+        "shortcut_token_prefix",
+        "shortcut_token_last4",
+        "shortcut_token_hash",
+        "shortcut_token_created_at",
+        "shortcut_token_last_used_at",
+    )
 
 
 @admin.register(NuvviPayDevice)

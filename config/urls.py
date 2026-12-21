@@ -45,6 +45,7 @@ urlpatterns = [
     path("api/support-documents/", include("apps.support_documents.urls")),
     path("api/pos/", include("apps.pos.urls")),
     path("api/api-keys/", include("apps.api_keys.urls")),
+    path("api/v1/nuvvipay/", include("apps.nuvvipay.v1_urls")),
     path("api/v1/", include("apps.api_keys.v1_urls")),
     path("api/nuvvipay/", include("apps.nuvvipay.urls")),
     path("api/webhooks/matias/", MatiasWebhookView.as_view(), name="matias-webhook"),

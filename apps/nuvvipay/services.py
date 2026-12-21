@@ -10,6 +10,7 @@ from datetime import datetime, time, timedelta
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from django.conf import settings
+from django.contrib.auth.hashers import make_password
 from django.core.cache import cache
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Q, Sum
@@ -23,6 +24,7 @@ from apps.tenants.models import TenantUser
 from apps.tenants.portal_access import authorized_companies
 
 from .models import NuvviPayConfig, NuvviPayDevice, NuvviPayMovement, NuvviPayPairingCode
+from .parsing import parse_payment_text
 
 logger = logging.getLogger("django")
 
@@ -386,6 +388,7 @@ def auto_link_device(
     name: str = "",
     platform: str = "android",
     app_version: str = "",
+    emit_connected: bool = False,
 ) -> NuvviPayDevice | None:
     """Vincula o actualiza automáticamente el dispositivo al iniciar sesión.
 
@@ -423,14 +426,253 @@ def auto_link_device(
         device.name = clean_name
         device.platform = platform_value
         device.app_version = version
-        device.paired_by = user
+        if user is not None:
+            device.paired_by = user
         device.is_active = True
         device.revoked_at = None
         device.save()
 
     mark_device_online(device)
-    broadcast_device_updated(device)
+    if emit_connected:
+        broadcast_company(
+            device.company_id,
+            {"type": "nuvvipay.device.updated", "device": serialize_device(device)},
+        )
+        _dispatch_nuvvipay_webhook(device.company, "nuvvipay.device.connected", serialize_device(device))
+    else:
+        broadcast_device_updated(device)
     return device
+
+
+SHORTCUT_TOKEN_PREFIX = "nvp_ios_"
+
+
+def generate_shortcut_token(company: Company, user) -> tuple[NuvviPayConfig, str]:
+    """Genera (o rota) el token de conexión iPhone por Atajos. Devuelve el token en claro una sola vez."""
+    config = get_or_create_config(company)
+    raw_token = f"{SHORTCUT_TOKEN_PREFIX}{secrets.token_urlsafe(24)}"
+    now = timezone.now()
+    config.shortcut_token_prefix = raw_token[:18]
+    config.shortcut_token_last4 = raw_token[-4:]
+    config.shortcut_token_hash = make_password(raw_token)
+    config.shortcut_token_created_at = now
+    config.shortcut_token_last_used_at = None
+    config.updated_by = user
+    config.save(
+        update_fields=[
+            "shortcut_token_prefix",
+            "shortcut_token_last4",
+            "shortcut_token_hash",
+            "shortcut_token_created_at",
+            "shortcut_token_last_used_at",
+            "updated_by",
+            "updated_at",
+        ]
+    )
+    return config, raw_token
+
+
+def revoke_shortcut_token(company: Company, user) -> NuvviPayConfig:
+    config = get_or_create_config(company)
+    config.shortcut_token_prefix = ""
+    config.shortcut_token_last4 = ""
+    config.shortcut_token_hash = ""
+    config.shortcut_token_created_at = None
+    config.shortcut_token_last_used_at = None
+    config.updated_by = user
+    config.save(
+        update_fields=[
+            "shortcut_token_prefix",
+            "shortcut_token_last4",
+            "shortcut_token_hash",
+            "shortcut_token_created_at",
+            "shortcut_token_last_used_at",
+            "updated_by",
+            "updated_at",
+        ]
+    )
+    return config
+
+
+def resolve_shortcut_token(raw_token: str) -> tuple[NuvviPayConfig | None, Company | None]:
+    token = (raw_token or "").strip()
+    if not token or not token.startswith(SHORTCUT_TOKEN_PREFIX):
+        return None, None
+    prefix = token[:18]
+    configs = (
+        NuvviPayConfig.objects.select_related("company", "company__tenant")
+        .filter(shortcut_token_prefix=prefix)
+        .exclude(shortcut_token_hash="")
+    )
+    for config in configs:
+        if config.verify_shortcut_token(token):
+            return config, config.company
+    return None, None
+
+
+def _ingest_device(
+    company: Company,
+    tenant,
+    payload: dict,
+    *,
+    channel: str,
+    identity: str,
+    device_user=None,
+    emit_connected: bool = False,
+) -> NuvviPayDevice:
+    platform = (payload.get("device_platform") or ("ios" if channel == "ios_shortcut" else "unknown")).lower()
+    if platform not in NuvviPayDevice.Platform.values:
+        platform = NuvviPayDevice.Platform.UNKNOWN
+    device_name = str(payload.get("device_name") or "").strip()[:120]
+    device_uid = str(payload.get("device_uid") or "").strip()[:120]
+    if not device_uid:
+        seed = f"{company.id}|{channel}|{identity}|{device_name or 'default'}"
+        device_uid = f"auto-{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:32]}"
+    if not device_name:
+        device_name = "iPhone · Atajos" if platform == "ios" else f"Plataforma externa · {identity[:60]}"
+    device = auto_link_device(
+        device_user,
+        company,
+        tenant,
+        device_uid=device_uid,
+        name=device_name,
+        platform=platform,
+        app_version=str(payload.get("app_version") or "").strip()[:40],
+        emit_connected=emit_connected,
+    )
+    if device is None:
+        raise NuvviPayError("invalid_device", "No se pudo identificar el dispositivo emisor.", 400)
+    return device
+
+
+def ingest_nuvvipay_event(
+    company: Company,
+    tenant,
+    payload: dict,
+    *,
+    channel: str,
+    identity: str,
+    device_user=None,
+) -> dict:
+    """Procesa una señal de conexión o un evento de pago de Atajos/API externa.
+
+    - type="connection": vincula el dispositivo y emite device.connected.
+    - text (notificación/SMS): analiza con el parser y registra el ingreso.
+    - amount_cop + source: acepta un evento ya estructurado por la plataforma.
+    """
+    event_type = payload.get("type") or "notification"
+    device = _ingest_device(
+        company,
+        tenant,
+        payload,
+        channel=channel,
+        identity=identity,
+        device_user=device_user,
+        emit_connected=event_type == "connection",
+    )
+    company_payload = {
+        "id": str(company.id),
+        "tenant_id": company.tenant_id,
+        "legal_name": company.legal_name,
+        "trade_name": company.trade_name,
+        "nit": company.nit,
+    }
+    if event_type == "connection":
+        return {
+            "accepted": True,
+            "event": "connection.ready",
+            "connected": True,
+            "company": company_payload,
+            "device": serialize_device(device),
+            "server_time": _iso(timezone.now()),
+        }
+
+    text = str(payload.get("text") or payload.get("body") or payload.get("title") or "").strip()
+    source_input = str(payload.get("source") or "auto").strip().lower()
+    amount_value = payload.get("amount_cop")
+    parsed = None
+    if text and (amount_value is None or source_input not in NuvviPayMovement.Source.values):
+        parsed = parse_payment_text(
+            text,
+            source_hint=source_input,
+            sender=str(payload.get("sender") or ""),
+            title=str(payload.get("title") or ""),
+        )
+    source = source_input if source_input in NuvviPayMovement.Source.values else (
+        parsed["source"] if parsed else "unknown"
+    )
+    amount = int(amount_value) if amount_value is not None else (parsed["amount_cop"] if parsed else None)
+    is_payment = bool(
+        source in NuvviPayMovement.Source.values
+        and amount is not None
+        and amount > 0
+        and (parsed["is_payment"] if parsed else True)
+    )
+    detected = None
+    if parsed:
+        detected = {
+            "source": parsed["source"],
+            "source_label": parsed["source_label"],
+            "direction": parsed["direction"],
+            "amount_cop": parsed["amount_cop"],
+            "sender_name": parsed["sender_name"],
+            "confidence": parsed["confidence"],
+            "reason": parsed["reason"],
+        }
+    if not is_payment:
+        reason = parsed["reason"] if parsed else "No se pudo determinar un ingreso recibido con monto y plataforma."
+        return {
+            "accepted": True,
+            "event": "ignored",
+            "created": False,
+            "duplicated": False,
+            "ignored": True,
+            "reason": reason,
+            "detected": detected,
+            "device": serialize_device(device),
+        }
+
+    sender_name = str(payload.get("sender_name") or (parsed["sender_name"] if parsed else "") or "").strip()[:160]
+    title = str(payload.get("title") or (parsed["source_label"] if parsed else "") or "NuvviPay").strip()[:255]
+    body = str(payload.get("body") or text or "")[:4000]
+    raw_text = str(payload.get("raw_text") or text or body)[:8000]
+    client_event_id = str(payload.get("client_event_id") or "").strip()[:120] or f"{channel}:{uuid.uuid4().hex}"
+    kind = str(payload.get("kind") or "").strip()
+    if kind not in NuvviPayMovement.Kind.values:
+        kind = NuvviPayMovement.Kind.SMS if event_type == "sms" else NuvviPayMovement.Kind.NOTIFICATION
+    confidence_value = payload.get("confidence")
+    if confidence_value is None:
+        confidence_value = parsed["confidence"] if parsed else 0.95
+    movement_input = {
+        "source": source,
+        "kind": kind,
+        "amount_cop": amount,
+        "sender_name": sender_name,
+        "title": title,
+        "body": body,
+        "raw_text": raw_text,
+        "received_at": payload.get("received_at"),
+        "confidence": confidence_value,
+        "rule": str(payload.get("rule") or (parsed["rule"] if parsed else "structured"))[:255],
+        "reason": str(
+            payload.get("reason")
+            or (parsed["reason"] if parsed else "Ingreso recibido desde integración externa.")
+        )[:1000],
+        "client_event_id": client_event_id,
+    }
+    movement, created = create_movement(company, tenant, device, movement_input)
+    if created:
+        broadcast_movement(movement)
+    return {
+        "accepted": True,
+        "event": "movement.created" if created else "movement.duplicate",
+        "created": created,
+        "duplicated": not created,
+        "ignored": False,
+        "movement": serialize_movement(movement),
+        "detected": detected,
+        "device": serialize_device(device),
+    }
 
 
 def get_active_device(company: Company, device_id) -> NuvviPayDevice | None:
@@ -507,6 +749,7 @@ def update_config(company: Company, data: dict, user) -> NuvviPayConfig:
         company.id,
         {"type": "nuvvipay.config.updated", "config": payload},
     )
+    _dispatch_nuvvipay_webhook(company, "nuvvipay.config.updated", payload)
     return config
 
 
@@ -530,6 +773,8 @@ def movement_stats(company: Company) -> dict:
         "nequi_today_total": int(by_source.get("nequi", {}).get("total", 0)),
         "daviplata_today_count": int(by_source.get("daviplata", {}).get("count", 0)),
         "daviplata_today_total": int(by_source.get("daviplata", {}).get("total", 0)),
+        "bancolombia_today_count": int(by_source.get("bancolombia", {}).get("count", 0)),
+        "bancolombia_today_total": int(by_source.get("bancolombia", {}).get("total", 0)),
         "total_count": int(total_agg["count"] or 0),
         "total_amount": int(total_agg["total"] or 0),
         "active_devices": len(devices),
@@ -619,6 +864,16 @@ def broadcast_company(company_id, event: dict) -> None:
         logger.warning("NUVVIPAY: no se pudo emitir evento WebSocket: %s", exc)
 
 
+def _dispatch_nuvvipay_webhook(company, event_type: str, data: dict, *, event_id: str | None = None) -> None:
+    """Emite webhooks salientes de NuvviPay sin tumbar la operación principal."""
+    try:
+        from apps.api_keys.webhook_service import dispatch_webhook_event
+
+        dispatch_webhook_event(company, event_type, data, event_id=event_id)
+    except Exception as exc:
+        logger.warning("NUVVIPAY: no se pudo emitir webhook %s: %s", event_type, exc)
+
+
 def broadcast_movement(movement: NuvviPayMovement) -> None:
     broadcast_company(
         movement.company_id,
@@ -626,6 +881,12 @@ def broadcast_movement(movement: NuvviPayMovement) -> None:
             "type": "nuvvipay.movement.created",
             "movement": serialize_movement(movement),
         },
+    )
+    _dispatch_nuvvipay_webhook(
+        movement.company,
+        "nuvvipay.movement.created",
+        serialize_movement(movement),
+        event_id=str(movement.id),
     )
 
 
@@ -637,6 +898,7 @@ def broadcast_device_updated(device: NuvviPayDevice) -> None:
             "device": serialize_device(device),
         },
     )
+    _dispatch_nuvvipay_webhook(device.company, "nuvvipay.device.updated", serialize_device(device))
 
 
 def build_context_payload(user, company_id=None) -> dict:
@@ -666,6 +928,8 @@ def build_context_payload(user, company_id=None) -> dict:
             "nequi_today_total": 0,
             "daviplata_today_count": 0,
             "daviplata_today_total": 0,
+            "bancolombia_today_count": 0,
+            "bancolombia_today_total": 0,
             "total_count": 0,
             "total_amount": 0,
             "active_devices": 0,

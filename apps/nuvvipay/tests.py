@@ -562,3 +562,273 @@ class NuvviPayWebSocketTests(NuvviPayTestMixin, TransactionTestCase):
         self.assertTrue(NuvviPayMovement.objects.filter(company=self.company, amount_cop=120500).exists())
 
 
+
+class NuvviPayParsingTests(SimpleTestCase):
+    def test_detects_incoming_payments_for_nequi_daviplata_and_bancolombia(self):
+        from .parsing import parse_payment_text
+
+        cases = [
+            ("Nequi: Recibiste $50.000 de Juan Pérez", "nequi", 50000, "Juan Pérez"),
+            ("Daviplata: Te enviaron $120.500 de María Gómez", "daviplata", 120500, "María Gómez"),
+            ("Bancolombia: Recibiste una transferencia por $ 300.000 de Pedro Ruiz", "bancolombia", 300000, "Pedro Ruiz"),
+            ("Bancolombia informa: se acreditó en tu cuenta $1.250.000 de Sofía Ramírez", "bancolombia", 1250000, "Sofía Ramírez"),
+        ]
+        for text, source, amount, sender in cases:
+            with self.subTest(text=text):
+                parsed = parse_payment_text(text)
+                self.assertTrue(parsed["is_payment"], parsed)
+                self.assertEqual(parsed["source"], source)
+                self.assertEqual(parsed["amount_cop"], amount)
+                self.assertEqual(parsed["sender_name"], sender)
+
+    def test_rejects_outgoing_otp_and_ambiguous_messages(self):
+        from .parsing import parse_payment_text
+
+        self.assertFalse(parse_payment_text("Nequi: Enviaste $20.000 a Ana")["is_payment"])
+        self.assertFalse(parse_payment_text("Daviplata: Tu código de verificación es 123456")["is_payment"])
+        self.assertFalse(parse_payment_text("Bancolombia: Tu saldo disponible es $100.000")["is_payment"])
+        self.assertFalse(parse_payment_text("Hola, nos vemos mañana")["is_payment"])
+
+
+class NuvviPayShortcutAndApiTests(NuvviPayTestMixin, TransactionTestCase):
+    def test_shortcut_token_connection_and_payment_ingestion(self):
+        self.client.force_authenticate(self.owner)
+        token_res = self.client.post(f"/api/nuvvipay/shortcuts/token/?company_id={self.company.id}")
+        self.assertEqual(token_res.status_code, 200, token_res.data)
+        token = token_res.data["token"]
+        self.assertTrue(token.startswith("nvp_ios_"))
+        self.assertIn(token, token_res.data["webhook_url"])
+        config = NuvviPayConfig.objects.get(company=self.company)
+        self.assertTrue(config.has_shortcut_token)
+        self.assertFalse(config.verify_shortcut_token("nvp_ios_incorrecto"))
+        self.assertNotIn(token, config.shortcut_token_hash)
+
+        status_res = self.client.get(f"/api/nuvvipay/shortcuts/token/?company_id={self.company.id}")
+        self.assertEqual(status_res.status_code, 200)
+        self.assertTrue(status_res.data["configured"])
+        self.assertNotIn("token", status_res.data)
+        self.assertIn("***", status_res.data["token_masked"])
+
+        anon = APIClient()
+        connection = anon.post(
+            "/api/nuvvipay/shortcuts/ingest/",
+            {"type": "connection", "device_name": "iPhone QA", "device_platform": "ios", "app_version": "Atajos iOS"},
+            format="json",
+            HTTP_X_NUVVIPAY_KEY=token,
+        )
+        self.assertEqual(connection.status_code, 200, connection.data)
+        self.assertEqual(connection.data["event"], "connection.ready")
+        self.assertTrue(connection.data["connected"])
+        device = NuvviPayDevice.objects.get(pk=connection.data["device"]["id"])
+        self.assertEqual(device.platform, NuvviPayDevice.Platform.IOS)
+        self.assertEqual(device.name, "iPhone QA")
+        self.assertTrue(device.is_active)
+
+        nequi = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={token}",
+            {
+                "type": "notification",
+                "device_name": "iPhone QA",
+                "client_event_id": "ios-1",
+                "text": "Nequi: Recibiste $50.000 de Juan Pérez",
+            },
+            format="json",
+        )
+        self.assertEqual(nequi.status_code, 201, nequi.data)
+        self.assertTrue(nequi.data["created"])
+        self.assertEqual(nequi.data["movement"]["source"], "nequi")
+        self.assertEqual(nequi.data["movement"]["amount_cop"], 50000)
+        self.assertEqual(nequi.data["movement"]["sender_name"], "Juan Pérez")
+
+        duplicated = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={token}",
+            {
+                "type": "notification",
+                "device_name": "iPhone QA",
+                "client_event_id": "ios-1",
+                "text": "Nequi: Recibiste $50.000 de Juan Pérez",
+            },
+            format="json",
+        )
+        self.assertEqual(duplicated.status_code, 200, duplicated.data)
+        self.assertFalse(duplicated.data["created"])
+        self.assertTrue(duplicated.data["duplicated"])
+
+        daviplata = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={token}",
+            {
+                "type": "sms",
+                "device_name": "iPhone QA",
+                "client_event_id": "ios-2",
+                "text": "Daviplata: Te enviaron $120.500 de María Gómez",
+            },
+            format="json",
+        )
+        self.assertEqual(daviplata.status_code, 201, daviplata.data)
+        self.assertEqual(daviplata.data["movement"]["source"], "daviplata")
+        self.assertEqual(daviplata.data["movement"]["kind"], "sms")
+        self.assertEqual(daviplata.data["movement"]["amount_cop"], 120500)
+
+        bancolombia = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={token}",
+            {
+                "type": "notification",
+                "device_name": "iPhone QA",
+                "client_event_id": "ios-3",
+                "text": "Bancolombia: Recibiste una transferencia por $ 300.000 de Pedro Ruiz",
+            },
+            format="json",
+        )
+        self.assertEqual(bancolombia.status_code, 201, bancolombia.data)
+        self.assertEqual(bancolombia.data["movement"]["source"], "bancolombia")
+        self.assertEqual(bancolombia.data["movement"]["amount_cop"], 300000)
+
+        ignored = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={token}",
+            {
+                "type": "notification",
+                "device_name": "iPhone QA",
+                "text": "Nequi: Enviaste $20.000 a Ana",
+            },
+            format="json",
+        )
+        self.assertEqual(ignored.status_code, 200, ignored.data)
+        self.assertTrue(ignored.data["ignored"])
+        self.assertFalse(ignored.data["created"])
+
+        invalid = anon.post(
+            "/api/nuvvipay/shortcuts/ingest/",
+            {"type": "connection", "device_name": "iPhone QA"},
+            format="json",
+            HTTP_X_NUVVIPAY_KEY="nvp_ios_invalido",
+        )
+        self.assertEqual(invalid.status_code, 401)
+
+        revoked = self.client.delete(f"/api/nuvvipay/shortcuts/token/?company_id={self.company.id}")
+        self.assertEqual(revoked.status_code, 200)
+        self.assertFalse(revoked.data["configured"])
+        after_revoke = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={token}",
+            {"type": "connection", "device_name": "iPhone QA"},
+            format="json",
+        )
+        self.assertEqual(after_revoke.status_code, 401)
+
+    def test_public_api_v1_events_movements_devices_and_status(self):
+        from apps.api_keys.models import ApiKey
+
+        public_key = ApiKey.generate_public_key()
+        raw_secret, prefix, last4, hashed = ApiKey.generate_secret_bundle()
+        ApiKey.objects.create(
+            tenant=self.tenant,
+            company=self.company,
+            name="ERP Externo",
+            public_key=public_key,
+            key_prefix=prefix,
+            secret_last4=last4,
+            hashed_key=hashed,
+            status=ApiKey.Status.ACTIVE,
+            is_active=True,
+        )
+        headers = {"HTTP_X_API_PUBLIC_KEY": public_key, "HTTP_X_API_SECRET_KEY": raw_secret}
+        api = APIClient()
+
+        connection = api.post(
+            "/api/v1/nuvvipay/events/",
+            {
+                "type": "connection",
+                "device_uid": "erp-webhook-1",
+                "device_name": "ERP Webhook",
+                "device_platform": "unknown",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(connection.status_code, 200, connection.data)
+        self.assertEqual(connection.data["event"], "connection.ready")
+
+        structured = api.post(
+            "/api/v1/nuvvipay/events/",
+            {
+                "type": "event",
+                "device_uid": "erp-webhook-1",
+                "device_name": "ERP Webhook",
+                "device_platform": "unknown",
+                "client_event_id": "erp-evt-1",
+                "source": "bancolombia",
+                "amount_cop": 99000,
+                "sender_name": "Cliente ERP",
+                "title": "Transferencia Bancolombia",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(structured.status_code, 201, structured.data)
+        self.assertEqual(structured.data["movement"]["source"], "bancolombia")
+        self.assertEqual(structured.data["movement"]["amount_cop"], 99000)
+
+        text_event = api.post(
+            "/api/v1/nuvvipay/events/",
+            {
+                "type": "notification",
+                "device_uid": "erp-webhook-1",
+                "device_name": "ERP Webhook",
+                "device_platform": "unknown",
+                "client_event_id": "erp-evt-2",
+                "text": "Nequi: Recibiste $10.000 de Luis Torres",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(text_event.status_code, 201, text_event.data)
+        self.assertEqual(text_event.data["movement"]["source"], "nequi")
+
+        movements = api.get("/api/v1/nuvvipay/movements/?source=bancolombia", **headers)
+        self.assertEqual(movements.status_code, 200, movements.data)
+        self.assertEqual(movements.data["count"], 1)
+        self.assertEqual(movements.data["results"][0]["amount_cop"], 99000)
+
+        devices = api.get("/api/v1/nuvvipay/devices/", **headers)
+        self.assertEqual(devices.status_code, 200, devices.data)
+        self.assertEqual(devices.data["results"][0]["device_uid"], "erp-webhook-1")
+
+        status_res = api.get("/api/v1/nuvvipay/status/", **headers)
+        self.assertEqual(status_res.status_code, 200, status_res.data)
+        self.assertTrue(status_res.data["subscription_active"])
+        self.assertIn("nuvvipay.movement.created", status_res.data["events_out"])
+        self.assertEqual(status_res.data["stats"]["bancolombia_today_count"], 1)
+
+        unauthorized = APIClient().get("/api/v1/nuvvipay/status/")
+        self.assertEqual(unauthorized.status_code, 401)
+
+    def test_movement_broadcast_dispatches_nuvvipay_webhook(self):
+        from unittest.mock import patch
+        from .services import auto_link_device, broadcast_movement, create_movement
+
+        device = auto_link_device(
+            self.owner,
+            self.company,
+            self.tenant,
+            device_uid="webhook-device",
+            name="Webhook Device",
+            platform="android",
+        )
+        movement, _created = create_movement(
+            self.company,
+            self.tenant,
+            device,
+            {
+                "client_event_id": "wh-1",
+                "source": "nequi",
+                "kind": "notification",
+                "amount_cop": 45000,
+                "sender_name": "Cliente",
+            },
+        )
+        with patch("apps.api_keys.webhook_service.dispatch_webhook_event") as dispatch:
+            broadcast_movement(movement)
+        dispatch.assert_called_once()
+        args, kwargs = dispatch.call_args
+        self.assertEqual(args[0].id, self.company.id)
+        self.assertEqual(args[1], "nuvvipay.movement.created")
+        self.assertEqual(args[2]["amount_cop"], 45000)

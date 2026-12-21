@@ -27,6 +27,10 @@ WEBHOOK_EVENT_CATALOG: list[dict[str, str]] = [
     {"code": "radian.event.accepted", "label": "Evento RADIAN aceptado", "category": "RADIAN"},
     {"code": "quota.exhausted", "label": "Cupo de documentos agotado", "category": "Cupos"},
     {"code": "quota.low", "label": "Cupo de documentos bajo", "category": "Cupos"},
+    {"code": "nuvvipay.movement.created", "label": "Pago recibido en NuvviPay", "category": "NuvviPay"},
+    {"code": "nuvvipay.device.connected", "label": "Dispositivo NuvviPay conectado", "category": "NuvviPay"},
+    {"code": "nuvvipay.device.updated", "label": "Dispositivo NuvviPay actualizado", "category": "NuvviPay"},
+    {"code": "nuvvipay.config.updated", "label": "Configuración NuvviPay actualizada", "category": "NuvviPay"},
 ]
 
 ALLOWED_EVENT_CODES = {item["code"] for item in WEBHOOK_EVENT_CATALOG}
