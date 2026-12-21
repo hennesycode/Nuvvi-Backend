@@ -52,7 +52,7 @@ python manage.py restore_invoice_documents --source /backups/nuvvi-documentos/<f
 ## 3. Despliegue (Dokploy / producción)
 
 Servicios requeridos (`docker-compose.yml` backend):
-- `backend` (gunicorn, healthcheck `/api/health/`)
+- `backend` (daphne ASGI para HTTP + WebSocket, healthcheck `/api/health/`)
 - `worker` (Celery worker)
 - `beat` (Celery beat, una sola instancia)
 - `mysql` 8.4.13

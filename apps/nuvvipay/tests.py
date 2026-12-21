@@ -2,7 +2,7 @@ from datetime import timedelta
 
 from asgiref.sync import async_to_sync
 from channels.testing import WebsocketCommunicator
-from django.test import TransactionTestCase
+from django.test import Client, SimpleTestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -89,6 +89,23 @@ class NuvviPayTestMixin:
         self.tenant, self.company = make_company(self.owner)
         self.subscription = make_subscription(self.tenant, self.plan)
         self.client = APIClient()
+
+
+class NuvviPayCorsTests(SimpleTestCase):
+    @override_settings(CORS_ALLOWED_ORIGINS=["https://nuvvi.cloud"])
+    def test_preflight_allows_company_header_and_authorization(self):
+        client = Client()
+        response = client.options(
+            "/api/nuvvipay/context/",
+            HTTP_ORIGIN="https://nuvvi.cloud",
+            HTTP_ACCESS_CONTROL_REQUEST_METHOD="GET",
+            HTTP_ACCESS_CONTROL_REQUEST_HEADERS="authorization, x-company-id",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers.get("access-control-allow-origin"), "https://nuvvi.cloud")
+        allowed = response.headers.get("access-control-allow-headers", "").lower()
+        self.assertIn("authorization", allowed)
+        self.assertIn("x-company-id", allowed)
 
 
 class NuvviPayLoginAndAccessTests(NuvviPayTestMixin, TransactionTestCase):

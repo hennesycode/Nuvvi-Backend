@@ -9,7 +9,8 @@ services:
       RUN_MIGRATIONS: "true"
       RUN_COLLECTSTATIC: "true"
       INVOICE_EMISSION_SIMULATOR: "false"
-    command: ["gunicorn", "config.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "3", "--timeout", "120"]
+    # Daphne (ASGI) sirve HTTP y WebSocket (/ws/nuvvipay/) desde el mismo proceso.
+    command: ["daphne", "-b", "0.0.0.0", "-p", "8000", "--proxy-headers", "config.asgi:application"]
     ports:
       - "8003:8000"
     volumes:
