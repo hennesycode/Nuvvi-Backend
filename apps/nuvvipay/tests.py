@@ -124,6 +124,21 @@ class NuvviPayLoginAndAccessTests(NuvviPayTestMixin, TransactionTestCase):
         self.assertEqual(response.data["code"], "subscription_required")
         self.assertNotIn("access", response.data)
 
+    def test_mobile_login_allows_active_subscription_without_payment_coverage(self):
+        user = User.objects.create_user("activo@nuvvipay.test", "ClaveSegura123", full_name="Activo Sin Cobertura")
+        tenant, company = make_company(user, "Empresa Activa", "900555444")
+        make_subscription(tenant, self.plan, covered=False, status_value=Subscription.Status.ACTIVE)
+
+        response = APIClient().post(
+            "/api/nuvvipay/app/login/",
+            {"email": "activo@nuvvipay.test", "password": "ClaveSegura123"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIn("access", response.data)
+        self.assertTrue(response.data["subscription_active"])
+        self.assertEqual(response.data["active_company"]["id"], str(company.id))
+
     def test_mobile_login_returns_tokens_context_and_config(self):
         api = APIClient()
         response = api.post(
@@ -311,7 +326,8 @@ class NuvviPayPairingAndMovementsTests(NuvviPayTestMixin, TransactionTestCase):
 
     def test_inactive_subscription_blocks_movements(self):
         claim, _code = self._pair_device()
-        SubscriptionPayment.objects.filter(subscription=self.subscription).delete()
+        self.subscription.status = Subscription.Status.INACTIVE
+        self.subscription.save(update_fields=["status", "updated_at"])
         response = self.client.get(
             "/api/nuvvipay/movements/",
             HTTP_X_COMPANY_ID=str(self.company.id),

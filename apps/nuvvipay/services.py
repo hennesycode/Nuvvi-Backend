@@ -19,7 +19,6 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 
 from apps.companies.models import Company
 from apps.subscriptions.models import Subscription
-from apps.subscriptions.services import subscription_has_paid_access_at
 from apps.tenants.models import TenantUser
 from apps.tenants.portal_access import authorized_companies
 
@@ -170,7 +169,7 @@ def serialize_movement(movement: NuvviPayMovement) -> dict:
 
 
 def get_subscription_summary(company: Company) -> dict:
-    """Evalúa la cobertura real de suscripción con el contrato compartido de billing."""
+    """Evalúa el acceso de NuvviPay: basta que la suscripción esté en estado Activa."""
     if not company.tenant_id:
         return {
             "exists": False,
@@ -207,18 +206,10 @@ def get_subscription_summary(company: Company) -> dict:
             "reason": "La empresa aún no tiene una suscripción Nuvvi registrada.",
         }
 
-    is_active = bool(subscription_has_paid_access_at(sub, company=company))
+    is_active = sub.status == Subscription.Status.ACTIVE
     reason = ""
     if not is_active:
-        status = sub.status
-        if status not in (Subscription.Status.ACTIVE, Subscription.Status.PAST_DUE):
-            reason = f"La suscripción está en estado {STATUS_LABELS.get(status, status)}."
-        elif not sub.current_period_start or not sub.current_period_end or not (
-            sub.current_period_start <= timezone.now() < sub.current_period_end + timedelta(days=5)
-        ):
-            reason = "El período actual de la suscripción no está vigente."
-        else:
-            reason = "La suscripción no tiene un pago confirmado que cubra el período actual."
+        reason = f"La suscripción está en estado {STATUS_LABELS.get(sub.status, sub.status)}."
 
     plan_name = (sub.plan_snapshot or {}).get("name") or (sub.plan.name if sub.plan_id else "")
     return {
