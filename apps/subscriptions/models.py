@@ -142,10 +142,14 @@ class Subscription(models.Model):
         }
         self.permissions_snapshot = {}
         self.limits_snapshot = {}
+        is_nuvvipay_only = bool(not bundle and plan.plan_type == plan.PlanType.NUVVIPAY)
         for p in plans:
             plan_permissions = {
                 "inventory": p.has_inventory, "cash_register": p.has_cash_register,
                 "api_access": p.has_api_access,
+                "voice_alerts": p.has_voice_alerts,
+                "ios_shortcuts": p.has_ios_shortcuts,
+                "nuvvipay_only": is_nuvvipay_only,
                 **{f"capability:{pc.capability.code}": pc.included_in_proposal
                    for pc in p.plan_capabilities.select_related("capability").all()},
             }
@@ -159,7 +163,8 @@ class Subscription(models.Model):
                 module = "invoicing"
             module_limits = self.limits_snapshot.setdefault(module, {})
             for key in ("max_users", "accountant_users", "max_issuers", "max_branches",
-                        "max_documents_per_month", "max_employees", "annual_document_quota"):
+                        "max_documents_per_month", "max_employees", "annual_document_quota",
+                        "max_devices", "max_notifications_per_month"):
                 value = getattr(p, key)
                 if value is not None:
                     module_limits[key] = module_limits.get(key, 0) + value

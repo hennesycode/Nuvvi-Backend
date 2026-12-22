@@ -48,7 +48,8 @@ def make_subscription(tenant, plan, *, covered=True, status_value=Subscription.S
         current_period_end=end,
     )
     subscription.snapshot_current_plan()
-    subscription.limits_snapshot = {"invoicing": {"max_users": 3}}
+    if plan.plan_type != Plan.PlanType.NUVVIPAY:
+        subscription.limits_snapshot = {"invoicing": {"max_users": 3}}
     subscription.save()
     subscription.refresh_from_db()
     if covered:
@@ -1230,3 +1231,134 @@ class NuvviPayVoiceTests(NuvviPayTestMixin, TransactionTestCase):
         self.assertEqual(args[0].id, self.company.id)
         self.assertEqual(args[1], "nuvvipay.movement.created")
         self.assertEqual(args[2]["amount_cop"], 45000)
+
+
+class NuvviPayPlanLimitsAndIsolationTests(TransactionTestCase):
+    def test_nuvvipay_only_plan_enforces_limits_features_and_portal_flag(self):
+        plan = Plan.objects.create(
+            code="pay-inicial-limits",
+            name="PAY INICIAL",
+            plan_type=Plan.PlanType.NUVVIPAY,
+            monthly_price="20000.00",
+            yearly_price="200000.00",
+            max_devices=1,
+            max_notifications_per_month=2,
+            max_users=1,
+            has_api_access=False,
+            has_voice_alerts=False,
+            has_ios_shortcuts=True,
+            catalog_status=Plan.CatalogStatus.PUBLISHED,
+            visibility=Plan.Visibility.PUBLIC,
+            is_active=True,
+        )
+        owner = User.objects.create_user("payonly@nuvvipay.test", "ClaveSegura123", full_name="Cliente Pay")
+        tenant, company = make_company(owner, "Empresa Solo Pay", "900111222")
+        sub = make_subscription(tenant, plan)
+        self.assertTrue(sub.permissions_snapshot["nuvvipay_only"])
+        self.assertEqual(sub.limits_snapshot["nuvvipay"]["max_devices"], 1)
+        self.assertEqual(sub.limits_snapshot["nuvvipay"]["max_notifications_per_month"], 2)
+
+        client = APIClient()
+        client.force_authenticate(owner)
+
+        # portal-context expone is_nuvvipay_only=True para restringir el menú lateral
+        portal = client.get(f"/api/auth/portal-context/?company_id={company.id}")
+        self.assertEqual(portal.status_code, 200, portal.data)
+        self.assertEqual(portal.data["subscription"]["plan_type"], "nuvvipay")
+        self.assertTrue(portal.data["subscription"]["is_nuvvipay_only"])
+
+        # Token iOS permitido porque has_ios_shortcuts=True
+        tok = client.post(f"/api/nuvvipay/shortcuts/token/?company_id={company.id}")
+        self.assertEqual(tok.status_code, 200, tok.data)
+        raw_token = tok.data["token"]
+
+        anon = APIClient()
+        # Primer dispositivo permitido
+        d1 = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={raw_token}",
+            {"type": "connection", "device_name": "iPhone 1"},
+            format="json",
+        )
+        self.assertEqual(d1.status_code, 200, d1.data)
+
+        # Reconectar el mismo dispositivo permitido (no consume otro cupo)
+        d1_again = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={raw_token}",
+            {"type": "connection", "device_name": "iPhone 1"},
+            format="json",
+        )
+        self.assertEqual(d1_again.status_code, 200, d1_again.data)
+
+        # Segundo dispositivo distinto bloqueado por max_devices=1
+        d2 = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={raw_token}",
+            {"type": "connection", "device_name": "iPhone 2"},
+            format="json",
+        )
+        self.assertEqual(d2.status_code, 403, d2.data)
+        self.assertEqual(d2.data["code"], "device_limit_reached")
+
+        # 2 notificaciones permitidas, duplicado permitido, 3ra nueva bloqueada
+        m1 = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={raw_token}",
+            {"type": "notification", "device_name": "iPhone 1", "client_event_id": "lim-1", "text": "Nequi: Recibiste $10.000 de Ana"},
+            format="json",
+        )
+        self.assertEqual(m1.status_code, 201, m1.data)
+        m1_dup = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={raw_token}",
+            {"type": "notification", "device_name": "iPhone 1", "client_event_id": "lim-1", "text": "Nequi: Recibiste $10.000 de Ana"},
+            format="json",
+        )
+        self.assertEqual(m1_dup.status_code, 200, m1_dup.data)
+        self.assertTrue(m1_dup.data["duplicated"])
+
+        m2 = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={raw_token}",
+            {"type": "notification", "device_name": "iPhone 1", "client_event_id": "lim-2", "text": "Daviplata: Recibiste $20.000 de Luis"},
+            format="json",
+        )
+        self.assertEqual(m2.status_code, 201, m2.data)
+
+        m3 = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={raw_token}",
+            {"type": "notification", "device_name": "iPhone 1", "client_event_id": "lim-3", "text": "Bancolombia: Recibiste $30.000 de Sofi"},
+            format="json",
+        )
+        self.assertEqual(m3.status_code, 403, m3.data)
+        self.assertEqual(m3.data["code"], "notification_limit_reached")
+
+        # Voz neuronal bloqueada porque has_voice_alerts=False
+        movement_id = m1.data["movement"]["id"]
+        voice_res = client.get(f"/api/nuvvipay/movements/{movement_id}/voice/?company_id={company.id}")
+        self.assertEqual(voice_res.status_code, 403, voice_res.data)
+        self.assertEqual(voice_res.data["code"], "feature_not_included")
+
+        # API v1 bloqueada porque has_api_access=False
+        from apps.api_keys.models import ApiKey
+
+        pub = ApiKey.generate_public_key()
+        sec, pref, l4, hsh = ApiKey.generate_secret_bundle()
+        ApiKey.objects.create(
+            tenant=tenant, company=company, name="Blocked API",
+            public_key=pub, key_prefix=pref, secret_last4=l4, hashed_key=hsh,
+            status=ApiKey.Status.ACTIVE, is_active=True,
+        )
+        api_res = anon.post(
+            "/api/v1/nuvvipay/events/",
+            {"type": "connection", "device_name": "ERP"},
+            format="json",
+            HTTP_X_API_PUBLIC_KEY=pub,
+            HTTP_X_API_SECRET_KEY=sec,
+        )
+        self.assertEqual(api_res.status_code, 403, api_res.data)
+        self.assertEqual(api_res.data["code"], "feature_not_included")
+
+        # Resumen de contexto muestra consumo vs límite real
+        ctx = client.get(f"/api/nuvvipay/context/?company_id={company.id}")
+        self.assertEqual(ctx.status_code, 200)
+        self.assertTrue(ctx.data["subscription"]["is_nuvvipay_only"])
+        self.assertEqual(ctx.data["subscription"]["limits"]["used_devices"], 1)
+        self.assertEqual(ctx.data["subscription"]["limits"]["max_devices"], 1)
+        self.assertEqual(ctx.data["subscription"]["limits"]["used_notifications_month"], 2)
+        self.assertEqual(ctx.data["subscription"]["limits"]["max_notifications_per_month"], 2)

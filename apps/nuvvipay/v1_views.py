@@ -23,6 +23,7 @@ from .services import (
     ingest_nuvvipay_event,
     movement_stats,
     require_active_subscription,
+    require_nuvvipay_feature,
     serialize_config,
     serialize_device,
     serialize_movement,
@@ -53,7 +54,7 @@ class NuvviPayV1EventsView(NuvviPayV1BaseView):
     def post(self, request):
         company, tenant = self.company_context()
         try:
-            require_active_subscription(company)
+            require_nuvvipay_feature(company, "api_access")
             serializer = NuvviPayIngestSerializer(data=request.data)
             serializer.is_valid(raise_exception=True)
             result = ingest_nuvvipay_event(
@@ -229,7 +230,8 @@ class NuvviPayV1MovementVoiceView(NuvviPayV1BaseView):
     def get(self, request, movement_id):
         company, _tenant = self.company_context()
         try:
-            require_active_subscription(company)
+            require_nuvvipay_feature(company, "api_access")
+            require_nuvvipay_feature(company, "voice_alerts")
         except NuvviPayError as exc:
             return Response(exc.as_dict(), status=exc.status_code)
         movement = (

@@ -196,8 +196,30 @@ def serialize_movement(movement: NuvviPayMovement, *, voice_id: str | None = Non
     }
 
 
+def _month_start():
+    now = timezone.localtime()
+    return timezone.make_aware(datetime(now.year, now.month, 1, 0, 0, 0))
+
+
+def _resolve_plan_limit_value(sub, field: str):
+    nuvvi_limits = (sub.limits_snapshot or {}).get("nuvvipay") or {}
+    if field in nuvvi_limits and nuvvi_limits[field] is not None:
+        return int(nuvvi_limits[field])
+    plan = sub.plan if sub.plan_id else None
+    value = getattr(plan, field, None) if plan else None
+    return int(value) if value is not None else None
+
+
+def _resolve_plan_feature(sub, snapshot_key: str, plan_field: str) -> bool:
+    perms = sub.permissions_snapshot or {}
+    if snapshot_key in perms:
+        return bool(perms[snapshot_key])
+    plan = sub.plan if sub.plan_id else None
+    return bool(getattr(plan, plan_field, True)) if plan else True
+
+
 def get_subscription_summary(company: Company) -> dict:
-    """Evalúa el acceso de NuvviPay: basta que la suscripción esté en estado Activa."""
+    """Evalúa el acceso y límites efectivos de NuvviPay para la empresa."""
     if not company.tenant_id:
         return {
             "exists": False,
@@ -205,11 +227,24 @@ def get_subscription_summary(company: Company) -> dict:
             "status": "",
             "status_label": "Sin suscripción",
             "plan_name": "",
+            "plan_type": "",
+            "is_nuvvipay_only": False,
             "billing_cycle": "",
             "current_period_start": None,
             "current_period_end": None,
             "is_active": False,
             "access_covered": False,
+            "limits": {
+                "max_devices": None,
+                "max_notifications_per_month": None,
+                "used_devices": 0,
+                "used_notifications_month": 0,
+            },
+            "features": {
+                "voice_alerts": True,
+                "ios_shortcuts": True,
+                "api_access": True,
+            },
             "reason": "La empresa no tiene un tenant con suscripción asociada.",
         }
     sub = (
@@ -226,11 +261,24 @@ def get_subscription_summary(company: Company) -> dict:
             "status": "",
             "status_label": "Sin suscripción",
             "plan_name": "",
+            "plan_type": "",
+            "is_nuvvipay_only": False,
             "billing_cycle": "",
             "current_period_start": None,
             "current_period_end": None,
             "is_active": False,
             "access_covered": False,
+            "limits": {
+                "max_devices": None,
+                "max_notifications_per_month": None,
+                "used_devices": 0,
+                "used_notifications_month": 0,
+            },
+            "features": {
+                "voice_alerts": True,
+                "ios_shortcuts": True,
+                "api_access": True,
+            },
             "reason": "La empresa aún no tiene una suscripción Nuvvi registrada.",
         }
 
@@ -239,6 +287,27 @@ def get_subscription_summary(company: Company) -> dict:
     if not is_active:
         reason = f"La suscripción está en estado {STATUS_LABELS.get(sub.status, sub.status)}."
 
+    plan_type = sub.plan.plan_type if sub.plan_id else ""
+    is_nuvvipay_only = bool(not sub.bundle_id and plan_type == "nuvvipay")
+    used_devices = NuvviPayDevice.objects.filter(company=company, is_active=True).count()
+    used_notifications_month = NuvviPayMovement.objects.filter(
+        company=company,
+        received_at__gte=_month_start(),
+    ).count()
+
+    if is_nuvvipay_only:
+        max_devices = _resolve_plan_limit_value(sub, "max_devices")
+        max_notifications = _resolve_plan_limit_value(sub, "max_notifications_per_month")
+        voice_alerts = _resolve_plan_feature(sub, "voice_alerts", "has_voice_alerts")
+        ios_shortcuts = _resolve_plan_feature(sub, "ios_shortcuts", "has_ios_shortcuts")
+        api_access = _resolve_plan_feature(sub, "api_access", "has_api_access")
+    else:
+        max_devices = None
+        max_notifications = None
+        voice_alerts = True
+        ios_shortcuts = True
+        api_access = True
+
     plan_name = (sub.plan_snapshot or {}).get("name") or (sub.plan.name if sub.plan_id else "")
     return {
         "exists": True,
@@ -246,14 +315,89 @@ def get_subscription_summary(company: Company) -> dict:
         "status": sub.status,
         "status_label": STATUS_LABELS.get(sub.status, sub.status),
         "plan_name": plan_name,
+        "plan_type": plan_type,
+        "is_nuvvipay_only": is_nuvvipay_only,
         "billing_cycle": sub.billing_cycle,
         "current_period_start": _iso(sub.current_period_start),
         "current_period_end": _iso(sub.current_period_end),
         "auto_renew": sub.auto_renew,
         "is_active": is_active,
         "access_covered": is_active,
+        "limits": {
+            "max_devices": max_devices,
+            "max_notifications_per_month": max_notifications,
+            "used_devices": used_devices,
+            "used_notifications_month": used_notifications_month,
+        },
+        "features": {
+            "voice_alerts": voice_alerts,
+            "ios_shortcuts": ios_shortcuts,
+            "api_access": api_access,
+        },
         "reason": reason,
     }
+
+
+def require_nuvvipay_feature(company: Company, feature: str) -> dict:
+    summary = require_active_subscription(company)
+    features = summary.get("features") or {}
+    if not features.get(feature, True):
+        labels = {
+            "voice_alerts": "anuncios de voz neuronal",
+            "ios_shortcuts": "conexión iPhone por Atajos",
+            "api_access": "API, WSS y Webhooks",
+        }
+        raise NuvviPayError(
+            "feature_not_included",
+            f"Tu plan actual no incluye {labels.get(feature, feature)}. Actualiza tu plan NuvviPay para habilitarlo.",
+            status_code=403,
+            extra={"feature": feature, "subscription": summary},
+        )
+    return summary
+
+
+def enforce_device_limit(company: Company, *, device_uid: str) -> None:
+    """Impide registrar o reactivar un dispositivo adicional cuando se alcanzó el límite del plan."""
+    summary = get_subscription_summary(company)
+    limits = summary.get("limits") or {}
+    max_devices = limits.get("max_devices")
+    if max_devices is None:
+        return
+    already_active = NuvviPayDevice.objects.filter(
+        company=company,
+        device_uid=device_uid,
+        is_active=True,
+    ).exists()
+    if already_active:
+        return
+    active_count = NuvviPayDevice.objects.filter(company=company, is_active=True).count()
+    if active_count >= max_devices:
+        raise NuvviPayError(
+            "device_limit_reached",
+            f"Alcanzaste el límite de {max_devices} {'dispositivo' if max_devices == 1 else 'dispositivos'} de tu plan NuvviPay. Desvincula uno o mejora tu plan.",
+            status_code=403,
+            extra={"max_devices": max_devices, "used_devices": active_count},
+        )
+
+
+def enforce_notification_limit(company: Company) -> None:
+    """Impide registrar más notificaciones/pagos este mes cuando se alcanzó el tope del plan."""
+    summary = get_subscription_summary(company)
+    limits = summary.get("limits") or {}
+    max_notifications = limits.get("max_notifications_per_month")
+    if max_notifications is None:
+        return
+    used_month = NuvviPayMovement.objects.filter(
+        company=company,
+        received_at__gte=_month_start(),
+    ).count()
+    if used_month >= max_notifications:
+        raise NuvviPayError(
+            "notification_limit_reached",
+            f"Alcanzaste el límite de {max_notifications} notificaciones mensuales de tu plan NuvviPay. Mejora tu plan para seguir recibiendo pagos.",
+            status_code=403,
+            extra={"max_notifications_per_month": max_notifications, "used_notifications_month": used_month},
+        )
 
 
 def require_active_subscription(company: Company) -> dict:
@@ -379,6 +523,7 @@ def claim_pairing_code(
         locked.used_by = user
         locked.save(update_fields=["used_at", "used_by"])
 
+        enforce_device_limit(company, device_uid=clean_uid)
         device, _ = NuvviPayDevice.objects.select_for_update().get_or_create(
             company=company,
             device_uid=clean_uid,
@@ -435,6 +580,7 @@ def auto_link_device(
     now = timezone.now()
 
     with transaction.atomic():
+        enforce_device_limit(company, device_uid=clean_uid)
         device, _created = NuvviPayDevice.objects.select_for_update().get_or_create(
             company=company,
             device_uid=clean_uid,
@@ -851,6 +997,8 @@ def create_movement(company: Company, tenant, device: NuvviPayDevice, validated_
     if existing:
         return existing, False
 
+    enforce_notification_limit(company)
+
     received_at = _normalize_received_at(validated_data.get("received_at"))
     payload = {
         "tenant": tenant,
@@ -1020,14 +1168,7 @@ def authenticate_ws_api_key(public_key: str | None, secret_key: str | None):
 
 
 def resolve_ws_api_key_context(company: Company, tenant, api_key) -> dict:
-    summary = get_subscription_summary(company)
-    if not summary["is_active"]:
-        raise NuvviPayError(
-            "subscription_required",
-            "Tu suscripción Nuvvi debe estar activa para conectarte a NuvviPay.",
-            403,
-            {"subscription": summary},
-        )
+    summary = require_nuvvipay_feature(company, "api_access")
     config = get_or_create_config(company)
     return {
         "company": company,

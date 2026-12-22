@@ -368,9 +368,13 @@ class PortalContextView(APIView):
                     reconcile_tenant_module_balances,
                 )
 
-                should_sync = str(request.query_params.get("sync_quota") or "").strip() in {"1", "true", "yes"}
+                is_nuvvipay_only = bool(
+                    not sub.bundle_id and sub.plan_id and sub.plan.plan_type == "nuvvipay"
+                )
+                should_sync = (not is_nuvvipay_only) and str(request.query_params.get("sync_quota") or "").strip() in {"1", "true", "yes"}
                 if should_sync or (
-                    sub.matias_sync_status == "synced"
+                    (not is_nuvvipay_only)
+                    and sub.matias_sync_status == "synced"
                     and (
                         sub.matias_last_synced_at is None
                         or (dj_timezone.now() - sub.matias_last_synced_at).total_seconds() > 300
@@ -382,16 +386,18 @@ class PortalContextView(APIView):
                     except Exception:
                         pass
 
-                committed = reconcile_tenant_module_balances(sub)
-                assigned = int(sub.matias_assigned_documents or 0)
-                consumed = int(sub.matias_consumed_documents or 0)
+                committed = 0 if is_nuvvipay_only else reconcile_tenant_module_balances(sub)
+                assigned = 0 if is_nuvvipay_only else int(sub.matias_assigned_documents or 0)
+                consumed = 0 if is_nuvvipay_only else int(sub.matias_consumed_documents or 0)
                 available = max(0, assigned - consumed - committed)
                 percent = round((consumed / assigned) * 100, 1) if assigned > 0 else 0.0
-                breakdown = get_subscription_consumption_breakdown(sub)
+                breakdown = None if is_nuvvipay_only else get_subscription_consumption_breakdown(sub)
                 subscription_data = {
                     "id": sub.pk,
                     "status": sub.status,
                     "plan_name": (sub.plan_snapshot or {}).get("name") or sub.plan.name,
+                    "plan_type": sub.plan.plan_type if sub.plan_id else "",
+                    "is_nuvvipay_only": is_nuvvipay_only,
                     "billing_cycle": sub.billing_cycle,
                     "current_period_start": sub.current_period_start.isoformat(),
                     "current_period_end": sub.current_period_end.isoformat(),

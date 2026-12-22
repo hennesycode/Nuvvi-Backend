@@ -144,6 +144,8 @@ class PlanSerializer(serializers.ModelSerializer):
                 "max_employees": None,
             })
             attrs.setdefault("has_api_access", True)
+            attrs.setdefault("has_voice_alerts", True)
+            attrs.setdefault("has_ios_shortcuts", True)
         elif plan_type == Plan.PlanType.ENTERPRISE:
             attrs.update({"quote_only": True, "monthly_price": None, "yearly_price": None})
             quote_only = True

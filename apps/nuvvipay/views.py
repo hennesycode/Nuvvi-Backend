@@ -59,6 +59,7 @@ from .services import (
     get_subscription_summary,
     ingest_nuvvipay_event,
     require_active_subscription,
+    require_nuvvipay_feature,
     resolve_company_for_user,
     resolve_shortcut_token,
     revoke_device,
@@ -481,6 +482,7 @@ class NuvviPayShortcutTokenView(NuvviPayBaseView):
 
     def post(self, request):
         company, tenant, role, _label, _summary = self.resolve_company(request, require_active=True)
+        require_nuvvipay_feature(company, "ios_shortcuts")
         if role not in (TenantUser.Role.OWNER, TenantUser.Role.ADMIN):
             raise NuvviPayError(
                 "forbidden",
@@ -773,7 +775,7 @@ class NuvviPayShortcutIngestView(APIView):
         payload.pop("token", None)
 
         try:
-            require_active_subscription(company)
+            require_nuvvipay_feature(company, "ios_shortcuts")
             serializer = NuvviPayIngestSerializer(data=payload)
             if not serializer.is_valid():
                 if "non_field_errors" in serializer.errors:
@@ -921,6 +923,7 @@ class NuvviPayMovementVoiceView(NuvviPayBaseView):
 
     def get(self, request, movement_id):
         company, _tenant, _role, _label, _summary = self.resolve_company(request, require_active=True)
+        require_nuvvipay_feature(company, "voice_alerts")
         movement = (
             NuvviPayMovement.objects.select_related("device")
             .filter(pk=movement_id, company=company)
@@ -955,6 +958,7 @@ class NuvviPayVoicePreviewView(NuvviPayBaseView):
 
     def get(self, request):
         company, _tenant, _role, _label, _summary = self.resolve_company(request, require_active=True)
+        require_nuvvipay_feature(company, "voice_alerts")
         config = get_or_create_config(company)
         voice = resolve_voice(request.query_params.get("voice") or config.voice_id or DEFAULT_VOICE)
         raw_amount = request.query_params.get("amount_cop") or "10000"
