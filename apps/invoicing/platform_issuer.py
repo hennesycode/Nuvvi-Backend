@@ -450,6 +450,17 @@ def get_platform_pool_summary(environment: str | None = None) -> dict:
     }
 
 
+def _payment_method_to_dian_means(selected_method_key: str) -> int:
+    key = (selected_method_key or "").lower()
+    if key in ("pse", "bancolombia_transfer", "bank_transfer", "nequi", "daviplata", "qr"):
+        return 47  # Transferencia débito bancaria (catálogo medios DIAN)
+    if key in ("visa", "mastercard", "amex", "card"):
+        return 48  # Tarjeta Crédito
+    if key in ("cash", "efectivo"):
+        return 10  # Efectivo
+    return 47  # Transferencia / pago electrónico por defecto
+
+
 def _wompi_method_to_dian_means(selected_method_key: str) -> int:
     key = (selected_method_key or "").lower()
     if key in ("pse", "bancolombia_transfer", "nequi", "daviplata", "qr"):
@@ -459,13 +470,109 @@ def _wompi_method_to_dian_means(selected_method_key: str) -> int:
     return 10  # Efectivo / default estándar
 
 
+def subscription_blocks_electronic_invoice(invoice: SalesInvoice) -> tuple[bool, int | None]:
+    """Verifica si una factura está asociada a una suscripción marcada sin factura electrónica."""
+    snapshot = invoice.customer_snapshot if isinstance(invoice.customer_snapshot, dict) else {}
+    raw_sub_id = snapshot.get("subscription_id")
+    if not raw_sub_id:
+        return False, None
+    try:
+        sub_id = int(raw_sub_id)
+    except (TypeError, ValueError):
+        return False, None
+    from apps.subscriptions.models import Subscription
+
+    sub = Subscription.objects.filter(pk=sub_id).only("id", "requires_electronic_invoice").first()
+    if sub is not None and not sub.requires_electronic_invoice:
+        return True, sub.id
+    return False, sub_id
+
+
+def _log_subscription_invoice_skipped(*, subscription, reference: str, payment_id: int | None = None, actor=None, source: str = ""):
+    from apps.subscriptions.models import SubscriptionHistory
+
+    write_audit_log(
+        actor=actor,
+        tenant=subscription.tenant if subscription else None,
+        action="platform_subscription_invoice_skipped",
+        entity="subscriptions.Subscription",
+        entity_id=None,
+        status=AuditLog.STATUS_SUCCESS,
+        message=f"Factura electrónica omitida para suscripción #{subscription.id} (configurada sin facturación electrónica).",
+        metadata={
+            "subscription_id": subscription.id,
+            "payment_id": payment_id,
+            "reference": reference,
+            "source": source,
+        },
+    )
+    SubscriptionHistory.objects.create(
+        subscription=subscription,
+        actor=actor,
+        action="electronic_invoice_skipped",
+        from_status=subscription.status,
+        to_status=subscription.status,
+        details={
+            "payment_id": payment_id,
+            "reference": reference,
+            "source": source,
+            "reason": "Suscripción configurada sin facturación electrónica.",
+        },
+    )
+
+
+def _auto_emit_platform_invoice(invoice: SalesInvoice, *, platform_company: Company, customer_snapshot: dict, email: str, reference: str, actor=None) -> SalesInvoice:
+    try:
+        from .emission import emission_enabled_for, process_attempt, start_emission
+        from .fiscal import fetch_resolutions, prepare_invoice
+
+        if emission_enabled_for(platform_company):
+            res_data = fetch_resolutions(platform_company, sync=False)
+            active_res = next((r for r in (res_data.get("resolutions") or []) if r.get("active")), None)
+            if active_res and customer_snapshot.get("identity_document_id"):
+                prep = prepare_invoice(
+                    invoice,
+                    resolution_id=active_res["id"],
+                    user=actor,
+                    send_email=bool(email),
+                    graphic_representation=True,
+                )
+                if prep.get("prepared"):
+                    attempt = start_emission(invoice, actor=actor)
+                    process_attempt(attempt.id)
+                    invoice.refresh_from_db()
+    except Exception as exc:  # noqa: BLE001 - fail-closed: factura queda lista en borrador
+        write_audit_log(
+            actor=actor,
+            action="platform_subscription_invoice_auto_emit_deferred",
+            entity="invoicing.SalesInvoice",
+            entity_id=None,
+            status=AuditLog.STATUS_WARNING,
+            message=f"Factura {reference} quedó en borrador lista para emisión manual.",
+            error_message=str(exc)[:300],
+            metadata={"invoice_id": str(invoice.id)},
+        )
+    return invoice
+
+
 def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, actor=None) -> SalesInvoice | None:
     """Crea la factura electrónica de NUVVI (Casa de Software) por el pago de una suscripción Wompi.
 
     Respeta estrictamente las compuertas fail-closed de MATIAS/DIAN:
+    - Si la suscripción asociada tiene ``requires_electronic_invoice=False``, no genera ni envía factura.
     - Si la emisión no está habilitada o faltan datos/resolución, queda como borrador lista en /admin/facturacion.
     - Nunca asume IVA 19% si el emisor Persona Natural no figura como Responsable de IVA (48).
     """
+    subscription = getattr(order, "provisioned_subscription", None)
+    if subscription is not None and not subscription.requires_electronic_invoice:
+        _log_subscription_invoice_skipped(
+            subscription=subscription,
+            reference=order.reference,
+            actor=actor,
+            source="wompi_subscription_checkout",
+        )
+        return None
+
     env = resolve_platform_environment(order.environment)
     company, _ = get_or_init_platform_issuer(env, actor=actor)
 
@@ -526,6 +633,8 @@ def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, acto
         "source": "wompi_subscription_checkout",
         "checkout_order_reference": order.reference,
         "wompi_transaction_id": order.wompi_transaction_id,
+        "subscription_id": subscription.id if subscription is not None else None,
+        "requires_electronic_invoice": True,
     }
 
     with transaction.atomic():
@@ -613,34 +722,292 @@ def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, acto
     )
 
     if auto_emit:
-        try:
-            from .emission import emission_enabled_for, process_attempt, start_emission
-            from .fiscal import fetch_resolutions, prepare_invoice
+        invoice = _auto_emit_platform_invoice(
+            invoice,
+            platform_company=company,
+            customer_snapshot=customer_snapshot,
+            email=email,
+            reference=order.reference,
+            actor=actor,
+        )
+    return invoice
 
-            if emission_enabled_for(company):
-                res_data = fetch_resolutions(company, sync=False)
-                active_res = next((r for r in (res_data.get("resolutions") or []) if r.get("active")), None)
-                if active_res and customer_snapshot.get("identity_document_id"):
-                    prep = prepare_invoice(
-                        invoice,
-                        resolution_id=active_res["id"],
-                        user=actor,
-                        send_email=bool(email),
-                        graphic_representation=True,
-                    )
-                    if prep.get("prepared"):
-                        attempt = start_emission(invoice, actor=actor)
-                        process_attempt(attempt.id)
-                        invoice.refresh_from_db()
-        except Exception as exc:  # noqa: BLE001 - fail-closed: factura queda lista en borrador
-            write_audit_log(
-                actor=actor,
-                action="platform_subscription_invoice_auto_emit_deferred",
-                entity="invoicing.SalesInvoice",
-                entity_id=None,
-                status=AuditLog.STATUS_WARNING,
-                message=f"Factura {order.reference} quedó en borrador lista para emisión manual.",
-                error_message=str(exc)[:300],
-                metadata={"invoice_id": str(invoice.id)},
+
+def create_subscription_invoice_for_payment(
+    payment,
+    *,
+    auto_emit: bool = True,
+    actor=None,
+    environment: str | None = None,
+) -> SalesInvoice | None:
+    """Crea la factura electrónica de NUVVI para un pago confirmado de suscripción (manual, renovación o recarga).
+
+    Respeta estrictamente:
+    - Si ``subscription.requires_electronic_invoice`` es ``False``, omite creación/envío y registra historial.
+    - Deduplica contra pagos Wompi ya facturados mediante ``checkout_order_reference``.
+    - Es idempotente por ``subscription_payment_id``.
+    - Respeta fail-closed de MATIAS/DIAN y régimen tributario del emisor.
+    """
+    from apps.subscriptions.models import SubscriptionHistory, SubscriptionPayment
+
+    subscription = payment.subscription
+    reference = (payment.provider_reference or f"SUB-{subscription.pk}-PAY-{payment.pk}").strip()
+
+    if not subscription.requires_electronic_invoice:
+        _log_subscription_invoice_skipped(
+            subscription=subscription,
+            reference=reference,
+            payment_id=payment.pk,
+            actor=actor,
+            source=payment.provider or payment.payment_method or "subscription_payment",
+        )
+        return None
+
+    if payment.status != SubscriptionPayment.Status.CONFIRMED:
+        return None
+
+    amount_cop = Decimal(str(payment.amount or "0.00")).quantize(Decimal("0.01"))
+    if amount_cop <= 0:
+        return None
+
+    tenant = subscription.tenant
+    customer_company = (
+        Company.objects.filter(tenant=tenant, is_platform_issuer=False, archived_at__isnull=True)
+        .order_by("created_at")
+        .first()
+        if tenant is not None
+        else None
+    )
+    resolved_env = resolve_platform_environment(
+        environment or (customer_company.environment if customer_company else None)
+    )
+    platform_company, _ = get_or_init_platform_issuer(resolved_env, actor=actor)
+
+    existing = SalesInvoice.objects.filter(
+        company=platform_company,
+        customer_snapshot__subscription_payment_id=payment.pk,
+    ).first()
+    if existing:
+        return existing
+
+    if payment.provider == "wompi" and payment.provider_reference:
+        existing_wompi = SalesInvoice.objects.filter(
+            company=platform_company,
+            customer_snapshot__checkout_order_reference=payment.provider_reference,
+        ).first()
+        if existing_wompi:
+            return existing_wompi
+
+    if customer_company is not None:
+        raw_dni = customer_company.nit or (tenant.nit if tenant else "")
+        legal_name = (customer_company.legal_name or (tenant.name if tenant else "Cliente Nuvvi")).strip()[:255]
+        email = (customer_company.email or (tenant.email if tenant else "")).strip().lower()
+        doc_type = (customer_company.identity_document_code or "NIT").upper()
+        doc_id = customer_company.identity_document_id or ""
+        dv = customer_company.verification_digit or ""
+        org_type_id = (
+            1
+            if "jur" in (customer_company.organization_type_name or "").lower()
+            or (customer_company.organization_type_code or "") == "1"
+            else 2
+        )
+        tax_regime_id = customer_company.accounting_regime_id or "2"
+        tax_level_id = customer_company.fiscal_regime_id or "5"
+        country_id = customer_company.country_id or "45"
+        department_id = customer_company.department_id or ""
+        city_id = customer_company.city_id or ""
+        address = (customer_company.address or "").strip()[:255]
+        mobile = (customer_company.mobile or customer_company.phone or (tenant.phone if tenant else "")).strip()
+    else:
+        raw_dni = tenant.nit if tenant else ""
+        legal_name = (tenant.name if tenant else "Cliente Nuvvi").strip()[:255]
+        email = (tenant.email if tenant else "").strip().lower()
+        doc_type = "NIT"
+        doc_id = ""
+        dv = ""
+        org_type_id = 1
+        tax_regime_id = "2"
+        tax_level_id = "5"
+        country_id = "45"
+        department_id = ""
+        city_id = ""
+        address = ""
+        mobile = (tenant.phone if tenant else "").strip()
+
+    doc_num = "".join(ch for ch in str(raw_dni or "") if ch.isdigit())
+    charge_iva = is_platform_issuer_iva_responsible(platform_company)
+    taxes = (
+        [{"tax_id": "1", "code": "01", "name": "IVA", "rate": Decimal("19.00"), "fixed_amount": Decimal("0")}]
+        if charge_iva
+        else []
+    )
+    cycle_labels = {
+        "monthly": "Mensual",
+        "quarterly": "Trimestral",
+        "semiannual": "Semestral",
+        "yearly": "Anual",
+    }
+    cycle_label = cycle_labels.get(subscription.billing_cycle, subscription.billing_cycle)
+    kind_labels = {
+        "initial": "Suscripción",
+        "renewal": "Renovación",
+        "partial": "Pago parcial / Recarga",
+    }
+    kind_label = kind_labels.get(payment.payment_kind, "Suscripción")
+    plan_label = (
+        payment.plan_name_snapshot
+        or (subscription.plan_snapshot or {}).get("name")
+        or (subscription.plan.name if subscription.plan_id else "Plan NUVVI")
+    )
+    service_name = f"{kind_label} {plan_label} ({cycle_label})"
+    service_desc = (
+        f"Servicio SaaS NUVVI · {kind_label} · {plan_label} · Ciclo {cycle_label} · "
+        f"Suscripción #{subscription.pk} · Pago #{payment.pk}"
+    )
+
+    line_input = {
+        "quantity": Decimal("1.00"),
+        "unit_price": amount_cop,
+        "price_includes_tax": charge_iva,
+        "taxes": taxes,
+        "discount_type": "",
+        "discount_value": Decimal("0"),
+        "tax_behavior": "taxed" if charge_iva else "excluded",
+    }
+    computed = compute_document([line_input], {})
+    calc_line = computed["lines"][0]
+
+    customer_snapshot = {
+        "company_name": legal_name,
+        "dni": doc_num,
+        "email": email,
+        "identity_document_id": doc_id,
+        "identity_document_code": doc_type,
+        "verification_digit": dv,
+        "type_organization_id": org_type_id,
+        "tax_regime_id": tax_regime_id,
+        "tax_level_id": tax_level_id,
+        "country_id": country_id,
+        "department_id": department_id,
+        "city_id": city_id,
+        "address": address,
+        "mobile": mobile,
+        "skip_inventory_deduction": True,
+        "source": "subscription_payment",
+        "subscription_id": subscription.pk,
+        "subscription_payment_id": payment.pk,
+        "payment_kind": payment.payment_kind,
+        "provider": payment.provider or "manual",
+        "provider_reference": reference,
+        "requires_electronic_invoice": True,
+    }
+
+    with transaction.atomic():
+        invoice = SalesInvoice.objects.create(
+            company=platform_company,
+            customer=None,
+            customer_name=legal_name,
+            customer_dni=doc_num,
+            customer_snapshot=customer_snapshot,
+            environment=platform_company.environment,
+            status=SalesInvoice.STATUS_DRAFT,
+            notes=f"Factura generada automáticamente por pago #{payment.pk} de suscripción #{subscription.pk}.",
+            payment_terms=SalesInvoice.PAYMENT_CASH,
+            subtotal_gross=computed["subtotal_gross"],
+            line_discount_total=computed["line_discount_total"],
+            global_discount_total=computed["global_discount_total"],
+            subtotal_net=computed["subtotal_net"],
+            tax_total=computed["tax_total"],
+            total=computed["total"],
+            currency=payment.currency or subscription.currency or "COP",
+            client_uuid=uuid.uuid4(),
+            quota_state="platform_unlimited",
+            inventory_state="skipped",
+            created_by=actor,
+            version=1,
+        )
+        line = SalesInvoiceLine.objects.create(
+            invoice=invoice,
+            product=None,
+            variant=None,
+            product_name=service_name[:200],
+            variant_sku="SAAS-NUVVI",
+            variant_label="",
+            description=service_desc[:500],
+            unit_code="94",
+            unit_name="Unidad",
+            tax_behavior="taxed" if charge_iva else "excluded",
+            quantity=Decimal("1.00"),
+            unit_price=amount_cop,
+            net_unit_price=calc_line["net_unit_price"],
+            price_includes_tax=charge_iva,
+            gross_amount=calc_line["gross_amount"],
+            discount_percent=Decimal("0"),
+            discount_amount=calc_line["discount_amount"],
+            global_discount_amount=calc_line["global_discount_amount"],
+            net_amount=calc_line["net_amount"],
+            tax_amount=calc_line["tax_amount"],
+            total=calc_line["total"],
+            position=0,
+        )
+        for tax in calc_line["taxes"]:
+            SalesInvoiceLineTax.objects.create(
+                line=line,
+                tax_id=tax["tax_id"],
+                code=tax["code"],
+                name=tax["name"],
+                rate=tax["rate"],
+                kind=tax["kind"],
+                taxable_base=tax["taxable_base"],
+                amount=tax["amount"],
             )
+        SalesInvoicePayment.objects.create(
+            invoice=invoice,
+            payment_method_id=1,
+            means_payment_id=_payment_method_to_dian_means(payment.payment_method or payment.provider),
+            means_payment_name=(payment.payment_method or payment.provider or "Pago confirmado")[:100],
+            value_paid=computed["total"],
+            reference=reference[:120],
+            position=0,
+        )
+
+    write_audit_log(
+        actor=actor,
+        tenant=tenant,
+        action="platform_subscription_invoice_created",
+        entity="invoicing.SalesInvoice",
+        entity_id=None,
+        status=AuditLog.STATUS_SUCCESS,
+        message=f"Factura propia NUVVI creada en borrador para suscripción #{subscription.pk} (pago #{payment.pk}).",
+        metadata={
+            "invoice_id": str(invoice.id),
+            "subscription_id": subscription.pk,
+            "payment_id": payment.pk,
+            "total": str(invoice.total),
+            "charge_iva": charge_iva,
+        },
+    )
+    SubscriptionHistory.objects.create(
+        subscription=subscription,
+        actor=actor,
+        action="electronic_invoice_created",
+        from_status=subscription.status,
+        to_status=subscription.status,
+        details={
+            "payment_id": payment.pk,
+            "invoice_id": str(invoice.id),
+            "total": str(invoice.total),
+            "reference": reference,
+        },
+    )
+
+    if auto_emit:
+        invoice = _auto_emit_platform_invoice(
+            invoice,
+            platform_company=platform_company,
+            customer_snapshot=customer_snapshot,
+            email=email,
+            reference=reference,
+            actor=actor,
+        )
     return invoice

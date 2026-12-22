@@ -518,6 +518,15 @@ def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send
 
     # Cliente
     snapshot = invoice.customer_snapshot or {}
+    from .platform_issuer import subscription_blocks_electronic_invoice
+
+    blocked_by_sub, blocked_sub_id = subscription_blocks_electronic_invoice(invoice)
+    if blocked_by_sub:
+        fail(
+            "subscription_electronic_invoice",
+            "Facturación electrónica de suscripción",
+            f"La suscripción #{blocked_sub_id} está configurada para no facturarse electrónicamente.",
+        )
     if _is_consumer_final(invoice):
         _check(checks, "customer", "Adquiriente", "ok", "Consumidor final: se omite el objeto customer.")
     elif invoice.customer_name and invoice.customer_dni and snapshot.get("identity_document_id"):

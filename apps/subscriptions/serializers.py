@@ -45,6 +45,7 @@ class SubscriptionPaymentSerializer(serializers.ModelSerializer):
             "tenant_phone": sub.tenant.phone if sub.tenant_id else "",
             "plan_name": obj.plan_name_snapshot or (sub.plan_snapshot or {}).get("name") or (sub.plan.name if sub.plan_id else ""),
             "billing_cycle": sub.billing_cycle,
+            "requires_electronic_invoice": bool(sub.requires_electronic_invoice),
         }
 
     def validate(self, attrs):
@@ -84,7 +85,7 @@ class SubscriptionSerializer(serializers.ModelSerializer):
         fields = ("id", "tenant", "tenant_detail", "plan", "bundle",
                   "plan_snapshot", "status", "billing_cycle", "billing_anchor_day",
                   "current_period_start", "current_period_end", "planned_period_start", "planned_period_end",
-                  "price_snapshot", "discount_percent", "auto_renew",
+                  "price_snapshot", "discount_percent", "auto_renew", "requires_electronic_invoice",
                   "whatsapp_reminders_enabled", "whatsapp_reminder_days",
                   "matias_quota", "pending_plan_change",
                   "currency", "addons", "payments", "permissions", "effective_limits",

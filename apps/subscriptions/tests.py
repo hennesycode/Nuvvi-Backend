@@ -637,3 +637,139 @@ class SubscriptionCommercialControlsTests(TestCase):
         self.assertEqual(renewal_payment.amount, Decimal("34900.00"))
         # Histórico intacto
         self.assertEqual(month1_payment.amount, Decimal("24900.00"))
+
+
+class SubscriptionElectronicInvoicingTests(TestCase):
+    def setUp(self):
+        self.admin = User.objects.create_superuser("einvoice-admin@example.com", "pw", full_name="Admin FE")
+        self.finance = User.objects.create_user(
+            "einvoice-fin@example.com", "pw", full_name="Finance FE", admin_role=User.ROLE_FINANCE
+        )
+        self.tenant_fe = Tenant.objects.create(name="Cliente Con FE", nit="900111222", email="fe@cliente.co")
+        self.tenant_no_fe = Tenant.objects.create(name="Cliente Sin FE", nit="900333444", email="nofe@cliente.co")
+        self.plan = Plan.objects.create(
+            code="fe-plan", name="Plan FE Test", monthly_price=Decimal("50000.00"), is_active=True
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(self.admin)
+
+    def _create_sub(self, tenant, requires_fe=None):
+        payload = {
+            "tenant": tenant.pk,
+            "plan": self.plan.pk,
+            "billing_cycle": "monthly",
+            "planned_start": timezone.now().isoformat(),
+        }
+        if requires_fe is not None:
+            payload["requires_electronic_invoice"] = requires_fe
+        res = self.client.post("/api/subscriptions/", payload, format="json")
+        self.assertEqual(res.status_code, 201, res.data)
+        return Subscription.objects.get(pk=res.data["id"])
+
+    def test_flag_defaults_true_persists_false_filters_and_updates_finance_summary(self):
+        from django.test import override_settings
+        from apps.invoicing.models import SalesInvoice
+
+        sub_fe = self._create_sub(self.tenant_fe)  # default True
+        sub_no_fe = self._create_sub(self.tenant_no_fe, requires_fe=False)
+        self.assertTrue(sub_fe.requires_electronic_invoice)
+        self.assertFalse(sub_no_fe.requires_electronic_invoice)
+
+        # Filtro por API
+        only_no_fe = self.client.get("/api/subscriptions/?requires_electronic_invoice=false")
+        self.assertEqual(only_no_fe.status_code, 200)
+        self.assertEqual([row["id"] for row in only_no_fe.data["results"]], [sub_no_fe.pk])
+
+        # Crear y confirmar pago para ambos (ejecutando on_commit)
+        pay_fe_res = self.client.post(
+            "/api/subscription-payments/",
+            {"subscription": sub_fe.pk, "amount": "50000.00", "payment_kind": "initial", "payment_method": "manual"},
+            format="json",
+        )
+        pay_no_fe_res = self.client.post(
+            "/api/subscription-payments/",
+            {"subscription": sub_no_fe.pk, "amount": "50000.00", "payment_kind": "initial", "payment_method": "manual"},
+            format="json",
+        )
+        self.assertEqual(pay_fe_res.status_code, 201)
+        self.assertEqual(pay_no_fe_res.status_code, 201)
+        self.assertTrue(pay_fe_res.data["subscription_detail"]["requires_electronic_invoice"])
+        self.assertFalse(pay_no_fe_res.data["subscription_detail"]["requires_electronic_invoice"])
+
+        with override_settings(MATIAS_INVOICE_EMISSION_ENABLED=False, MATIAS_SANDBOX_EMISSION_ENABLED=False):
+            with self.captureOnCommitCallbacks(execute=True):
+                res_fe = self.client.post(
+                    f"/api/subscription-payments/{pay_fe_res.data['id']}/verify/",
+                    {
+                        "decision": "confirm",
+                        "paid_at": timezone.now().isoformat(),
+                        "evidence_reference": "REF-FE-1",
+                        "notes": "Confirmado FE",
+                    },
+                    format="json",
+                )
+                res_no_fe = self.client.post(
+                    f"/api/subscription-payments/{pay_no_fe_res.data['id']}/verify/",
+                    {
+                        "decision": "confirm",
+                        "paid_at": timezone.now().isoformat(),
+                        "evidence_reference": "REF-NOFE-1",
+                        "notes": "Confirmado sin FE",
+                    },
+                    format="json",
+                )
+        self.assertEqual(res_fe.status_code, 200, res_fe.data)
+        self.assertEqual(res_no_fe.status_code, 200, res_no_fe.data)
+
+        # Solo la suscripción con FE creó borrador en SalesInvoice
+        self.assertEqual(
+            SalesInvoice.objects.filter(customer_snapshot__subscription_id=sub_fe.pk).count(), 1
+        )
+        self.assertEqual(
+            SalesInvoice.objects.filter(customer_snapshot__subscription_id=sub_no_fe.pk).count(), 0
+        )
+        self.assertTrue(
+            SubscriptionHistory.objects.filter(subscription=sub_fe, action="electronic_invoice_created").exists()
+        )
+        self.assertTrue(
+            SubscriptionHistory.objects.filter(subscription=sub_no_fe, action="electronic_invoice_skipped").exists()
+        )
+
+        # Finanzas incluye AMBAS suscripciones y pagos, y desglosa FE vs Sin FE
+        summary = self.client.get("/api/subscriptions/billing-summary/")
+        self.assertEqual(summary.status_code, 200)
+        self.assertEqual(summary.data["total_subscriptions"], 2)
+        self.assertEqual(Decimal(summary.data["mrr_estimate"]), Decimal("100000.00"))
+        self.assertEqual(Decimal(summary.data["confirmed_payments_amount"]), Decimal("100000.00"))
+        self.assertEqual(summary.data["electronic_invoice_subscriptions_count"], 1)
+        self.assertEqual(summary.data["non_electronic_invoice_subscriptions_count"], 1)
+        self.assertEqual(Decimal(summary.data["electronic_invoice_confirmed_amount"]), Decimal("50000.00"))
+        self.assertEqual(Decimal(summary.data["non_electronic_invoice_confirmed_amount"]), Decimal("50000.00"))
+
+        # Renovación conserva requires_electronic_invoice=False y tampoco genera factura
+        sub_no_fe.refresh_from_db()
+        renew_res = self.client.post(f"/api/subscriptions/{sub_no_fe.pk}/renew/")
+        self.assertEqual(renew_res.status_code, 200, renew_res.data)
+        self.assertFalse(renew_res.data["requires_electronic_invoice"])
+        renew_pay = self.client.post(
+            "/api/subscription-payments/",
+            {"subscription": sub_no_fe.pk, "amount": "50000.00", "payment_kind": "renewal", "payment_method": "manual"},
+            format="json",
+        )
+        self.assertEqual(renew_pay.status_code, 201, renew_pay.data)
+        with override_settings(MATIAS_INVOICE_EMISSION_ENABLED=False, MATIAS_SANDBOX_EMISSION_ENABLED=False):
+            with self.captureOnCommitCallbacks(execute=True):
+                ver_renew = self.client.post(
+                    f"/api/subscription-payments/{renew_pay.data['id']}/verify/",
+                    {
+                        "decision": "confirm",
+                        "paid_at": timezone.now().isoformat(),
+                        "evidence_reference": "REF-NOFE-2",
+                        "notes": "Renovación sin FE",
+                    },
+                    format="json",
+                )
+        self.assertEqual(ver_renew.status_code, 200, ver_renew.data)
+        self.assertEqual(
+            SalesInvoice.objects.filter(customer_snapshot__subscription_id=sub_no_fe.pk).count(), 0
+        )

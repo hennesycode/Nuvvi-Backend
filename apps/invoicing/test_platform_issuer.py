@@ -252,3 +252,59 @@ class PlatformIssuerTests(APITestCase):
         self.assertTrue(any(c["company_name"] == "Cliente Real SAS" for c in res.data["clients"]))
         self.assertTrue(any(p["name"] == "NUVVI Negocio" for p in res.data["plans"]))
         self.assertTrue(any(b["name"] == "Comercial" for b in res.data["bundles"]))
+
+    @override_settings(MATIAS_INVOICE_EMISSION_ENABLED=False, MATIAS_SANDBOX_EMISSION_ENABLED=False)
+    def test_wompi_order_and_service_invoice_skip_when_subscription_disables_electronic_invoice(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.plans.models import Plan
+        from apps.subscriptions.models import Subscription
+        from apps.tenants.models import Tenant
+
+        tenant = Tenant.objects.create(name="Sin FE SAS", nit="900555666", email="sinfe@demo.co")
+        plan = Plan.objects.create(code="sin-fe", name="Plan Sin FE", monthly_price=Decimal("39900.00"), is_active=True)
+        now = timezone.now()
+        sub = Subscription.objects.create(
+            tenant=tenant,
+            plan=plan,
+            status=Subscription.Status.ACTIVE,
+            billing_cycle=Subscription.BillingCycle.MONTHLY,
+            current_period_start=now,
+            current_period_end=now + timedelta(days=30),
+            requires_electronic_invoice=False,
+        )
+        order = CheckoutOrder.objects.create(
+            reference="NVV-NOFE-TEST-1",
+            environment="sandbox",
+            offer_kind="plan",
+            offer_id=plan.pk,
+            offer_name="Plan Sin FE",
+            billing_cycle="monthly",
+            currency="COP",
+            amount_in_cents=3990000,
+            selected_method_key="nequi",
+            status=CheckoutOrder.Status.APPROVED,
+            provisioned_subscription=sub,
+            billing_data={
+                "person_type": "juridica",
+                "document_type": "NIT",
+                "document_number": "900555666",
+                "legal_name": "Sin FE SAS",
+                "email": "sinfe@demo.co",
+            },
+        )
+        self.assertIsNone(create_subscription_invoice_for_order(order, auto_emit=True))
+        self.assertFalse(SalesInvoice.objects.filter(customer_snapshot__checkout_order_reference="NVV-NOFE-TEST-1").exists())
+
+        self.client.force_authenticate(user=self.superadmin)
+        blocked_res = self.client.post(
+            "/api/invoicing/platform/service-invoices/",
+            {
+                "environment": "sandbox",
+                "subscription_id": sub.pk,
+                "customer": {"company_name": "Sin FE SAS", "dni": "900555666", "email": "sinfe@demo.co"},
+                "lines": [{"name": "Suscripción", "quantity": "1", "unit_price": "39900.00"}],
+            },
+            format="json",
+        )
+        self.assertEqual(blocked_res.status_code, 400)

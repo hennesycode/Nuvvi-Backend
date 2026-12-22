@@ -383,6 +383,21 @@ def _send_plan_activated_email(
             "Tu cuenta ya existe en Nuvvi. Puedes ingresar inmediatamente con tu usuario y contraseña actual."
         )
 
+    include_einvoice_notice = subscription is None or bool(subscription.requires_electronic_invoice)
+    einvoice_text = (
+        f"\n\nFACTURA ELECTRÓNICA\n"
+        f"Tu factura electrónica del plan se enviará directamente a {billing_email}.\n"
+        if include_einvoice_notice
+        else "\n"
+    )
+    einvoice_html = (
+        f"""<div style="background:#EBFBF5;border:1px solid #A7E6D1;border-radius:14px;padding:14px 16px;margin:0 0 18px;">
+              <p style="margin:0;font-size:13px;color:#145943;"><strong>Factura electrónica DIAN:</strong> Tu factura del plan se enviará directamente a <strong>{escape(billing_email)}</strong>.</p>
+            </div>"""
+        if include_einvoice_notice
+        else ""
+    )
+
     subject = f"¡Tu plan {order.offer_name} ha sido activado! · Nuvvi"
     text_message = (
         f"Hola {user.full_name},\n\n"
@@ -398,9 +413,8 @@ def _send_plan_activated_email(
         f"ACCESO A TU CUENTA\n"
         f"- Usuario: {username}\n"
         f"- Correo: {user.email}\n"
-        f"- {cta_label}: {cta_url}\n\n"
-        f"FACTURA ELECTRÓNICA\n"
-        f"Tu factura electrónica del plan se enviará directamente a {billing_email}.\n"
+        f"- {cta_label}: {cta_url}"
+        f"{einvoice_text}"
     )
     html_message = f"""
     <div style="margin:0;padding:0;background:#F4F9FF;font-family:Arial,Helvetica,sans-serif;color:#102F4B;">
@@ -464,9 +478,7 @@ def _send_plan_activated_email(
               <a href="{cta_url}" style="display:inline-block;background:#246FC1;color:#fff;text-decoration:none;font-weight:700;font-size:15px;padding:14px 30px;border-radius:14px;box-shadow:0 10px 26px rgba(36,111,193,.28);">{cta_label}</a>
             </div>
 
-            <div style="background:#EBFBF5;border:1px solid #A7E6D1;border-radius:14px;padding:14px 16px;margin:0 0 18px;">
-              <p style="margin:0;font-size:13px;color:#145943;"><strong>Factura electrónica DIAN:</strong> Tu factura del plan se enviará directamente a <strong>{escape(billing_email)}</strong>.</p>
-            </div>
+            {einvoice_html}
 
             <p style="font-size:11px;line-height:1.55;color:#6C8398;margin:0;">
               Gracias por confiar en Nuvvi. Si necesitas acompañamiento con tu habilitación DIAN, responde a este correo o contáctanos desde tu panel.

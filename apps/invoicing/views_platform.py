@@ -116,6 +116,7 @@ class ServiceInvoiceInputSerializer(serializers.Serializer):
     credit_days = serializers.IntegerField(required=False, allow_null=True, min_value=1)
     notes = serializers.CharField(required=False, allow_blank=True, default="")
     payment_reference = serializers.CharField(max_length=120, required=False, allow_blank=True, default="")
+    subscription_id = serializers.IntegerField(required=False, allow_null=True)
 
 
 def _save_service_invoice(data: dict, *, company: Company, actor, instance: SalesInvoice | None = None) -> SalesInvoice:
@@ -159,6 +160,19 @@ def _save_service_invoice(data: dict, *, company: Company, actor, instance: Sale
         "skip_inventory_deduction": True,
         "source": "admin_platform_service_invoice",
     }
+    sub_id = data.get("subscription_id")
+    if sub_id is not None:
+        from apps.subscriptions.models import Subscription
+
+        sub = Subscription.objects.filter(pk=sub_id).only("id", "requires_electronic_invoice").first()
+        if sub is None:
+            raise serializers.ValidationError({"subscription_id": "La suscripción indicada no existe."})
+        if not sub.requires_electronic_invoice:
+            raise serializers.ValidationError(
+                {"subscription_id": "Esta suscripción está configurada para no facturarse electrónicamente."}
+            )
+        customer_snapshot["subscription_id"] = sub.id
+        customer_snapshot["requires_electronic_invoice"] = True
 
     with transaction.atomic():
         if instance is not None:

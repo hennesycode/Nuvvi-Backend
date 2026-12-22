@@ -43,6 +43,10 @@ class Subscription(models.Model):
     price_snapshot = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
     discount_percent = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("0.00"))
     auto_renew = models.BooleanField(default=False)
+    requires_electronic_invoice = models.BooleanField(
+        default=True,
+        help_text="Define si esta suscripción y sus cobros futuros generan factura electrónica DIAN.",
+    )
     whatsapp_reminders_enabled = models.BooleanField(default=True)
     whatsapp_reminder_days = models.PositiveSmallIntegerField(default=5)
     rollover_documents = models.PositiveIntegerField(default=0)

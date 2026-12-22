@@ -428,6 +428,23 @@ def process_attempt(attempt_id, actor=None):
             updated_at=timezone.now(),
         )
         return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
+    from .platform_issuer import subscription_blocks_electronic_invoice
+
+    blocked_by_sub, blocked_sub_id = subscription_blocks_electronic_invoice(invoice)
+    if blocked_by_sub:
+        msg = f"Emisión bloqueada: la suscripción #{blocked_sub_id} está configurada sin facturación electrónica."
+        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+            status=InvoiceEmissionAttempt.STATUS_FAILED,
+            message=msg,
+            updated_at=timezone.now(),
+        )
+        SalesInvoice.objects.filter(pk=invoice.pk).update(
+            status=SalesInvoice.STATUS_DRAFT,
+            last_error=msg,
+            updated_at=timezone.now(),
+        )
+        release_resources(invoice)
+        return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
     preparation = attempt.preparation
     if not preparation or preparation.status != InvoiceFiscalPreparation.STATUS_PREPARED or preparation.invoice_version != invoice.version:
         InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(

@@ -364,6 +364,25 @@ def expire_due_subscriptions(now=None):
 refresh_subscription_statuses = expire_due_subscriptions
 
 
+def _dispatch_subscription_payment_invoice(payment_id, actor_id=None):
+    """Dispara la creación/omisión de factura electrónica tras el commit del pago confirmado."""
+    try:
+        from django.contrib.auth import get_user_model
+        from apps.invoicing.platform_issuer import create_subscription_invoice_for_payment
+
+        payment = (
+            SubscriptionPayment.objects.select_related("subscription", "subscription__tenant", "subscription__plan")
+            .filter(pk=payment_id)
+            .first()
+        )
+        if not payment:
+            return None
+        actor = get_user_model().objects.filter(pk=actor_id).first() if actor_id else None
+        return create_subscription_invoice_for_payment(payment, auto_emit=True, actor=actor)
+    except Exception:
+        return None
+
+
 @transaction.atomic
 def record_external_payment_confirmation(*, payment_id, provider, provider_reference, evidence, actor=None):
     """Trusted integration confirmation. Manual confirmations use the same audited action."""
@@ -395,6 +414,10 @@ def record_external_payment_confirmation(*, payment_id, provider, provider_refer
     if total == expected and (payment.period_start == payment.subscription.current_period_start or
                               payment.period_start == payment.subscription.planned_period_start):
         _activate_fully_paid_period(payment.subscription, payment.period_start, payment.period_end, actor)
+    if (provider or "").lower() != "wompi":
+        pid = payment.pk
+        uid = actor.pk if actor and getattr(actor, "pk", None) else None
+        transaction.on_commit(lambda pid=pid, uid=uid: _dispatch_subscription_payment_invoice(pid, uid))
     return payment
 
 
@@ -458,6 +481,9 @@ def verify_manual_payment(*, payment_id, decision, paid_at, evidence_reference, 
         sub = payment.subscription
         if payment.period_start in (sub.current_period_start, sub.planned_period_start):
             _activate_fully_paid_period(sub, payment.period_start, payment.period_end, actor)
+        pid = payment.pk
+        uid = actor.pk if actor and getattr(actor, "pk", None) else None
+        transaction.on_commit(lambda pid=pid, uid=uid: _dispatch_subscription_payment_invoice(pid, uid))
     return payment
 
 

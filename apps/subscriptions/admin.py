@@ -5,8 +5,8 @@ from .models import Subscription, SubscriptionAddon, SubscriptionHistory, Subscr
 
 @admin.register(Subscription)
 class SubscriptionAdmin(admin.ModelAdmin):
-    list_display = ("tenant", "plan", "bundle", "status", "billing_cycle", "price_snapshot", "current_period_end")
-    list_filter = ("status", "billing_cycle", "plan", "bundle")
+    list_display = ("tenant", "plan", "bundle", "status", "billing_cycle", "requires_electronic_invoice", "price_snapshot", "current_period_end")
+    list_filter = ("status", "billing_cycle", "requires_electronic_invoice", "plan", "bundle")
     search_fields = ("tenant__name", "tenant__legal_name", "plan__name", "bundle__name")
     ordering = ("-created_at",)
     readonly_fields = ("plan_snapshot", "permissions_snapshot", "limits_snapshot", "price_snapshot", "created_at", "updated_at")

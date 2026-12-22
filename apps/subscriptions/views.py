@@ -19,8 +19,8 @@ from apps.plans.models import Plan, PlanBundle
 from apps.accounts.models import User
 from .models import Subscription, SubscriptionAddon, SubscriptionHistory, SubscriptionPayment
 from .serializers import SubscriptionAddonSerializer, SubscriptionPaymentSerializer, SubscriptionSerializer
-from .services import (add_billing_period, confirmed_period_total, set_payment_terminal_status,
-                       subscription_period_amount, verify_manual_payment)
+from .services import (_dispatch_subscription_payment_invoice, add_billing_period, confirmed_period_total,
+                       set_payment_terminal_status, subscription_period_amount, verify_manual_payment)
 from .matias_quota_service import (apply_renewal_rollover, delete_client_matias_quota,
                                    fetch_client_matias_summary, fetch_software_house_pool_summary,
                                    sync_subscription_quota)
@@ -39,7 +39,7 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
     queryset = Subscription.objects.select_related("tenant", "plan", "bundle").prefetch_related(
         "addons", "payments", "history", "plan__plan_capabilities__capability"
     )
-    filterset_fields = ("tenant", "plan", "bundle", "status", "billing_cycle")
+    filterset_fields = ("tenant", "plan", "bundle", "status", "billing_cycle", "requires_electronic_invoice")
     search_fields = ("tenant__name", "tenant__legal_name", "plan__name", "bundle__name")
     ordering_fields = ("created_at", "current_period_end", "price_snapshot")
     http_method_names = ["get", "post", "put", "patch", "delete", "head", "options"]
@@ -59,6 +59,13 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             value = self.request.query_params.get(field)
             if value:
                 qs = qs.filter(**{field: value})
+        einvoice_param = self.request.query_params.get("requires_electronic_invoice")
+        if einvoice_param is not None and einvoice_param != "":
+            normalized = str(einvoice_param).strip().lower()
+            if normalized in ("true", "1", "yes"):
+                qs = qs.filter(requires_electronic_invoice=True)
+            elif normalized in ("false", "0", "no"):
+                qs = qs.filter(requires_electronic_invoice=False)
         return qs
 
     def perform_create(self, serializer):
@@ -75,7 +82,11 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             obj = serializer.save()
             SubscriptionHistory.objects.create(subscription=obj, actor=self.request.user, action="created",
-                to_status=obj.status, details={"plan_snapshot": obj.plan_snapshot, "price": str(obj.price_snapshot)})
+                to_status=obj.status, details={
+                    "plan_snapshot": obj.plan_snapshot,
+                    "price": str(obj.price_snapshot),
+                    "requires_electronic_invoice": bool(obj.requires_electronic_invoice),
+                })
             sync_subscription_quota(obj, actor=self.request.user, strict=False)
             from .matias_quota_service import ensure_invoicing_module_balance
 
@@ -123,9 +134,15 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         with transaction.atomic():
+            previous_einvoice = bool(serializer.instance.requires_electronic_invoice)
             instance = serializer.save()
+            details = {"fields": sorted(serializer.validated_data.keys())}
+            if "requires_electronic_invoice" in serializer.validated_data:
+                current_einvoice = bool(instance.requires_electronic_invoice)
+                details["requires_electronic_invoice"] = current_einvoice
+                details["requires_electronic_invoice_changed"] = previous_einvoice != current_einvoice
             SubscriptionHistory.objects.create(subscription=instance, actor=self.request.user, action="updated",
-                from_status=instance.status, to_status=instance.status, details={"fields": sorted(serializer.validated_data.keys())})
+                from_status=instance.status, to_status=instance.status, details=details)
 
     @action(detail=True, methods=["post"])
     def transition(self, request, pk=None):
@@ -211,6 +228,14 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             mrr += (sub.price_snapshot or Decimal("0.00")) / divisor
         pending_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.PENDING)
         confirmed_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.CONFIRMED)
+        einvoice_confirmed_amount = (
+            confirmed_payments.filter(subscription__requires_electronic_invoice=True).aggregate(total=Sum("amount"))["total"]
+            or Decimal("0.00")
+        )
+        non_einvoice_confirmed_amount = (
+            confirmed_payments.filter(subscription__requires_electronic_invoice=False).aggregate(total=Sum("amount"))["total"]
+            or Decimal("0.00")
+        )
         return Response({
             "total_subscriptions": qs.count(),
             "active_count": active_subs.count(),
@@ -226,6 +251,12 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             "pending_payments_amount": str(pending_payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")),
             "confirmed_payments_amount": str(confirmed_payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")),
             "mrr_estimate": str(mrr.quantize(Decimal("0.01"))),
+            "electronic_invoice_subscriptions_count": qs.filter(requires_electronic_invoice=True).count(),
+            "non_electronic_invoice_subscriptions_count": qs.filter(requires_electronic_invoice=False).count(),
+            "electronic_invoice_confirmed_amount": str(einvoice_confirmed_amount),
+            "non_electronic_invoice_confirmed_amount": str(non_einvoice_confirmed_amount),
+            "electronic_invoice_pending_count": pending_payments.filter(subscription__requires_electronic_invoice=True).count(),
+            "non_electronic_invoice_pending_count": pending_payments.filter(subscription__requires_electronic_invoice=False).count(),
         })
 
     @action(detail=True, methods=["post"], url_path="renew")
@@ -303,6 +334,14 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             mrr += (sub.price_snapshot or Decimal("0.00")) / divisor
         pending_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.PENDING)
         confirmed_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.CONFIRMED)
+        einvoice_confirmed_amount = (
+            confirmed_payments.filter(subscription__requires_electronic_invoice=True).aggregate(total=Sum("amount"))["total"]
+            or Decimal("0.00")
+        )
+        non_einvoice_confirmed_amount = (
+            confirmed_payments.filter(subscription__requires_electronic_invoice=False).aggregate(total=Sum("amount"))["total"]
+            or Decimal("0.00")
+        )
         return Response({
             "total_subscriptions": qs.count(),
             "active_count": active_subs.count(),
@@ -318,6 +357,12 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             "pending_payments_amount": str(pending_payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")),
             "confirmed_payments_amount": str(confirmed_payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")),
             "mrr_estimate": str(mrr.quantize(Decimal("0.01"))),
+            "electronic_invoice_subscriptions_count": qs.filter(requires_electronic_invoice=True).count(),
+            "non_electronic_invoice_subscriptions_count": qs.filter(requires_electronic_invoice=False).count(),
+            "electronic_invoice_confirmed_amount": str(einvoice_confirmed_amount),
+            "non_electronic_invoice_confirmed_amount": str(non_einvoice_confirmed_amount),
+            "electronic_invoice_pending_count": pending_payments.filter(subscription__requires_electronic_invoice=True).count(),
+            "non_electronic_invoice_pending_count": pending_payments.filter(subscription__requires_electronic_invoice=False).count(),
         })
 
     @action(detail=True, methods=["post"], url_path="change-plan")
@@ -618,6 +663,8 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
                     externally_verified_at=now,
                 )
                 payment_id = payment.pk
+                uid = request.user.pk
+                transaction.on_commit(lambda pid=payment_id, uid=uid: _dispatch_subscription_payment_invoice(pid, uid))
 
             SubscriptionHistory.objects.create(
                 subscription=obj,
@@ -707,6 +754,14 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             mrr += (sub.price_snapshot or Decimal("0.00")) / divisor
         pending_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.PENDING)
         confirmed_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.CONFIRMED)
+        einvoice_confirmed_amount = (
+            confirmed_payments.filter(subscription__requires_electronic_invoice=True).aggregate(total=Sum("amount"))["total"]
+            or Decimal("0.00")
+        )
+        non_einvoice_confirmed_amount = (
+            confirmed_payments.filter(subscription__requires_electronic_invoice=False).aggregate(total=Sum("amount"))["total"]
+            or Decimal("0.00")
+        )
         return Response({
             "total_subscriptions": qs.count(),
             "active_count": active_subs.count(),
@@ -722,6 +777,12 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             "pending_payments_amount": str(pending_payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")),
             "confirmed_payments_amount": str(confirmed_payments.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")),
             "mrr_estimate": str(mrr.quantize(Decimal("0.01"))),
+            "electronic_invoice_subscriptions_count": qs.filter(requires_electronic_invoice=True).count(),
+            "non_electronic_invoice_subscriptions_count": qs.filter(requires_electronic_invoice=False).count(),
+            "electronic_invoice_confirmed_amount": str(einvoice_confirmed_amount),
+            "non_electronic_invoice_confirmed_amount": str(non_einvoice_confirmed_amount),
+            "electronic_invoice_pending_count": pending_payments.filter(subscription__requires_electronic_invoice=True).count(),
+            "non_electronic_invoice_pending_count": pending_payments.filter(subscription__requires_electronic_invoice=False).count(),
         })
 
 
