@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
+
 from django.contrib.auth import authenticate
 from django.core.paginator import EmptyPage, PageNotAnInteger, Paginator
 from django.db.models import Q
+from django.http import QueryDict
 from django.urls import reverse
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
+from rest_framework.exceptions import ParseError, UnsupportedMediaType
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -524,13 +529,130 @@ class NuvviPayShortcutTokenView(NuvviPayBaseView):
         return Response(_shortcut_status_payload(request, company, config))
 
 
+_SHORTCUT_QUOTE_CHARS = "\"'“”‘’"
+_SHORTCUT_ENUM_FIELDS = frozenset({"type", "source", "kind", "device_platform"})
+_SHORTCUT_CONNECTION_QUERY_FIELDS = (
+    "type",
+    "device_name",
+    "device_uid",
+    "device_platform",
+    "app_version",
+)
+
+
+def _normalize_shortcut_key(raw_key: object) -> str:
+    cleaned = str(raw_key or "").strip().strip(_SHORTCUT_QUOTE_CHARS).strip()
+    return cleaned.lower().replace("-", "_").replace(" ", "_")
+
+
+def _clean_shortcut_enum(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    return value.strip().strip(_SHORTCUT_QUOTE_CHARS).strip().lower()
+
+
+def _parse_json_object(raw_value: bytes | str) -> dict | None:
+    if not raw_value:
+        return None
+    try:
+        decoded = json.loads(raw_value)
+    except (TypeError, ValueError, UnicodeDecodeError):
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def _read_shortcut_raw_payload(request) -> dict | None:
+    """Lee el cuerpo de Atajos tolerando JSON en text/plain o doblemente codificado."""
+    raw_data = None
+    body_parse_error: Exception | None = None
+    try:
+        raw_data = request.data
+    except (UnsupportedMediaType, ParseError) as exc:
+        body_parse_error = exc
+
+    if isinstance(raw_data, QueryDict):
+        return raw_data.dict()
+    if isinstance(raw_data, Mapping):
+        return dict(raw_data)
+    if isinstance(raw_data, str):
+        parsed = _parse_json_object(raw_data.strip())
+        if parsed is not None:
+            return parsed
+
+    raw_body = b""
+    try:
+        raw_body = request._request.body
+    except Exception:
+        raw_body = b""
+    if raw_body:
+        parsed = _parse_json_object(raw_body.decode("utf-8", errors="ignore").strip())
+        if parsed is not None:
+            return parsed
+        if body_parse_error is not None:
+            raise body_parse_error
+    elif isinstance(body_parse_error, UnsupportedMediaType):
+        return {}
+    elif body_parse_error is not None:
+        raise body_parse_error
+    return {}
+
+
+def _normalize_shortcut_payload(request, raw_payload: dict | None) -> tuple[dict, list[str]]:
+    """Normaliza claves/valores enviados por Atajos iOS (mayúsculas, espacios, comillas y null)."""
+    normalized: dict = {}
+    received_keys: list[str] = []
+    for raw_key, raw_value in (raw_payload or {}).items():
+        key = _normalize_shortcut_key(raw_key)
+        if not key:
+            continue
+        if key != "token" and key not in received_keys and len(received_keys) < 10:
+            received_keys.append(key[:40])
+        if raw_value is None:
+            continue
+        if key in _SHORTCUT_ENUM_FIELDS:
+            normalized[key] = _clean_shortcut_enum(raw_value)
+        elif isinstance(raw_value, str) and key in (
+            "device_name",
+            "device_uid",
+            "app_version",
+            "client_event_id",
+        ):
+            normalized[key] = raw_value.strip()
+        else:
+            normalized[key] = raw_value
+
+    # Fallback para metadatos de conexión enviados por query string en lugar del cuerpo JSON.
+    # No se lee texto de pagos ni montos desde la URL para evitar exponer datos sensibles en logs.
+    if request.query_params:
+        query_normalized = {
+            _normalize_shortcut_key(key): value
+            for key, value in request.query_params.items()
+        }
+        for field in _SHORTCUT_CONNECTION_QUERY_FIELDS:
+            if not str(normalized.get(field) or "").strip() and field in query_normalized:
+                value = query_normalized[field]
+                if value is not None:
+                    normalized[field] = (
+                        _clean_shortcut_enum(value)
+                        if field in _SHORTCUT_ENUM_FIELDS
+                        else str(value).strip()
+                    )
+
+    if normalized.get("type") == "connection":
+        if not str(normalized.get("device_name") or "").strip() and not str(
+            normalized.get("device_uid") or ""
+        ).strip():
+            normalized["device_name"] = "iPhone · Atajos"
+    return normalized, received_keys
+
+
 class NuvviPayShortcutIngestView(APIView):
     """Webhook de ingesta para Atajos iOS y automatizaciones del teléfono."""
 
     permission_classes = [AllowAny]
     authentication_classes = []
 
-    def _extract_token(self, request) -> str:
+    def _extract_token(self, request, payload: dict | None = None) -> str:
         raw = (request.META.get("HTTP_X_NUVVIPAY_KEY") or "").strip()
         if raw:
             return raw
@@ -542,21 +664,53 @@ class NuvviPayShortcutIngestView(APIView):
         query_token = (request.query_params.get("token") or "").strip()
         if query_token:
             return query_token
-        data = request.data if isinstance(request.data, dict) else {}
-        return str(data.get("token") or "").strip()
+        if isinstance(payload, dict):
+            return str(payload.get("token") or "").strip()
+        return ""
 
     def post(self, request):
         raw_token = self._extract_token(request)
+        raw_payload: dict | None = None
+        if not raw_token:
+            try:
+                raw_payload = _read_shortcut_raw_payload(request)
+            except (UnsupportedMediaType, ParseError):
+                raw_payload = {}
+            normalized_for_token, _ = _normalize_shortcut_payload(request, raw_payload)
+            raw_token = self._extract_token(request, normalized_for_token)
+
         config, company = resolve_shortcut_token(raw_token)
         if not config or not company:
             return Response(
                 {"code": "invalid_token", "detail": "Token de conexión iPhone inválido o revocado."},
                 status=status.HTTP_401_UNAUTHORIZED,
             )
+
+        if raw_payload is None:
+            raw_payload = _read_shortcut_raw_payload(request)
+        payload, received_keys = _normalize_shortcut_payload(request, raw_payload)
+        payload.pop("token", None)
+
         try:
             require_active_subscription(company)
-            serializer = NuvviPayIngestSerializer(data=request.data)
-            serializer.is_valid(raise_exception=True)
+            serializer = NuvviPayIngestSerializer(data=payload)
+            if not serializer.is_valid():
+                if "non_field_errors" in serializer.errors:
+                    errors = [str(item) for item in serializer.errors["non_field_errors"]]
+                    return Response(
+                        {
+                            "code": "validation_error",
+                            "non_field_errors": errors,
+                            "detail": errors[0],
+                            "received_keys": received_keys,
+                            "expected_connection": {
+                                "type": "connection",
+                                "device_name": "iPhone Caja",
+                            },
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
             result = ingest_nuvvipay_event(
                 company,
                 company.tenant,

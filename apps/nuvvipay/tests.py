@@ -714,6 +714,108 @@ class NuvviPayShortcutAndApiTests(NuvviPayTestMixin, TransactionTestCase):
         )
         self.assertEqual(after_revoke.status_code, 401)
 
+    def test_shortcut_ingest_tolerates_ios_shortcuts_quirks_and_reports_keys(self):
+        import json as _json
+
+        self.client.force_authenticate(self.owner)
+        token_res = self.client.post(f"/api/nuvvipay/shortcuts/token/?company_id={self.company.id}")
+        self.assertEqual(token_res.status_code, 200, token_res.data)
+        token = token_res.data["token"]
+        anon = APIClient()
+
+        # Claves autocapitalizadas, con espacios o comillas, y enum con mayúsculas/espacios.
+        quirky = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={token}",
+            {"Type ": " Connection ", '"Device_name"': " iPhone Caja "},
+            format="json",
+        )
+        self.assertEqual(quirky.status_code, 200, quirky.data)
+        self.assertEqual(quirky.data["event"], "connection.ready")
+        self.assertTrue(quirky.data["connected"])
+        self.assertEqual(quirky.data["device"]["name"], "iPhone Caja")
+
+        # JSON enviado como text/plain (modo Archivo en Atajos).
+        plain = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={token}",
+            data=_json.dumps({"type": "connection", "device_name": "iPhone Archivo"}),
+            content_type="text/plain",
+        )
+        self.assertEqual(plain.status_code, 200, plain.data)
+        self.assertEqual(plain.data["event"], "connection.ready")
+        self.assertEqual(plain.data["device"]["name"], "iPhone Archivo")
+
+        # JSON doblemente codificado como string.
+        double_encoded = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={token}",
+            data=_json.dumps(_json.dumps({"type": "connection", "device_name": "iPhone String"})),
+            content_type="application/json",
+        )
+        self.assertEqual(double_encoded.status_code, 200, double_encoded.data)
+        self.assertEqual(double_encoded.data["event"], "connection.ready")
+        self.assertEqual(double_encoded.data["device"]["name"], "iPhone String")
+
+        # Metadatos de conexión por query string cuando el cuerpo viene vacío.
+        query_conn = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={token}&type=connection&device_name=iPhone%20Query",
+            {},
+            format="json",
+        )
+        self.assertEqual(query_conn.status_code, 200, query_conn.data)
+        self.assertEqual(query_conn.data["event"], "connection.ready")
+        self.assertEqual(query_conn.data["device"]["name"], "iPhone Query")
+
+        # type=connection sin device_name usa el nombre por defecto de iPhone Atajos.
+        no_name = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={token}",
+            {"type": "connection"},
+            format="json",
+        )
+        self.assertEqual(no_name.status_code, 200, no_name.data)
+        self.assertEqual(no_name.data["event"], "connection.ready")
+        self.assertEqual(no_name.data["device"]["name"], "iPhone · Atajos")
+
+        # Variables opcionales en null en notificaciones de Atajos.
+        null_optionals = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={token}",
+            {
+                "type": "notification",
+                "device_name": "iPhone Caja",
+                "source": "Nequi",
+                "title": None,
+                "sender": None,
+                "text": "Recibiste $25.000 de Carlos Ruiz",
+            },
+            format="json",
+        )
+        self.assertEqual(null_optionals.status_code, 201, null_optionals.data)
+        self.assertEqual(null_optionals.data["movement"]["source"], "nequi")
+        self.assertEqual(null_optionals.data["movement"]["amount_cop"], 25000)
+
+        # Cuerpo vacío sigue fallando con 400 pero explica conexión y texto claramente.
+        empty = anon.post(
+            f"/api/nuvvipay/shortcuts/ingest/?token={token}",
+            {},
+            format="json",
+        )
+        self.assertEqual(empty.status_code, 400, empty.data)
+        self.assertIn("non_field_errors", empty.data)
+        self.assertIn("connection", empty.data["non_field_errors"][0])
+        self.assertIn("text", empty.data["non_field_errors"][0])
+        self.assertEqual(empty.data["received_keys"], [])
+        self.assertEqual(empty.data["expected_connection"]["type"], "connection")
+
+        # Claves desconocidas se reportan para diagnóstico sin exponer token ni valores.
+        unknown = anon.post(
+            "/api/nuvvipay/shortcuts/ingest/",
+            {"token": token, "Foo": "valor-secreto"},
+            format="json",
+        )
+        self.assertEqual(unknown.status_code, 400, unknown.data)
+        self.assertEqual(unknown.data["received_keys"], ["foo"])
+        self.assertNotIn("token", unknown.data["received_keys"])
+        self.assertNotIn(token, str(unknown.data))
+        self.assertNotIn("valor-secreto", str(unknown.data))
+
     def test_public_api_v1_events_movements_devices_and_status(self):
         from apps.api_keys.models import ApiKey
 

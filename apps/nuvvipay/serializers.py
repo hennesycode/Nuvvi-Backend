@@ -128,7 +128,8 @@ class NuvviPayIngestSerializer(serializers.Serializer):
             return attrs
         if not has_text and not has_structured:
             raise serializers.ValidationError(
-                "Envía el texto de la notificación/mensaje (text) o los campos estructurados amount_cop y source."
+                'Envía type="connection" y device_name para conectar el dispositivo, '
+                "o el texto de la notificación/mensaje (text), o los campos estructurados amount_cop y source."
             )
         return attrs
 
