@@ -966,6 +966,107 @@ class NuvviPayShortcutAndApiTests(NuvviPayTestMixin, TransactionTestCase):
         self.assertIn("nuvvipay.movement.created", status_res.data["events_out"])
         self.assertEqual(status_res.data["stats"]["bancolombia_today_count"], 1)
 
+
+class NuvviPayVoiceTests(NuvviPayTestMixin, TransactionTestCase):
+    def test_spanish_amount_words_and_announcement_text(self):
+        from .voice import build_payment_announcement_text, format_cop_spoken
+
+        self.assertEqual(format_cop_spoken(1), "un peso")
+        self.assertEqual(format_cop_spoken(80), "ochenta pesos")
+        self.assertEqual(format_cop_spoken(10000), "diez mil pesos")
+        self.assertEqual(format_cop_spoken(20000), "veinte mil pesos")
+        self.assertEqual(format_cop_spoken(45000), "cuarenta y cinco mil pesos")
+        self.assertEqual(format_cop_spoken(120500), "ciento veinte mil quinientos pesos")
+        self.assertEqual(format_cop_spoken(1000000), "un millón de pesos")
+        self.assertEqual(format_cop_spoken(2000000), "dos millones de pesos")
+        self.assertEqual(format_cop_spoken(1500000), "un millón quinientos mil pesos")
+
+        phrase = build_payment_announcement_text(
+            amount_cop=45000,
+            device_name="iPhone Alejo",
+            source="daviplata",
+        )
+        self.assertEqual(
+            phrase,
+            "Recibiste desde el dispositivo iPhone Alejo, cuarenta y cinco mil pesos, por Daviplata.",
+        )
+
+    def test_voice_endpoints_scope_company_and_return_mp3(self):
+        from unittest.mock import patch
+
+        device = NuvviPayDevice.objects.create(
+            tenant=self.tenant,
+            company=self.company,
+            device_uid="iphone-alejo",
+            name="iPhone Alejo",
+            platform=NuvviPayDevice.Platform.IOS,
+        )
+        movement = NuvviPayMovement.objects.create(
+            tenant=self.tenant,
+            company=self.company,
+            device=device,
+            idempotency_key="voice-test-idem-1",
+            client_event_id="voice-evt-1",
+            source="daviplata",
+            kind="notification",
+            amount_cop=10000,
+            received_at=timezone.now(),
+        )
+
+        # Otro usuario no puede sintetizar audio de una empresa ajena.
+        other = User.objects.create_user("otrovoz@nuvvipay.test", "ClaveSegura123", full_name="Otro Voz")
+        _other_tenant, other_company = make_company(other, "Empresa Ajena Voz", "900888777")
+        make_subscription(_other_tenant, self.plan)
+        self.client.force_authenticate(other)
+        with patch("apps.nuvvipay.views.synthesize_speech_mp3", return_value=b"ID3fake-mp3"):
+            denied = self.client.get(
+                f"/api/nuvvipay/movements/{movement.id}/voice/?company_id={other_company.id}",
+            )
+        self.assertEqual(denied.status_code, 404)
+
+        self.client.force_authenticate(self.owner)
+        with patch("apps.nuvvipay.views.synthesize_speech_mp3", return_value=b"ID3fake-mp3") as mock_tts:
+            resp = self.client.get(
+                f"/api/nuvvipay/movements/{movement.id}/voice/?company_id={self.company.id}&voice=es-CO-SalomeNeural",
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp["Content-Type"], "audio/mpeg")
+        self.assertEqual(resp["Cache-Control"], "private, max-age=1800")
+        self.assertEqual(resp.content, b"ID3fake-mp3")
+        self.assertIn("diez mil pesos", mock_tts.call_args[0][0])
+        self.assertIn("iPhone Alejo", mock_tts.call_args[0][0])
+
+        with patch("apps.nuvvipay.views.synthesize_speech_mp3", return_value=b"ID3preview-mp3") as mock_preview:
+            preview = self.client.get(
+                f"/api/nuvvipay/voice/preview/?company_id={self.company.id}&amount_cop=80&source=Nequi%20Colombia&device_name=iPhone%20Caja",
+            )
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(preview["Content-Type"], "audio/mpeg")
+        self.assertIn("ochenta pesos", mock_preview.call_args[0][0])
+        self.assertIn("Nequi", mock_preview.call_args[0][0])
+
+        options = self.client.get(f"/api/nuvvipay/voice/options/?company_id={self.company.id}")
+        self.assertEqual(options.status_code, 200)
+        self.assertEqual(options.data["default_voice"], "es-CO-SalomeNeural")
+        self.assertGreaterEqual(len(options.data["voices"]), 2)
+
+    def test_voice_cache_uses_30_minute_ephemeral_ttl(self):
+        from unittest.mock import patch
+
+        from . import voice as voice_module
+
+        self.assertEqual(voice_module.VOICE_CACHE_TTL_SECONDS, 1800)
+        with (
+            patch.object(voice_module.cache, "get", return_value=None),
+            patch.object(voice_module.cache, "set") as mock_set,
+            patch.object(voice_module, "_run_coroutine", return_value=b"ID3ephemeral"),
+        ):
+            audio = voice_module.synthesize_speech_mp3(
+                "Recibiste desde el dispositivo iPhone Caja, ochenta pesos, por Nequi.",
+            )
+        self.assertEqual(audio, b"ID3ephemeral")
+        self.assertEqual(mock_set.call_args.kwargs.get("timeout"), 1800)
+
         unauthorized = APIClient().get("/api/v1/nuvvipay/status/")
         self.assertEqual(unauthorized.status_code, 401)
 

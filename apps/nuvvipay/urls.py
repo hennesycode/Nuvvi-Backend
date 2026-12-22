@@ -14,4 +14,7 @@ urlpatterns = [
     path("devices/", views.NuvviPayDeviceListView.as_view(), name="nuvvipay-devices"),
     path("devices/<uuid:device_id>/revoke/", views.NuvviPayDeviceRevokeView.as_view(), name="nuvvipay-device-revoke"),
     path("movements/", views.NuvviPayMovementListCreateView.as_view(), name="nuvvipay-movements"),
+    path("movements/<uuid:movement_id>/voice/", views.NuvviPayMovementVoiceView.as_view(), name="nuvvipay-movement-voice"),
+    path("voice/preview/", views.NuvviPayVoicePreviewView.as_view(), name="nuvvipay-voice-preview"),
+    path("voice/options/", views.NuvviPayVoiceOptionsView.as_view(), name="nuvvipay-voice-options"),
 ]

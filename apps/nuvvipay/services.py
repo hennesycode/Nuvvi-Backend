@@ -25,6 +25,7 @@ from apps.tenants.portal_access import authorized_companies
 
 from .models import NuvviPayConfig, NuvviPayDevice, NuvviPayMovement, NuvviPayPairingCode
 from .parsing import parse_payment_text
+from .voice import DEFAULT_VOICE, VOICE_CATALOG
 
 logger = logging.getLogger("django")
 
@@ -937,6 +938,8 @@ def build_context_payload(user, company_id=None) -> dict:
         },
         "server_time": _iso(timezone.now()),
         "websocket_path": "/ws/nuvvipay/",
+        "voices": VOICE_CATALOG,
+        "default_voice": DEFAULT_VOICE,
     }
     if summary["is_active"]:
         devices = list(
