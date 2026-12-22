@@ -598,6 +598,11 @@ class NuvviPayShortcutAndApiTests(NuvviPayTestMixin, TransactionTestCase):
         token = token_res.data["token"]
         self.assertTrue(token.startswith("nvp_ios_"))
         self.assertIn(token, token_res.data["webhook_url"])
+        self.assertIn("type=connection", token_res.data["connection_webhook_url"])
+        self.assertIn("source=nequi", token_res.data["notification_webhook_urls"]["nequi"])
+        self.assertIn("source=daviplata", token_res.data["notification_webhook_urls"]["daviplata"])
+        self.assertIn("source=bancolombia", token_res.data["notification_webhook_urls"]["bancolombia"])
+        self.assertIn("type=sms", token_res.data["sms_webhook_url"])
         config = NuvviPayConfig.objects.get(company=self.company)
         self.assertTrue(config.has_shortcut_token)
         self.assertFalse(config.verify_shortcut_token("nvp_ios_incorrecto"))
@@ -790,6 +795,37 @@ class NuvviPayShortcutAndApiTests(NuvviPayTestMixin, TransactionTestCase):
         self.assertEqual(null_optionals.status_code, 201, null_optionals.data)
         self.assertEqual(null_optionals.data["movement"]["source"], "nequi")
         self.assertEqual(null_optionals.data["movement"]["amount_cop"], 25000)
+
+        # Cuerpo en texto plano directo (Solicitar cuerpo → Archivo → Notificación → Cuerpo).
+        raw_text_notif = anon.post(
+            token_res.data["notification_webhook_urls"]["daviplata"],
+            data="Te enviaron $40.000 de Laura Gómez",
+            content_type="text/plain",
+        )
+        self.assertEqual(raw_text_notif.status_code, 201, raw_text_notif.data)
+        self.assertEqual(raw_text_notif.data["movement"]["source"], "daviplata")
+        self.assertEqual(raw_text_notif.data["movement"]["amount_cop"], 40000)
+        self.assertEqual(raw_text_notif.data["movement"]["sender_name"], "Laura Gómez")
+        self.assertEqual(raw_text_notif.data["device"]["name"], "iPhone Caja")
+
+        # Cuerpo en texto plano directo para SMS (Entrada de atajo).
+        raw_text_sms = anon.post(
+            token_res.data["sms_webhook_url"],
+            data="Bancolombia: Recibiste una transferencia por $85.000 de Pedro Ruiz",
+            content_type="text/plain",
+        )
+        self.assertEqual(raw_text_sms.status_code, 201, raw_text_sms.data)
+        self.assertEqual(raw_text_sms.data["movement"]["source"], "bancolombia")
+        self.assertEqual(raw_text_sms.data["movement"]["kind"], "sms")
+        self.assertEqual(raw_text_sms.data["movement"]["amount_cop"], 85000)
+
+        # Cuerpo JSON malformado con Content-Type application/json sigue devolviendo 400.
+        malformed = anon.post(
+            token_res.data["notification_webhook_urls"]["nequi"],
+            data='{"text": "sin cerrar',
+            content_type="application/json",
+        )
+        self.assertEqual(malformed.status_code, 400)
 
         # Cuerpo vacío sigue fallando con 400 pero explica conexión y texto claramente.
         empty = anon.post(

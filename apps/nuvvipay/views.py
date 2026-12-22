@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 
+from urllib.parse import quote
+
 from django.contrib.auth import authenticate
 from django.core.paginator import EmptyPage, PageNotAnInteger, Paginator
 from django.db.models import Q
@@ -491,8 +493,17 @@ class NuvviPayShortcutTokenView(NuvviPayBaseView):
             },
         )
         payload = _shortcut_status_payload(request, company, config)
+        device_query = quote("iPhone Caja", safe="")
+        base_webhook = f"{payload['ingest_url']}?token={raw_token}"
         payload["token"] = raw_token
-        payload["webhook_url"] = f"{payload['ingest_url']}?token={raw_token}"
+        payload["webhook_url"] = base_webhook
+        payload["connection_webhook_url"] = f"{base_webhook}&type=connection&device_name={device_query}"
+        payload["notification_webhook_urls"] = {
+            "nequi": f"{base_webhook}&type=notification&source=nequi&device_name={device_query}",
+            "daviplata": f"{base_webhook}&type=notification&source=daviplata&device_name={device_query}",
+            "bancolombia": f"{base_webhook}&type=notification&source=bancolombia&device_name={device_query}",
+        }
+        payload["sms_webhook_url"] = f"{base_webhook}&type=sms&source=auto&device_name={device_query}"
         payload["header_name"] = "X-NuvviPay-Key"
         payload["sample_connection"] = {
             "type": "connection",
@@ -531,13 +542,21 @@ class NuvviPayShortcutTokenView(NuvviPayBaseView):
 
 _SHORTCUT_QUOTE_CHARS = "\"'“”‘’"
 _SHORTCUT_ENUM_FIELDS = frozenset({"type", "source", "kind", "device_platform"})
-_SHORTCUT_CONNECTION_QUERY_FIELDS = (
+_SHORTCUT_QUERY_META_FIELDS = (
     "type",
+    "source",
+    "kind",
     "device_name",
     "device_uid",
     "device_platform",
     "app_version",
 )
+_SHORTCUT_PLAIN_TEXT_TYPES = ("text/", "application/octet-stream")
+
+
+def _is_plain_text_content_type(content_type: str) -> bool:
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    return not ct or any(ct.startswith(prefix) for prefix in _SHORTCUT_PLAIN_TEXT_TYPES)
 
 
 def _normalize_shortcut_key(raw_key: object) -> str:
@@ -562,7 +581,7 @@ def _parse_json_object(raw_value: bytes | str) -> dict | None:
 
 
 def _read_shortcut_raw_payload(request) -> dict | None:
-    """Lee el cuerpo de Atajos tolerando JSON en text/plain o doblemente codificado."""
+    """Lee el cuerpo de Atajos aceptando JSON, JSON en text/plain o texto plano directo."""
     raw_data = None
     body_parse_error: Exception | None = None
     try:
@@ -575,9 +594,12 @@ def _read_shortcut_raw_payload(request) -> dict | None:
     if isinstance(raw_data, Mapping):
         return dict(raw_data)
     if isinstance(raw_data, str):
-        parsed = _parse_json_object(raw_data.strip())
+        stripped = raw_data.strip()
+        parsed = _parse_json_object(stripped)
         if parsed is not None:
             return parsed
+        if stripped and _is_plain_text_content_type(getattr(request, "content_type", "")):
+            return {"text": stripped}
 
     raw_body = b""
     try:
@@ -585,9 +607,14 @@ def _read_shortcut_raw_payload(request) -> dict | None:
     except Exception:
         raw_body = b""
     if raw_body:
-        parsed = _parse_json_object(raw_body.decode("utf-8", errors="ignore").strip())
+        text_body = raw_body.decode("utf-8", errors="ignore").strip()
+        parsed = _parse_json_object(text_body)
         if parsed is not None:
             return parsed
+        # Permite enviar directamente «Notificación → Cuerpo» o «Entrada de atajo»
+        # como cuerpo plano (Solicitar cuerpo → Archivo) sin armar un JSON manual.
+        if text_body and _is_plain_text_content_type(getattr(request, "content_type", "")):
+            return {"text": text_body}
         if body_parse_error is not None:
             raise body_parse_error
     elif isinstance(body_parse_error, UnsupportedMediaType):
@@ -621,14 +648,14 @@ def _normalize_shortcut_payload(request, raw_payload: dict | None) -> tuple[dict
         else:
             normalized[key] = raw_value
 
-    # Fallback para metadatos de conexión enviados por query string en lugar del cuerpo JSON.
+    # Fallback para metadatos de conexión/fuente enviados por query string en lugar del cuerpo JSON.
     # No se lee texto de pagos ni montos desde la URL para evitar exponer datos sensibles en logs.
     if request.query_params:
         query_normalized = {
             _normalize_shortcut_key(key): value
             for key, value in request.query_params.items()
         }
-        for field in _SHORTCUT_CONNECTION_QUERY_FIELDS:
+        for field in _SHORTCUT_QUERY_META_FIELDS:
             if not str(normalized.get(field) or "").strip() and field in query_normalized:
                 value = query_normalized[field]
                 if value is not None:
