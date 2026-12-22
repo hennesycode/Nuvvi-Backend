@@ -151,7 +151,12 @@ class Subscription(models.Model):
             }
             for key, value in plan_permissions.items():
                 self.permissions_snapshot[key] = bool(self.permissions_snapshot.get(key, False) or value)
-            module = "payroll" if p.plan_type == p.PlanType.PAYROLL_ADDON else "invoicing"
+            if p.plan_type == p.PlanType.PAYROLL_ADDON:
+                module = "payroll"
+            elif p.plan_type == p.PlanType.NUVVIPAY:
+                module = "nuvvipay"
+            else:
+                module = "invoicing"
             module_limits = self.limits_snapshot.setdefault(module, {})
             for key in ("max_users", "accountant_users", "max_issuers", "max_branches",
                         "max_documents_per_month", "max_employees", "annual_document_quota"):

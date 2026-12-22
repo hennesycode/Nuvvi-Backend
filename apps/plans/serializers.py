@@ -131,6 +131,19 @@ class PlanSerializer(serializers.ModelSerializer):
                 "certificate_included_annual": False,
                 "monthly_certificate_fee": 0,
             })
+        elif plan_type == Plan.PlanType.NUVVIPAY and not self.instance:
+            attrs.update({
+                "has_inventory": False,
+                "has_cash_register": False,
+                "max_issuers": 0,
+                "requires_base_plan": False,
+                "certificate_included_annual": False,
+                "monthly_certificate_fee": 0,
+                "annual_document_quota": None,
+                "max_documents_per_month": None,
+                "max_employees": None,
+            })
+            attrs.setdefault("has_api_access", True)
         elif plan_type == Plan.PlanType.ENTERPRISE:
             attrs.update({"quote_only": True, "monthly_price": None, "yearly_price": None})
             quote_only = True
@@ -163,6 +176,7 @@ class PlanSerializer(serializers.ModelSerializer):
             category_name = {
                 Plan.PlanType.INVOICING: "Facturación electrónica",
                 Plan.PlanType.PAYROLL_ADDON: "Nómina electrónica",
+                Plan.PlanType.NUVVIPAY: "NuvviPay",
                 Plan.PlanType.ENTERPRISE: "Empresarial",
             }.get(validated_data.get("plan_type"), "Complementos")
             category, _ = PlanCategory.objects.get_or_create(name=category_name)

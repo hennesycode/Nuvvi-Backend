@@ -122,6 +122,43 @@ class PlanManagementApiTests(APITestCase):
         self.assertEqual(response.data["visibility"], Plan.Visibility.PRIVATE)
         self.assertTrue(Plan.objects.filter(pk=plan.pk).exists())
 
+    def test_creates_nuvvipay_plan_with_dedicated_category_and_defaults(self):
+        response = self.client.post("/api/plans/", {
+            "code": "nuvvipay-pro",
+            "name": "NuvviPay Pro",
+            "short_description": "Pagos en tiempo real con voz neuronal, API y WSS.",
+            "plan_type": "nuvvipay",
+            "monthly_price": "29900",
+            "yearly_price": "299000",
+            "max_users": 5,
+            "has_api_access": True,
+            "features": [
+                {
+                    "title": "Qué incluye",
+                    "items": [
+                        {"title": "Nequi, DaviPlata y Bancolombia en tiempo real", "description": ""},
+                        {"title": "Anuncios de voz neuronal", "description": ""},
+                    ],
+                }
+            ],
+        }, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data["plan_type"], "nuvvipay")
+        self.assertEqual(response.data["category_name"], "NuvviPay")
+        self.assertEqual(response.data["catalog_status"], Plan.CatalogStatus.PUBLISHED)
+        self.assertEqual(response.data["visibility"], Plan.Visibility.PUBLIC)
+        self.assertTrue(response.data["has_api_access"])
+        self.assertFalse(response.data["has_inventory"])
+        self.assertFalse(response.data["has_cash_register"])
+        self.assertFalse(response.data["requires_base_plan"])
+        self.assertIsNone(response.data["annual_document_quota"])
+        self.assertIsNone(response.data["max_documents_per_month"])
+
+        filtered = self.client.get("/api/plans/?plan_type=nuvvipay")
+        self.assertEqual(filtered.status_code, status.HTTP_200_OK)
+        self.assertEqual([item["code"] for item in filtered.data["results"]], ["nuvvipay-pro"])
+
     def test_invoicing_policy_and_category_are_applied_by_backend(self):
         response = self.client.post("/api/plans/", {
             "code": "nuvvi-inicio-policy", "name": "NUVVI Inicio",

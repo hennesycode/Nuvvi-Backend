@@ -56,6 +56,7 @@ class Plan(models.Model):
     class PlanType(models.TextChoices):
         INVOICING = "invoicing", "Facturación electrónica"
         PAYROLL_ADDON = "payroll_addon", "Complemento de nómina"
+        NUVVIPAY = "nuvvipay", "NuvviPay"
         ENTERPRISE = "enterprise", "Empresarial"
 
     class SupportLevel(models.TextChoices):
