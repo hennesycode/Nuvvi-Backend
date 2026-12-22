@@ -26,6 +26,7 @@ from apps.audit.services import write_audit_log
 from apps.tenants.models import TenantUser
 
 from .models import NuvviPayDevice, NuvviPayMovement
+from .parsing import normalize, normalize_source_hint
 from .serializers import (
     NuvviPayConfigUpdateSerializer,
     NuvviPayDeviceRegisterSerializer,
@@ -498,6 +499,7 @@ class NuvviPayShortcutTokenView(NuvviPayBaseView):
         payload["token"] = raw_token
         payload["webhook_url"] = base_webhook
         payload["connection_webhook_url"] = f"{base_webhook}&type=connection&device_name={device_query}"
+        payload["unified_notification_webhook_url"] = f"{base_webhook}&type=notification&source=auto&device_name={device_query}"
         payload["notification_webhook_urls"] = {
             "nequi": f"{base_webhook}&type=notification&source=nequi&device_name={device_query}",
             "daviplata": f"{base_webhook}&type=notification&source=daviplata&device_name={device_query}",
@@ -542,6 +544,25 @@ class NuvviPayShortcutTokenView(NuvviPayBaseView):
 
 _SHORTCUT_QUOTE_CHARS = "\"'“”‘’"
 _SHORTCUT_ENUM_FIELDS = frozenset({"type", "source", "kind", "device_platform"})
+_SHORTCUT_TYPE_ALIASES = {
+    "notificacion": "notification",
+    "notif": "notification",
+    "push": "notification",
+    "alerta": "notification",
+    "conexion": "connection",
+    "conectar": "connection",
+    "connect": "connection",
+    "ping": "connection",
+    "mensaje": "sms",
+    "mensajes": "sms",
+    "texto": "sms",
+    "text": "sms",
+    "message": "sms",
+    "evento": "event",
+    "pago": "event",
+    "payment": "event",
+}
+_SHORTCUT_APP_KEYS = ("app", "app_name", "bundle_id")
 _SHORTCUT_QUERY_META_FIELDS = (
     "type",
     "source",
@@ -552,6 +573,19 @@ _SHORTCUT_QUERY_META_FIELDS = (
     "app_version",
 )
 _SHORTCUT_PLAIN_TEXT_TYPES = ("text/", "application/octet-stream")
+
+
+def _normalize_shortcut_type(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    cleaned = normalize(value.strip().strip(_SHORTCUT_QUOTE_CHARS).strip())
+    return _SHORTCUT_TYPE_ALIASES.get(cleaned, cleaned)
+
+
+def _normalize_shortcut_source(value: object) -> str:
+    if isinstance(value, Mapping):
+        value = value.get("name") or value.get("label") or value.get("bundle_id") or value.get("id") or ""
+    return normalize_source_hint(str(value or "").strip().strip(_SHORTCUT_QUOTE_CHARS).strip())
 
 
 def _is_plain_text_content_type(content_type: str) -> bool:
@@ -636,7 +670,15 @@ def _normalize_shortcut_payload(request, raw_payload: dict | None) -> tuple[dict
             received_keys.append(key[:40])
         if raw_value is None:
             continue
-        if key in _SHORTCUT_ENUM_FIELDS:
+        if key == "type":
+            normalized[key] = _normalize_shortcut_type(raw_value)
+        elif key == "source":
+            normalized[key] = _normalize_shortcut_source(raw_value)
+        elif key in _SHORTCUT_APP_KEYS:
+            detected_source = _normalize_shortcut_source(raw_value)
+            if detected_source != "auto" and normalized.get("source", "auto") == "auto":
+                normalized["source"] = detected_source
+        elif key in _SHORTCUT_ENUM_FIELDS:
             normalized[key] = _clean_shortcut_enum(raw_value)
         elif isinstance(raw_value, str) and key in (
             "device_name",
@@ -659,11 +701,14 @@ def _normalize_shortcut_payload(request, raw_payload: dict | None) -> tuple[dict
             if not str(normalized.get(field) or "").strip() and field in query_normalized:
                 value = query_normalized[field]
                 if value is not None:
-                    normalized[field] = (
-                        _clean_shortcut_enum(value)
-                        if field in _SHORTCUT_ENUM_FIELDS
-                        else str(value).strip()
-                    )
+                    if field == "type":
+                        normalized[field] = _normalize_shortcut_type(value)
+                    elif field == "source":
+                        normalized[field] = _normalize_shortcut_source(value)
+                    elif field in _SHORTCUT_ENUM_FIELDS:
+                        normalized[field] = _clean_shortcut_enum(value)
+                    else:
+                        normalized[field] = str(value).strip()
 
     if normalized.get("type") == "connection":
         if not str(normalized.get("device_name") or "").strip() and not str(

@@ -599,6 +599,7 @@ class NuvviPayShortcutAndApiTests(NuvviPayTestMixin, TransactionTestCase):
         self.assertTrue(token.startswith("nvp_ios_"))
         self.assertIn(token, token_res.data["webhook_url"])
         self.assertIn("type=connection", token_res.data["connection_webhook_url"])
+        self.assertIn("source=auto", token_res.data["unified_notification_webhook_url"])
         self.assertIn("source=nequi", token_res.data["notification_webhook_urls"]["nequi"])
         self.assertIn("source=daviplata", token_res.data["notification_webhook_urls"]["daviplata"])
         self.assertIn("source=bancolombia", token_res.data["notification_webhook_urls"]["bancolombia"])
@@ -818,6 +819,35 @@ class NuvviPayShortcutAndApiTests(NuvviPayTestMixin, TransactionTestCase):
         self.assertEqual(raw_text_sms.data["movement"]["source"], "bancolombia")
         self.assertEqual(raw_text_sms.data["movement"]["kind"], "sms")
         self.assertEqual(raw_text_sms.data["movement"]["amount_cop"], 85000)
+
+        # Una sola automatización con «type: notificacion» y «source: Notificación → App» real de iOS.
+        unified_cases = [
+            ("Nequi Colombia", "Recibiste $32.000 de Marta Díaz", "nequi", 32000),
+            ("Mi Bancolombia", "Recibiste una transferencia por $150.000 de Luis Gil", "bancolombia", 150000),
+            ("DaviPlata", "Te enviaron $48.500 de Sofía Mora", "daviplata", 48500),
+            ("com.nequi.MobileApp", "Recibiste $15.000 de Andrés Soto", "nequi", 15000),
+            ("App Desconocida", "Bancolombia: Recibiste una transferencia por $60.000 de Leo Paz", "bancolombia", 60000),
+            ("", "Daviplata: Te enviaron $22.000 de Eva Cruz", "daviplata", 22000),
+        ]
+        for idx, (app_label, msg, expected_source, expected_amount) in enumerate(unified_cases, start=1):
+            with self.subTest(app_label=app_label):
+                resp = anon.post(
+                    f"/api/nuvvipay/shortcuts/ingest/?token={token}",
+                    {
+                        "type": "notificacion",
+                        "device_name": "Iphone Alejo",
+                        "client_event_id": f"unified-{idx}",
+                        "source": app_label,
+                        "title": "",
+                        "text": msg,
+                        "sender": "",
+                    },
+                    format="json",
+                )
+                self.assertEqual(resp.status_code, 201, resp.data)
+                self.assertEqual(resp.data["movement"]["source"], expected_source)
+                self.assertEqual(resp.data["movement"]["amount_cop"], expected_amount)
+                self.assertEqual(resp.data["device"]["name"], "Iphone Alejo")
 
         # Cuerpo JSON malformado con Content-Type application/json sigue devolviendo 400.
         malformed = anon.post(

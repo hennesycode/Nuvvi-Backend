@@ -142,18 +142,27 @@ def normalize_core(value: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def normalize_source_hint(value: str | None) -> str:
+    """Mapea nombres reales de apps iOS/Android o bundle IDs a nequi/daviplata/bancolombia/auto."""
+    raw = normalize(str(value or ""))
+    if not raw or raw in ("auto", "unknown", "desconocido", "app"):
+        return "auto"
+    if "daviplata" in raw or "davivienda" in raw:
+        return "daviplata"
+    if "nequi" in raw:
+        return "nequi"
+    if "bancolombia" in raw or "sucursal virtual" in raw or "a la mano" in raw:
+        return "bancolombia"
+    return "auto"
+
+
 def detect_source(*, text: str, sender: str = "", title: str = "", source_hint: str = "auto") -> str:
-    hint = (source_hint or "auto").strip().lower()
+    hint = normalize_source_hint(source_hint)
     if hint in SOURCE_LABELS:
         return hint
     haystack = normalize(" ".join(part for part in (sender, title, text) if part))
-    if "daviplata" in haystack or "davivienda" in haystack:
-        return "daviplata"
-    if "nequi" in haystack:
-        return "nequi"
-    if "bancolombia" in haystack or "sucursal virtual" in haystack:
-        return "bancolombia"
-    return "unknown"
+    detected = normalize_source_hint(haystack)
+    return detected if detected in SOURCE_LABELS else "unknown"
 
 
 def parse_cop(raw: str) -> int | None:
