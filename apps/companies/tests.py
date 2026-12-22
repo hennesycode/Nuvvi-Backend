@@ -576,3 +576,164 @@ class MatiasCompanySyncTests(TestCase):
         enable_mock.assert_called_once_with(client_uuid="matias-archived-uuid")
         update_mock.assert_called_once()
         self.assertIn("records", update_mock.call_args.kwargs["payload"])
+
+
+class PublicClientRegistrationTests(TestCase):
+    def setUp(self):
+        from apps.dian.models import MatiasCatalogSync
+
+        self.connection = MatiasConnection.objects.create(
+            environment=MatiasConnection.ENVIRONMENT_SANDBOX,
+            base_url="https://sandbox-api.matias-api.com/api/ubl2.1",
+            parent_company_uuid="parent-uuid",
+            encrypted_access_token=encrypt_secret("test-pat"),
+            enabled=True,
+            operational_status=MatiasConnection.OP_READY,
+        )
+        for endpoint, rows in (
+            ("/countries", [{"id": 45, "country_name": "Colombia", "abbreviation_A2": "CO"}]),
+            ("/departments", [{"id": 11, "name_department": "Bogotá D.C."}]),
+            ("/cities", [{"id": 149, "name_city": "Bogotá", "department_id": 11}]),
+            ("/identity-documents", [{"id": 6, "code": "31", "abbreviation": "NIT", "document_name": "NIT"}]),
+            ("/organization-type", [{"id": 1, "code": "1", "name": "Persona Jurídica"}]),
+            ("/accounting-regime", [{"id": 1, "code": "48", "name": "Responsable de IVA"}]),
+            ("/fiscal-regime", [{"id": 5, "code": "R-99-PN", "name": "No aplica"}]),
+        ):
+            MatiasCatalogSync.objects.create(
+                connection=self.connection,
+                catalog_name=endpoint.strip("/"),
+                endpoint=endpoint,
+                catalog_data=rows,
+                status=MatiasConnection.CATALOGS_SYNCED,
+                records_count=len(rows),
+            )
+
+    def _valid_payload(self, **overrides):
+        data = {
+            "request_id": "pub-reg-test-0001",
+            "company_name": "Comercializadora Andina SAS",
+            "trade_name": "Andina Shop",
+            "nit": "900777888",
+            "identity_document_id": "6",
+            "identity_document_code": "31",
+            "identity_document_name": "NIT",
+            "verification_digit": "7",
+            "organization_type_id": "1",
+            "organization_type_code": "1",
+            "organization_type_name": "Persona Jurídica",
+            "accounting_regime_id": "1",
+            "accounting_regime_code": "48",
+            "accounting_regime_name": "Responsable de IVA",
+            "fiscal_regime_id": "5",
+            "fiscal_regime_code": "R-99-PN",
+            "fiscal_regime_name": "No aplica",
+            "email": "registro.publico@andina.co",
+            "first_name": "Laura",
+            "last_name": "Ramírez",
+            "country_id": "45",
+            "department_id": "11",
+            "city_id": "149",
+            "address": "Calle 100 # 15-20",
+            "mobile": "+573001234567",
+            "phone": "+576017654321",
+            "password": "ClaveSegura#2026",
+            "password_confirmation": "ClaveSegura#2026",
+            "accepted_terms": True,
+        }
+        data.update(overrides)
+        return data
+
+    def test_public_catalogs_and_identity_check_endpoints(self):
+        cat_res = self.client.get("/api/public/client-registration/catalogs/")
+        self.assertEqual(cat_res.status_code, 200)
+        self.assertEqual(len(cat_res.data["countries"]), 1)
+        self.assertEqual(len(cat_res.data["identity_documents"]), 1)
+
+        with patch("apps.companies.public_registration.has_valid_email_domain", return_value=True):
+            chk = self.client.get(
+                "/api/public/client-registration/identity-check/",
+                {"nit": "900777888", "email": "nuevo@andina.co"},
+            )
+        self.assertEqual(chk.status_code, 200)
+        self.assertFalse(chk.data["nit_exists"])
+        self.assertFalse(chk.data["email_exists"])
+        self.assertTrue(chk.data["email_domain_valid"])
+
+    @patch("apps.companies.public_registration.send_mail")
+    @patch("apps.companies.public_registration.has_valid_email_domain", return_value=True)
+    def test_public_registration_creates_account_and_sends_welcome_email(self, _dns_mock, mail_mock):
+        # Also verify stale Authorization headers do not break public registration.
+        res = self.client.post(
+            "/api/public/client-registration/",
+            self._valid_payload(tenant_id=9999, confirm_restore=True),
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Bearer invalid-stale-token",
+        )
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertTrue(res.data["email_sent"])
+        self.assertEqual(res.data["legal_name"], "COMERCIALIZADORA ANDINA SAS")
+        self.assertEqual(res.data["email"], "registro.publico@andina.co")
+        self.assertNotIn("password", res.data)
+
+        company = Company.objects.get(nit="900777888")
+        self.assertEqual(company.legal_name, "COMERCIALIZADORA ANDINA SAS")
+        self.assertEqual(company.onboarding_status, Company.ONBOARDING_COMPANY_REGISTERED)
+        self.assertIn("Registro público autónomo", company.notes)
+        self.assertIsNotNone(company.tenant_id)
+        self.assertIsNotNone(company.owner_user_id)
+        self.assertTrue(company.owner_user.check_password("ClaveSegura#2026"))
+        self.assertTrue(company.owner_user.is_active)
+        self.assertEqual(company.owner_user.admin_role, User.ROLE_COMPANY)
+
+        link = company.provider_links.get(provider=CompanyProviderLink.PROVIDER_MATIAS)
+        self.assertEqual(link.provider_status, CompanyProviderLink.STATUS_PENDING_CREATION)
+
+        # Welcome email sent without plaintext password
+        mail_mock.assert_called_once()
+        subject, text_body, _from, recipients = mail_mock.call_args.args[:4]
+        html_body = mail_mock.call_args.kwargs["html_message"]
+        self.assertEqual(recipients, ["registro.publico@andina.co"])
+        self.assertIn("creada exitosamente", subject.lower())
+        self.assertIn(company.owner_user.username, text_body)
+        self.assertIn(company.owner_user.username, html_body)
+        self.assertNotIn("ClaveSegura#2026", text_body)
+        self.assertNotIn("ClaveSegura#2026", html_body)
+
+        # Idempotent retry returns 200 without duplicating or sending a second email
+        retry = self.client.post(
+            "/api/public/client-registration/",
+            self._valid_payload(),
+            content_type="application/json",
+        )
+        self.assertEqual(retry.status_code, 200, retry.data)
+        self.assertEqual(retry.data["id"], str(company.id))
+        self.assertEqual(mail_mock.call_count, 1)
+
+        # Different request_id with same NIT is rejected
+        dup = self.client.post(
+            "/api/public/client-registration/",
+            self._valid_payload(request_id="pub-reg-test-0002", email="otro@andina.co"),
+            content_type="application/json",
+        )
+        self.assertEqual(dup.status_code, 400)
+        self.assertIn("nit", dup.data)
+
+    @patch("apps.companies.public_registration.send_mail", side_effect=RuntimeError("SMTP down"))
+    @patch("apps.companies.public_registration.has_valid_email_domain", return_value=True)
+    def test_public_registration_succeeds_even_if_email_fails_and_rejects_honeypot(self, _dns_mock, _mail_mock):
+        bot = self.client.post(
+            "/api/public/client-registration/",
+            self._valid_payload(request_id="pub-reg-bot-0001", website="https://spam.invalid"),
+            content_type="application/json",
+        )
+        self.assertEqual(bot.status_code, 400)
+        self.assertIn("website", bot.data)
+
+        res = self.client.post(
+            "/api/public/client-registration/",
+            self._valid_payload(request_id="pub-reg-smtp-0001", nit="900888999", email="smtp.test@andina.co"),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertFalse(res.data["email_sent"])
+        self.assertTrue(Company.objects.filter(nit="900888999").exists())

@@ -1,5 +1,10 @@
 from django.urls import path
 
+from .public_registration import (
+    PublicClientCatalogsView,
+    PublicClientIdentityCheckView,
+    PublicClientRegisterView,
+)
 from .views import CompanyArchiveView, CompanyCatalogsView, CompanyDetailView, CompanyDisableProviderView, CompanyEnableProviderView, CompanyIdentityCheckView, CompanyListCreateView, CompanyProviderSyncStatusView, CompanyReconcileView, CompanySettingsView, CompanyStatsView, CompanySyncView, CompanyDianConfigurationView
 from .views_dian import (
     AdminDianAuthorizeView,
@@ -15,6 +20,9 @@ from .views_dian import (
 )
 
 urlpatterns = [
+    path("public/client-registration/catalogs/", PublicClientCatalogsView.as_view(), name="public-client-registration-catalogs"),
+    path("public/client-registration/identity-check/", PublicClientIdentityCheckView.as_view(), name="public-client-registration-identity-check"),
+    path("public/client-registration/", PublicClientRegisterView.as_view(), name="public-client-registration"),
     path("admin/companies/", CompanyListCreateView.as_view(), name="admin-companies"),
     path("admin/companies/catalogs/", CompanyCatalogsView.as_view(), name="admin-company-catalogs"),
     path("admin/companies/provider-sync-status/", CompanyProviderSyncStatusView.as_view(), name="admin-company-provider-sync-status"),
