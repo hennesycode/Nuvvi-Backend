@@ -25,7 +25,13 @@ from apps.tenants.portal_access import authorized_companies
 
 from .models import NuvviPayConfig, NuvviPayDevice, NuvviPayMovement, NuvviPayPairingCode
 from .parsing import parse_payment_text
-from .voice import DEFAULT_VOICE, VOICE_CATALOG
+from .voice import (
+    DEFAULT_VOICE,
+    VOICE_CACHE_TTL_SECONDS,
+    VOICE_CATALOG,
+    build_payment_announcement_text,
+    resolve_voice,
+)
 
 logger = logging.getLogger("django")
 
@@ -117,6 +123,7 @@ def serialize_config(config: NuvviPayConfig) -> dict:
         "capture_notifications": config.capture_notifications,
         "capture_sms": config.capture_sms,
         "local_alerts_enabled": config.local_alerts_enabled,
+        "voice_id": resolve_voice(config.voice_id),
         "updated_at": _iso(config.updated_at),
     }
 
@@ -147,7 +154,21 @@ def serialize_device(device: NuvviPayDevice) -> dict:
     }
 
 
-def serialize_movement(movement: NuvviPayMovement) -> dict:
+def serialize_movement(movement: NuvviPayMovement, *, voice_id: str | None = None) -> dict:
+    device_name = movement.device.name if movement.device_id and movement.device else ""
+    resolved_voice = voice_id
+    if resolved_voice is None:
+        try:
+            resolved_voice = resolve_voice(movement.company.nuvvipay_config.voice_id)
+        except Exception:
+            resolved_voice = DEFAULT_VOICE
+    else:
+        resolved_voice = resolve_voice(resolved_voice)
+    voice_text = build_payment_announcement_text(
+        amount_cop=movement.amount_cop,
+        device_name=device_name,
+        source=movement.source,
+    )
     return {
         "id": str(movement.id),
         "client_event_id": movement.client_event_id,
@@ -166,8 +187,12 @@ def serialize_movement(movement: NuvviPayMovement) -> dict:
         "rule": movement.rule,
         "reason": movement.reason,
         "device_id": str(movement.device_id) if movement.device_id else None,
-        "device_name": movement.device.name if movement.device_id and movement.device else "",
+        "device_name": device_name,
         "company_id": str(movement.company_id),
+        "voice_id": resolved_voice,
+        "voice_text": voice_text,
+        "voice_url": f"/api/v1/nuvvipay/movements/{movement.id}/voice/",
+        "voice_ttl_seconds": VOICE_CACHE_TTL_SECONDS,
     }
 
 
@@ -743,6 +768,8 @@ def update_config(company: Company, data: dict, user) -> NuvviPayConfig:
     for field in allowed:
         if field in data:
             config.__setattr__(field, bool(data[field]))
+    if "voice_id" in data:
+        config.voice_id = resolve_voice(data["voice_id"])
     config.updated_by = user
     config.save()
     payload = serialize_config(config)
@@ -968,6 +995,49 @@ def authenticate_ws_token(raw_token: str | None):
     except Exception:
         return None
     return None
+
+
+def authenticate_ws_api_key(public_key: str | None, secret_key: str | None):
+    """Autentica una conexión WebSocket externa usando API Key Public + Secret."""
+    pub = (public_key or "").strip()
+    sec = (secret_key or "").strip()
+    if not pub or not sec:
+        return None
+    from apps.api_keys.models import ApiKey
+
+    api_key = (
+        ApiKey.objects.select_related("company", "tenant")
+        .filter(public_key=pub)
+        .first()
+    )
+    if not api_key or not api_key.verify_secret(sec):
+        return None
+    company = api_key.company
+    if not company or company.archived_at or company.local_status != Company.LOCAL_ACTIVE:
+        return None
+    ApiKey.objects.filter(pk=api_key.pk).update(last_used_at=timezone.now())
+    return api_key, company, api_key.tenant
+
+
+def resolve_ws_api_key_context(company: Company, tenant, api_key) -> dict:
+    summary = get_subscription_summary(company)
+    if not summary["is_active"]:
+        raise NuvviPayError(
+            "subscription_required",
+            "Tu suscripción Nuvvi debe estar activa para conectarte a NuvviPay.",
+            403,
+            {"subscription": summary},
+        )
+    config = get_or_create_config(company)
+    return {
+        "company": company,
+        "tenant": tenant,
+        "role": "api_key",
+        "role_label": f"API Key · {api_key.name}",
+        "subscription": summary,
+        "device": None,
+        "config": config,
+    }
 
 
 def resolve_ws_context(user, company_id=None, device_id=None) -> dict:

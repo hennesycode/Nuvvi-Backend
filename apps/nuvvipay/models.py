@@ -18,6 +18,7 @@ class NuvviPayConfig(models.Model):
     capture_notifications = models.BooleanField(default=True)
     capture_sms = models.BooleanField(default=True)
     local_alerts_enabled = models.BooleanField(default=True)
+    voice_id = models.CharField(max_length=64, blank=True, default="es-CO-SalomeNeural")
     updated_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,

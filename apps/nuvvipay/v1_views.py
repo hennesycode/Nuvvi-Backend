@@ -1,8 +1,11 @@
 """API pública NuvviPay v1 para plataformas externas autenticadas por API Key."""
 from __future__ import annotations
 
+from urllib.parse import quote
+
 from django.core.paginator import EmptyPage, PageNotAnInteger, Paginator
 from django.db.models import Q
+from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.response import Response
@@ -11,6 +14,7 @@ from rest_framework.views import APIView
 from apps.api_keys.authentication import ApiKeyAuthentication, HasValidApiKey
 
 from .models import NuvviPayDevice, NuvviPayMovement
+from .parsing import normalize_source_hint
 from .serializers import NuvviPayIngestSerializer
 from .services import (
     NuvviPayError,
@@ -22,6 +26,15 @@ from .services import (
     serialize_config,
     serialize_device,
     serialize_movement,
+)
+from .voice import (
+    DEFAULT_VOICE,
+    VOICE_CACHE_TTL_SECONDS,
+    VOICE_CATALOG,
+    VoiceSynthesisError,
+    build_payment_announcement_text,
+    resolve_voice,
+    synthesize_speech_mp3,
 )
 
 
@@ -66,7 +79,10 @@ class NuvviPayV1MovementsView(NuvviPayV1BaseView):
             require_active_subscription(company)
         except NuvviPayError as exc:
             return Response(exc.as_dict(), status=exc.status_code)
-        queryset = NuvviPayMovement.objects.select_related("device").filter(company=company)
+        queryset = (
+            NuvviPayMovement.objects.select_related("device", "company__nuvvipay_config")
+            .filter(company=company)
+        )
         source = (request.query_params.get("source") or "").strip().lower()
         kind = (request.query_params.get("kind") or "").strip().lower()
         search = (request.query_params.get("search") or "").strip()
@@ -166,8 +182,21 @@ class NuvviPayV1StatusView(NuvviPayV1BaseView):
                 "endpoints": {
                     "events": request.build_absolute_uri("/api/v1/nuvvipay/events/"),
                     "movements": request.build_absolute_uri("/api/v1/nuvvipay/movements/"),
+                    "movement_voice": request.build_absolute_uri("/api/v1/nuvvipay/movements/{id}/voice/"),
+                    "voice_options": request.build_absolute_uri("/api/v1/nuvvipay/voice/options/"),
+                    "voice_preview": request.build_absolute_uri("/api/v1/nuvvipay/voice/preview/"),
                     "devices": request.build_absolute_uri("/api/v1/nuvvipay/devices/"),
                     "websocket_path": "/ws/nuvvipay/",
+                },
+                "websocket_auth": {
+                    "headers": ["X-API-Public-Key", "X-API-Secret-Key"],
+                    "authorization": "ApiKey <public_key>:<secret_key>",
+                    "query_params": ["api_public_key", "api_secret_key"],
+                },
+                "voice": {
+                    "selected_voice": resolve_voice(config.voice_id),
+                    "default_voice": DEFAULT_VOICE,
+                    "ttl_seconds": VOICE_CACHE_TTL_SECONDS,
                 },
                 "supported_sources": [
                     {"code": "nequi", "label": "Nequi"},
@@ -180,5 +209,117 @@ class NuvviPayV1StatusView(NuvviPayV1BaseView):
                     "nuvvipay.device.updated",
                     "nuvvipay.config.updated",
                 ],
+            }
+        )
+
+
+def _v1_audio_response(mp3_bytes: bytes, *, text: str, voice: str, filename: str) -> HttpResponse:
+    response = HttpResponse(mp3_bytes, content_type="audio/mpeg")
+    response["Cache-Control"] = f"private, max-age={VOICE_CACHE_TTL_SECONDS}"
+    response["Content-Disposition"] = f'inline; filename="{filename}"'
+    response["X-NuvviPay-Voice"] = voice
+    response["X-NuvviPay-TTL-Seconds"] = str(VOICE_CACHE_TTL_SECONDS)
+    response["X-NuvviPay-Announcement"] = quote(text, safe=" ")
+    return response
+
+
+class NuvviPayV1MovementVoiceView(NuvviPayV1BaseView):
+    """Devuelve audio MP3 neuronal en tiempo real (caché efímero 30 min) para un pago."""
+
+    def get(self, request, movement_id):
+        company, _tenant = self.company_context()
+        try:
+            require_active_subscription(company)
+        except NuvviPayError as exc:
+            return Response(exc.as_dict(), status=exc.status_code)
+        movement = (
+            NuvviPayMovement.objects.select_related("device")
+            .filter(pk=movement_id, company=company)
+            .first()
+        )
+        if not movement:
+            return Response(
+                {"code": "movement_not_found", "detail": "El movimiento no existe en esta empresa."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        config = get_or_create_config(company)
+        voice = resolve_voice(request.query_params.get("voice") or config.voice_id or DEFAULT_VOICE)
+        text = build_payment_announcement_text(
+            amount_cop=movement.amount_cop,
+            device_name=movement.device.name if movement.device_id and movement.device else "",
+            source=movement.source,
+        )
+        try:
+            mp3_bytes = synthesize_speech_mp3(text, voice=voice)
+        except VoiceSynthesisError as exc:
+            return Response(
+                {"code": "voice_unavailable", "detail": str(exc), "announcement": text},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return _v1_audio_response(
+            mp3_bytes,
+            text=text,
+            voice=voice,
+            filename=f"nuvvipay-{str(movement.id)[:8]}.mp3",
+        )
+
+
+class NuvviPayV1VoicePreviewView(NuvviPayV1BaseView):
+    """Genera audio MP3 efímero de vista previa para apps externas conectadas por API Key."""
+
+    def get(self, request):
+        company, _tenant = self.company_context()
+        try:
+            require_active_subscription(company)
+        except NuvviPayError as exc:
+            return Response(exc.as_dict(), status=exc.status_code)
+        config = get_or_create_config(company)
+        voice = resolve_voice(request.query_params.get("voice") or config.voice_id or DEFAULT_VOICE)
+        raw_amount = request.query_params.get("amount_cop") or "10000"
+        try:
+            amount_cop = int(str(raw_amount).replace(".", "").replace(",", "").strip())
+        except (TypeError, ValueError):
+            amount_cop = 10000
+        amount_cop = max(1, min(amount_cop, 999_999_999_999))
+        source = normalize_source_hint(request.query_params.get("source") or "nequi")
+        if source == "auto":
+            source = "nequi"
+        device_name = str(request.query_params.get("device_name") or "iPhone Caja").strip()
+        text = build_payment_announcement_text(
+            amount_cop=amount_cop,
+            device_name=device_name,
+            source=source,
+        )
+        try:
+            mp3_bytes = synthesize_speech_mp3(text, voice=voice)
+        except VoiceSynthesisError as exc:
+            return Response(
+                {"code": "voice_unavailable", "detail": str(exc), "announcement": text},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return _v1_audio_response(
+            mp3_bytes,
+            text=text,
+            voice=voice,
+            filename="nuvvipay-preview.mp3",
+        )
+
+
+class NuvviPayV1VoiceOptionsView(NuvviPayV1BaseView):
+    """Lista las voces neuronales disponibles y la voz configurada de la empresa."""
+
+    def get(self, request):
+        company, _tenant = self.company_context()
+        try:
+            require_active_subscription(company)
+        except NuvviPayError as exc:
+            return Response(exc.as_dict(), status=exc.status_code)
+        config = get_or_create_config(company)
+        return Response(
+            {
+                "default_voice": DEFAULT_VOICE,
+                "selected_voice": resolve_voice(config.voice_id),
+                "ttl_seconds": VOICE_CACHE_TTL_SECONDS,
+                "voices": VOICE_CATALOG,
             }
         )

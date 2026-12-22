@@ -29,6 +29,7 @@ from .models import NuvviPayDevice, NuvviPayMovement
 from .parsing import normalize, normalize_source_hint
 from .voice import (
     DEFAULT_VOICE,
+    VOICE_CACHE_TTL_SECONDS,
     VOICE_CATALOG,
     VoiceSynthesisError,
     build_payment_announcement_text,
@@ -171,7 +172,7 @@ class NuvviPayMovementListCreateView(NuvviPayBaseView):
     @extend_schema(responses={200: dict})
     def get(self, request):
         company, _tenant, _role, _label, _summary = self.resolve_company(request, require_active=True)
-        queryset = NuvviPayMovement.objects.select_related("device").filter(company=company)
+        queryset = NuvviPayMovement.objects.select_related("device", "company__nuvvipay_config").filter(company=company)
         source = (request.query_params.get("source") or "").strip().lower()
         kind = (request.query_params.get("kind") or "").strip().lower()
         device_id = (request.query_params.get("device_id") or "").strip()
@@ -907,9 +908,10 @@ class NuvviPayAppPairingClaimView(NuvviPayBaseView):
 
 def _voice_audio_response(mp3_bytes: bytes, *, text: str, voice: str, filename: str) -> HttpResponse:
     response = HttpResponse(mp3_bytes, content_type="audio/mpeg")
-    response["Cache-Control"] = "private, max-age=1800"
+    response["Cache-Control"] = f"private, max-age={VOICE_CACHE_TTL_SECONDS}"
     response["Content-Disposition"] = f'inline; filename="{filename}"'
     response["X-NuvviPay-Voice"] = voice
+    response["X-NuvviPay-TTL-Seconds"] = str(VOICE_CACHE_TTL_SECONDS)
     response["X-NuvviPay-Announcement"] = quote(text, safe=" ")
     return response
 
@@ -926,7 +928,8 @@ class NuvviPayMovementVoiceView(NuvviPayBaseView):
         )
         if not movement:
             raise NuvviPayError("movement_not_found", "El movimiento no existe en esta empresa.", 404)
-        voice = resolve_voice(request.query_params.get("voice") or DEFAULT_VOICE)
+        config = get_or_create_config(company)
+        voice = resolve_voice(request.query_params.get("voice") or config.voice_id or DEFAULT_VOICE)
         text = build_payment_announcement_text(
             amount_cop=movement.amount_cop,
             device_name=movement.device.name if movement.device_id and movement.device else "",
@@ -951,8 +954,9 @@ class NuvviPayVoicePreviewView(NuvviPayBaseView):
     """Genera audio MP3 de vista previa para probar voces y montos (ej: 80, 10000, 45000)."""
 
     def get(self, request):
-        self.resolve_company(request, require_active=True)
-        voice = resolve_voice(request.query_params.get("voice") or DEFAULT_VOICE)
+        company, _tenant, _role, _label, _summary = self.resolve_company(request, require_active=True)
+        config = get_or_create_config(company)
+        voice = resolve_voice(request.query_params.get("voice") or config.voice_id or DEFAULT_VOICE)
         raw_amount = request.query_params.get("amount_cop") or "10000"
         try:
             amount_cop = int(str(raw_amount).replace(".", "").replace(",", "").strip())
@@ -987,5 +991,13 @@ class NuvviPayVoiceOptionsView(NuvviPayBaseView):
     """Lista las voces neuronales disponibles para anuncios NuvviPay."""
 
     def get(self, request):
-        self.resolve_company(request, require_active=True)
-        return Response({"default_voice": DEFAULT_VOICE, "voices": VOICE_CATALOG})
+        company, _tenant, _role, _label, _summary = self.resolve_company(request, require_active=True)
+        config = get_or_create_config(company)
+        return Response(
+            {
+                "default_voice": DEFAULT_VOICE,
+                "selected_voice": resolve_voice(config.voice_id),
+                "ttl_seconds": VOICE_CACHE_TTL_SECONDS,
+                "voices": VOICE_CATALOG,
+            }
+        )

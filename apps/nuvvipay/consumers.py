@@ -12,17 +12,20 @@ from rest_framework.exceptions import PermissionDenied
 from .serializers import NuvviPayMovementInputSerializer
 from .services import (
     NuvviPayError,
+    authenticate_ws_api_key,
     authenticate_ws_token,
     company_group_name,
     create_movement,
     mark_device_offline,
     mark_device_online,
     mark_device_seen,
+    resolve_ws_api_key_context,
     resolve_ws_context,
     serialize_config,
     serialize_device,
     serialize_movement,
 )
+from .voice import VOICE_CACHE_TTL_SECONDS, resolve_voice
 
 
 class NuvviPayConsumer(AsyncJsonWebsocketConsumer):
@@ -38,23 +41,67 @@ class NuvviPayConsumer(AsyncJsonWebsocketConsumer):
 
     async def connect(self):
         self.user = None
+        self.api_key = None
+        self.auth_type = "jwt"
         self.company = None
         self.tenant = None
         self.device = None
         self.group_name = None
 
         query = parse_qs((self.scope.get("query_string") or b"").decode("utf-8"))
+        headers = {
+            (k.decode("latin-1").lower() if isinstance(k, bytes) else str(k).lower()): (
+                v.decode("latin-1") if isinstance(v, bytes) else str(v)
+            )
+            for k, v in (self.scope.get("headers") or [])
+        }
         token = (query.get("token") or [""])[0]
         company_id = (query.get("company_id") or [""])[0] or None
         device_id = (query.get("device_id") or [""])[0] or None
 
-        user = await sync_to_async(authenticate_ws_token)(token)
-        if not user:
-            await self.close(code=4401)
-            return
+        public_key = (
+            headers.get("x-api-public-key")
+            or (query.get("api_public_key") or [""])[0]
+            or (query.get("public_key") or [""])[0]
+        ).strip()
+        secret_key = (
+            headers.get("x-api-secret-key")
+            or (query.get("api_secret_key") or [""])[0]
+            or (query.get("secret_key") or [""])[0]
+        ).strip()
+        if not public_key and not secret_key:
+            auth_header = (headers.get("authorization") or "").strip()
+            if auth_header.startswith("ApiKey "):
+                raw_pair = auth_header[7:].strip()
+                if ":" in raw_pair:
+                    public_key, secret_key = raw_pair.split(":", 1)
+                    public_key = public_key.strip()
+                    secret_key = secret_key.strip()
+            elif auth_header.lower().startswith("bearer ") and not token:
+                token = auth_header[7:].strip()
+
+        user = None
+        api_key_bundle = None
+        if public_key or secret_key:
+            api_key_bundle = await sync_to_async(authenticate_ws_api_key)(public_key, secret_key)
+            if not api_key_bundle:
+                await self.close(code=4401)
+                return
+            self.auth_type = "api_key"
+        else:
+            user = await sync_to_async(authenticate_ws_token)(token)
+            if not user:
+                await self.close(code=4401)
+                return
 
         try:
-            context = await sync_to_async(resolve_ws_context)(user, company_id, device_id)
+            if api_key_bundle:
+                api_key, company, tenant = api_key_bundle
+                context = await sync_to_async(resolve_ws_api_key_context)(company, tenant, api_key)
+                self.api_key = api_key
+            else:
+                context = await sync_to_async(resolve_ws_context)(user, company_id, device_id)
+                self.user = user
         except NuvviPayError as exc:
             await self.accept()
             await self.send_json({"event": "error", **exc.as_dict()})
@@ -75,7 +122,6 @@ class NuvviPayConsumer(AsyncJsonWebsocketConsumer):
             await self.close(code=1011)
             return
 
-        self.user = user
         self.company = context["company"]
         self.tenant = context["tenant"]
         self.device = context["device"]
@@ -91,6 +137,7 @@ class NuvviPayConsumer(AsyncJsonWebsocketConsumer):
         await self.send_json(
             {
                 "event": "connection.ready",
+                "auth_type": self.auth_type,
                 "company": {
                     "id": str(self.company.id),
                     "legal_name": self.company.legal_name,
@@ -101,6 +148,8 @@ class NuvviPayConsumer(AsyncJsonWebsocketConsumer):
                 "role_label": context["role_label"],
                 "subscription": context["subscription"],
                 "config": serialize_config(context["config"]),
+                "voice_id": resolve_voice(context["config"].voice_id),
+                "voice_ttl_seconds": VOICE_CACHE_TTL_SECONDS,
                 "device": await self._serialize_device(self.device),
                 "server_time": timezone.now().isoformat(),
                 "websocket_path": "/ws/nuvvipay/",

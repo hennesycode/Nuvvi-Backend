@@ -1067,6 +1067,135 @@ class NuvviPayVoiceTests(NuvviPayTestMixin, TransactionTestCase):
         self.assertEqual(audio, b"ID3ephemeral")
         self.assertEqual(mock_set.call_args.kwargs.get("timeout"), 1800)
 
+    def test_config_persists_voice_id_and_rejects_unknown_voice(self):
+        self.client.force_authenticate(self.owner)
+        ok = self.client.patch(
+            "/api/nuvvipay/config/",
+            {"voice_id": "es-CO-GonzaloNeural"},
+            format="json",
+            HTTP_X_COMPANY_ID=str(self.company.id),
+        )
+        self.assertEqual(ok.status_code, 200, ok.data)
+        self.assertEqual(ok.data["voice_id"], "es-CO-GonzaloNeural")
+        self.assertEqual(NuvviPayConfig.objects.get(company=self.company).voice_id, "es-CO-GonzaloNeural")
+
+        bad = self.client.patch(
+            "/api/nuvvipay/config/",
+            {"voice_id": "voz-inexistente"},
+            format="json",
+            HTTP_X_COMPANY_ID=str(self.company.id),
+        )
+        self.assertEqual(bad.status_code, 400)
+
+    def test_v1_voice_endpoints_and_apikey_websocket_realtime_audio(self):
+        from unittest.mock import patch
+
+        from apps.api_keys.models import ApiKey
+
+        public_key = ApiKey.generate_public_key()
+        raw_secret, prefix, last4, hashed = ApiKey.generate_secret_bundle()
+        ApiKey.objects.create(
+            tenant=self.tenant,
+            company=self.company,
+            name="Soundbox Externa",
+            public_key=public_key,
+            key_prefix=prefix,
+            secret_last4=last4,
+            hashed_key=hashed,
+            status=ApiKey.Status.ACTIVE,
+            is_active=True,
+        )
+        headers = {"HTTP_X_API_PUBLIC_KEY": public_key, "HTTP_X_API_SECRET_KEY": raw_secret}
+        self.client.force_authenticate(self.owner)
+        self.client.patch(
+            "/api/nuvvipay/config/",
+            {"voice_id": "es-CO-GonzaloNeural"},
+            format="json",
+            HTTP_X_COMPANY_ID=str(self.company.id),
+        )
+
+        # Rechaza clave inválida en WSS
+        async def bad_ws():
+            comm = WebsocketCommunicator(
+                NuvviPayConsumer.as_asgi(),
+                f"/ws/nuvvipay/?api_public_key={public_key}&api_secret_key=secreto_malo",
+            )
+            connected, _code = await comm.connect()
+            self.assertFalse(connected)
+            await comm.disconnect()
+
+        async_to_sync(bad_ws)()
+
+        # API Key válida recibe connection.ready y movement.created con metadatos de voz
+        api = APIClient()
+
+        async def scenario():
+            comm = WebsocketCommunicator(
+                NuvviPayConsumer.as_asgi(),
+                f"/ws/nuvvipay/?api_public_key={public_key}&api_secret_key={raw_secret}",
+            )
+            connected, _ = await comm.connect()
+            self.assertTrue(connected)
+            ready = await comm.receive_json_from()
+            self.assertEqual(ready["event"], "connection.ready")
+            self.assertEqual(ready["auth_type"], "api_key")
+            self.assertEqual(ready["voice_id"], "es-CO-GonzaloNeural")
+            self.assertEqual(ready["voice_ttl_seconds"], 1800)
+
+            created = await sync_to_async_post(
+                api,
+                "/api/v1/nuvvipay/events/",
+                {
+                    "type": "notification",
+                    "device_name": "iPhone Alejo",
+                    "client_event_id": "ws-voice-1",
+                    "text": "Daviplata: Recibiste $20.000 de Ana Torres",
+                },
+                headers,
+            )
+            self.assertEqual(created.status_code, 201, created.data)
+            movement_id = created.data["movement"]["id"]
+            self.assertEqual(created.data["movement"]["voice_id"], "es-CO-GonzaloNeural")
+            self.assertIn("veinte mil pesos", created.data["movement"]["voice_text"])
+            self.assertEqual(created.data["movement"]["voice_ttl_seconds"], 1800)
+
+            evt = None
+            for _ in range(4):
+                msg = await comm.receive_json_from()
+                if msg.get("event") == "movement.created":
+                    evt = msg
+                    break
+            self.assertIsNotNone(evt)
+            self.assertEqual(evt["event"], "movement.created")
+            self.assertEqual(evt["movement"]["id"], movement_id)
+            self.assertIn("Daviplata", evt["movement"]["voice_text"])
+            self.assertIn(f"/api/v1/nuvvipay/movements/{movement_id}/voice/", evt["movement"]["voice_url"])
+            await comm.disconnect()
+            return movement_id
+
+        from asgiref.sync import sync_to_async as _s2a
+
+        sync_to_async_post = _s2a(
+            lambda client, url, data, hdrs: client.post(url, data, format="json", **hdrs)
+        )
+        movement_id = async_to_sync(scenario)()
+
+        with patch("apps.nuvvipay.v1_views.synthesize_speech_mp3", return_value=b"ID3v1-mp3") as mock_v1:
+            audio = api.get(f"/api/v1/nuvvipay/movements/{movement_id}/voice/", **headers)
+        self.assertEqual(audio.status_code, 200)
+        self.assertEqual(audio["Content-Type"], "audio/mpeg")
+        self.assertEqual(audio["X-NuvviPay-Voice"], "es-CO-GonzaloNeural")
+        self.assertEqual(audio["X-NuvviPay-TTL-Seconds"], "1800")
+        self.assertEqual(audio.content, b"ID3v1-mp3")
+        self.assertEqual(mock_v1.call_args.kwargs["voice"], "es-CO-GonzaloNeural")
+
+        opts = api.get("/api/v1/nuvvipay/voice/options/", **headers)
+        self.assertEqual(opts.status_code, 200)
+        self.assertEqual(opts.data["selected_voice"], "es-CO-GonzaloNeural")
+        genders = {v["gender"] for v in opts.data["voices"]}
+        self.assertEqual(genders, {"female", "male"})
+        self.assertGreaterEqual(len(opts.data["voices"]), 10)
+
         unauthorized = APIClient().get("/api/v1/nuvvipay/status/")
         self.assertEqual(unauthorized.status_code, 401)
 

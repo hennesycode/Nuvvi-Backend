@@ -1,11 +1,20 @@
 from rest_framework import serializers
 
+from .voice import VOICE_IDS
+
 
 class NuvviPayConfigUpdateSerializer(serializers.Serializer):
     is_active = serializers.BooleanField(required=False)
     capture_notifications = serializers.BooleanField(required=False)
     capture_sms = serializers.BooleanField(required=False)
     local_alerts_enabled = serializers.BooleanField(required=False)
+    voice_id = serializers.CharField(max_length=64, required=False, allow_blank=False)
+
+    def validate_voice_id(self, value):
+        cleaned = (value or "").strip()
+        if cleaned not in VOICE_IDS:
+            raise serializers.ValidationError("La voz seleccionada no está disponible en el catálogo.")
+        return cleaned
 
     def validate(self, attrs):
         if not attrs:
