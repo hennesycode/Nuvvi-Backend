@@ -178,7 +178,7 @@ class PublicLeadCaptureView(APIView):
 class LeadAdminViewSet(viewsets.ModelViewSet):
     permission_classes = [IsInternalLeadManager]
     pagination_class = LeadPagination
-    http_method_names = ["get", "patch", "post", "head", "options"]
+    http_method_names = ["get", "patch", "post", "delete", "head", "options"]
 
     def get_queryset(self):
         queryset = (
@@ -261,6 +261,42 @@ class LeadAdminViewSet(viewsets.ModelViewSet):
             activity_count=Count("activities")
         ).get(pk=lead.pk)
         return Response(LeadDetailSerializer(lead).data)
+
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        from apps.audit.models import AuditLog
+        from apps.audit.services import write_audit_log
+
+        lead = Lead.objects.select_for_update().filter(pk=kwargs["pk"]).first()
+        if lead is None:
+            return Response({"detail": "Prospecto no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+
+        lead_id = str(lead.id)
+        display_name = lead.company_name or lead.full_name or lead.email or lead_id
+        metadata = {
+            "lead_id": lead_id,
+            "full_name": lead.full_name,
+            "company_name": lead.company_name,
+            "email": lead.email,
+            "source": lead.source,
+            "status": lead.status,
+            "funnel_stage": lead.funnel_stage,
+            "activities_count": lead.activities.count(),
+            "had_checkout_orders": lead.checkout_orders.exists(),
+        }
+        # CheckoutOrder.lead uses SET_NULL so payment orders remain intact; LeadActivity cascades.
+        lead.delete()
+        write_audit_log(
+            request=request,
+            actor=request.user,
+            action="prospecto_eliminado",
+            entity="leads.Lead",
+            entity_id=None,
+            status=AuditLog.STATUS_SUCCESS,
+            message=f"Prospecto '{display_name}' eliminado desde administración.",
+            metadata=metadata,
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=True, methods=["post"], url_path="notes")
     @transaction.atomic

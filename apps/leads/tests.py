@@ -187,3 +187,53 @@ class LeadFlowTests(APITestCase):
         summary_res = self.client.get("/api/leads/summary/")
         self.assertEqual(summary_res.status_code, 200)
         self.assertEqual(summary_res.data["by_status"]["no_response"], 1)
+
+    def test_delete_lead_cascades_activities_preserves_orders_and_blocks_unauthorized(self):
+        from apps.audit.models import AuditLog
+        from apps.billing.models import CheckoutOrder
+        from .models import LeadActivity
+
+        self.client.post(
+            "/api/public/leads/",
+            {
+                "source": "comenzar",
+                "first_name": "Eliminar",
+                "last_name": "Prueba",
+                "email": "eliminar@ejemplo.co",
+                "funnel_stage": "step_2",
+            },
+            format="json",
+        )
+        lead = Lead.objects.get(email="eliminar@ejemplo.co")
+        order = CheckoutOrder.objects.create(
+            reference="NVV-LEAD-DEL-1",
+            lead=lead,
+            environment="sandbox",
+            offer_kind="plan",
+            offer_id=1,
+            offer_name="NUVVI Inicio",
+            billing_cycle="monthly",
+            currency="COP",
+            amount_in_cents=27900000,
+        )
+
+        # Anonymous blocked
+        self.assertEqual(self.client.delete(f"/api/leads/{lead.id}/").status_code, 401)
+        # Company user blocked
+        self.client.force_authenticate(user=self.company_user)
+        self.assertEqual(self.client.delete(f"/api/leads/{lead.id}/").status_code, 403)
+        self.assertTrue(Lead.objects.filter(pk=lead.id).exists())
+
+        # Internal manager deletes cleanly
+        self.client.force_authenticate(user=self.support)
+        res = self.client.delete(f"/api/leads/{lead.id}/")
+        self.assertEqual(res.status_code, 204)
+        self.assertFalse(Lead.objects.filter(pk=lead.id).exists())
+        self.assertFalse(LeadActivity.objects.filter(lead_id=lead.id).exists())
+
+        # Checkout order stays intact (lead set to NULL)
+        order.refresh_from_db()
+        self.assertIsNone(order.lead_id)
+
+        # Audit log recorded
+        self.assertTrue(AuditLog.objects.filter(action="prospecto_eliminado").exists())
