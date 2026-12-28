@@ -59,6 +59,12 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             value = self.request.query_params.get(field)
             if value:
                 qs = qs.filter(**{field: value})
+        if (
+            self.action == "list"
+            and not self.request.query_params.get("status")
+            and str(self.request.query_params.get("include_archived") or "").strip().lower() not in ("true", "1", "yes")
+        ):
+            qs = qs.exclude(status=Subscription.Status.ARCHIVED)
         einvoice_param = self.request.query_params.get("requires_electronic_invoice")
         if einvoice_param is not None and einvoice_param != "":
             normalized = str(einvoice_param).strip().lower()
@@ -93,7 +99,6 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
             ensure_invoicing_module_balance(obj)
 
     def destroy(self, request, *args, **kwargs):
-        from django.db.models.deletion import ProtectedError
         from apps.audit.models import AuditLog
         from apps.audit.services import write_audit_log
         from apps.billing.models import DocumentUsageRecord, SubscriptionModuleBalance
@@ -101,36 +106,87 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
 
         with transaction.atomic():
             sub = Subscription.objects.select_for_update().get(pk=self.get_object().pk)
-            if (
-                SalesInvoice.objects.filter(quota_balance__subscription=sub).exists()
-                or DocumentUsageRecord.objects.filter(balance__subscription=sub).exists()
-            ):
-                return Response(
-                    {"detail": "No se puede eliminar la suscripción porque tiene facturas o consumos fiscales asociados."},
-                    status=status.HTTP_409_CONFLICT,
-                )
-            sub_id = sub.pk
-            tenant = sub.tenant
-            SubscriptionModuleBalance.objects.filter(subscription=sub).delete()
-            try:
-                sub.delete()
-            except ProtectedError:
-                return Response(
-                    {"detail": "No se puede eliminar la suscripción porque tiene registros protegidos asociados."},
-                    status=status.HTTP_409_CONFLICT,
-                )
+            if sub.status == Subscription.Status.ARCHIVED:
+                return Response(self.get_serializer(sub).data, status=status.HTTP_200_OK)
+
+            previous_status = sub.status
+            has_invoices = SalesInvoice.objects.filter(quota_balance__subscription=sub).exists()
+            has_usage = DocumentUsageRecord.objects.filter(balance__subscription=sub).exists()
+            has_payments = sub.payments.exists()
+
+            sub.status = Subscription.Status.ARCHIVED
+            sub.auto_renew = False
+            sub.whatsapp_reminders_enabled = False
+            sub.pending_plan = None
+            sub.pending_bundle = None
+            sub.pending_billing_cycle = ""
+            sub.pending_price = None
+            sub.pending_plan_snapshot = {}
+            sub.planned_period_start = None
+            sub.planned_period_end = None
+            sub.save(
+                update_fields=[
+                    "status",
+                    "auto_renew",
+                    "whatsapp_reminders_enabled",
+                    "pending_plan",
+                    "pending_bundle",
+                    "pending_billing_cycle",
+                    "pending_price",
+                    "pending_plan_snapshot",
+                    "planned_period_start",
+                    "planned_period_end",
+                    "updated_at",
+                ]
+            )
+
+            # Desactiva saldos y addons sin borrarlos para preservar FKs fiscales e historial.
+            balances_canceled = SubscriptionModuleBalance.objects.filter(
+                subscription=sub,
+                status=SubscriptionModuleBalance.Status.ACTIVE,
+            ).update(status=SubscriptionModuleBalance.Status.CANCELED)
+            addons_canceled = SubscriptionAddon.objects.filter(
+                subscription=sub,
+                is_active=True,
+            ).update(is_active=False, status=SubscriptionAddon.Status.CANCELED)
+
+            reason = str(request.data.get("reason") or "Desactivada y archivada por administrador (sin borrado físico).")
+            SubscriptionHistory.objects.create(
+                subscription=sub,
+                actor=request.user,
+                action="archived",
+                from_status=previous_status,
+                to_status=Subscription.Status.ARCHIVED,
+                details={
+                    "reason": reason,
+                    "method": "admin_archive",
+                    "has_invoices": has_invoices,
+                    "has_usage": has_usage,
+                    "has_payments": has_payments,
+                    "balances_canceled": balances_canceled,
+                    "addons_canceled": addons_canceled,
+                },
+            )
             write_audit_log(
                 request=request,
                 actor=request.user,
-                tenant=tenant,
-                action="suscripcion_eliminada",
+                tenant=sub.tenant,
+                action="suscripcion_archivada",
                 entity="Subscription",
-                entity_id=None,
+                entity_id=sub.pk,
                 status=AuditLog.STATUS_SUCCESS,
-                message=f"Suscripción #{sub_id} eliminada por administrador.",
-                metadata={"subscription_id": sub_id},
+                message=f"Suscripción #{sub.pk} desactivada y archivada por administrador (sin borrado físico).",
+                metadata={
+                    "subscription_id": sub.pk,
+                    "previous_status": previous_status,
+                    "has_invoices": has_invoices,
+                    "has_usage": has_usage,
+                    "has_payments": has_payments,
+                    "balances_canceled": balances_canceled,
+                    "addons_canceled": addons_canceled,
+                },
             )
-        return Response(status=status.HTTP_204_NO_CONTENT)
+            return Response(self.get_serializer(sub).data, status=status.HTTP_200_OK)
 
     def perform_update(self, serializer):
         with transaction.atomic():
@@ -148,13 +204,13 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
     def transition(self, request, pk=None):
         allowed = {
             Subscription.Status.PENDING: {Subscription.Status.INACTIVE, Subscription.Status.ARCHIVED},
-            Subscription.Status.TRIALING: {Subscription.Status.CANCELED, Subscription.Status.EXPIRED},
+            Subscription.Status.TRIALING: {Subscription.Status.CANCELED, Subscription.Status.EXPIRED, Subscription.Status.ARCHIVED},
             Subscription.Status.ACTIVE: {Subscription.Status.PAST_DUE, Subscription.Status.SUSPENDED, Subscription.Status.CANCELED, Subscription.Status.EXPIRED, Subscription.Status.ARCHIVED},
             Subscription.Status.PAST_DUE: {Subscription.Status.SUSPENDED, Subscription.Status.CANCELED, Subscription.Status.EXPIRED, Subscription.Status.INACTIVE, Subscription.Status.ARCHIVED},
             Subscription.Status.INACTIVE: {Subscription.Status.ARCHIVED},
             Subscription.Status.ARCHIVED: set(),
-            Subscription.Status.SUSPENDED: {Subscription.Status.ACTIVE, Subscription.Status.CANCELED, Subscription.Status.EXPIRED},
-            Subscription.Status.CANCELED: set(),
+            Subscription.Status.SUSPENDED: {Subscription.Status.ACTIVE, Subscription.Status.CANCELED, Subscription.Status.EXPIRED, Subscription.Status.ARCHIVED},
+            Subscription.Status.CANCELED: {Subscription.Status.ARCHIVED},
             Subscription.Status.EXPIRED: {Subscription.Status.CANCELED, Subscription.Status.ARCHIVED},
         }
         target = request.data.get("status")
@@ -214,7 +270,8 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
     def billing_summary(self, request):
         now = timezone.now()
         soon_cutoff = now + timedelta(days=15)
-        qs = Subscription.objects.all()
+        qs = Subscription.objects.exclude(status=Subscription.Status.ARCHIVED)
+        archived_count = Subscription.objects.filter(status=Subscription.Status.ARCHIVED).count()
         active_subs = qs.filter(status=Subscription.Status.ACTIVE)
         mrr = Decimal("0.00")
         cycle_divisors = {
@@ -226,7 +283,9 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
         for sub in active_subs.only("price_snapshot", "billing_cycle"):
             divisor = cycle_divisors.get(sub.billing_cycle, Decimal("1"))
             mrr += (sub.price_snapshot or Decimal("0.00")) / divisor
-        pending_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.PENDING)
+        pending_payments = SubscriptionPayment.objects.filter(
+            status=SubscriptionPayment.Status.PENDING
+        ).exclude(subscription__status=Subscription.Status.ARCHIVED)
         confirmed_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.CONFIRMED)
         einvoice_confirmed_amount = (
             confirmed_payments.filter(subscription__requires_electronic_invoice=True).aggregate(total=Sum("amount"))["total"]
@@ -238,6 +297,7 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
         )
         return Response({
             "total_subscriptions": qs.count(),
+            "archived_count": archived_count,
             "active_count": active_subs.count(),
             "pending_count": qs.filter(status=Subscription.Status.PENDING).count(),
             "past_due_count": qs.filter(status=Subscription.Status.PAST_DUE).count(),
@@ -320,7 +380,8 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
     def billing_summary(self, request):
         now = timezone.now()
         soon_cutoff = now + timedelta(days=15)
-        qs = Subscription.objects.all()
+        qs = Subscription.objects.exclude(status=Subscription.Status.ARCHIVED)
+        archived_count = Subscription.objects.filter(status=Subscription.Status.ARCHIVED).count()
         active_subs = qs.filter(status=Subscription.Status.ACTIVE)
         mrr = Decimal("0.00")
         cycle_divisors = {
@@ -332,7 +393,9 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
         for sub in active_subs.only("price_snapshot", "billing_cycle"):
             divisor = cycle_divisors.get(sub.billing_cycle, Decimal("1"))
             mrr += (sub.price_snapshot or Decimal("0.00")) / divisor
-        pending_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.PENDING)
+        pending_payments = SubscriptionPayment.objects.filter(
+            status=SubscriptionPayment.Status.PENDING
+        ).exclude(subscription__status=Subscription.Status.ARCHIVED)
         confirmed_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.CONFIRMED)
         einvoice_confirmed_amount = (
             confirmed_payments.filter(subscription__requires_electronic_invoice=True).aggregate(total=Sum("amount"))["total"]
@@ -344,6 +407,7 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
         )
         return Response({
             "total_subscriptions": qs.count(),
+            "archived_count": archived_count,
             "active_count": active_subs.count(),
             "pending_count": qs.filter(status=Subscription.Status.PENDING).count(),
             "past_due_count": qs.filter(status=Subscription.Status.PAST_DUE).count(),
@@ -740,7 +804,8 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
     def billing_summary(self, request):
         now = timezone.now()
         soon_cutoff = now + timedelta(days=15)
-        qs = Subscription.objects.all()
+        qs = Subscription.objects.exclude(status=Subscription.Status.ARCHIVED)
+        archived_count = Subscription.objects.filter(status=Subscription.Status.ARCHIVED).count()
         active_subs = qs.filter(status=Subscription.Status.ACTIVE)
         mrr = Decimal("0.00")
         cycle_divisors = {
@@ -752,7 +817,9 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
         for sub in active_subs.only("price_snapshot", "billing_cycle"):
             divisor = cycle_divisors.get(sub.billing_cycle, Decimal("1"))
             mrr += (sub.price_snapshot or Decimal("0.00")) / divisor
-        pending_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.PENDING)
+        pending_payments = SubscriptionPayment.objects.filter(
+            status=SubscriptionPayment.Status.PENDING
+        ).exclude(subscription__status=Subscription.Status.ARCHIVED)
         confirmed_payments = SubscriptionPayment.objects.filter(status=SubscriptionPayment.Status.CONFIRMED)
         einvoice_confirmed_amount = (
             confirmed_payments.filter(subscription__requires_electronic_invoice=True).aggregate(total=Sum("amount"))["total"]
@@ -764,6 +831,7 @@ class SubscriptionViewSet(viewsets.ModelViewSet):
         )
         return Response({
             "total_subscriptions": qs.count(),
+            "archived_count": archived_count,
             "active_count": active_subs.count(),
             "pending_count": qs.filter(status=Subscription.Status.PENDING).count(),
             "past_due_count": qs.filter(status=Subscription.Status.PAST_DUE).count(),

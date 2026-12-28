@@ -773,3 +773,93 @@ class SubscriptionElectronicInvoicingTests(TestCase):
         self.assertEqual(
             SalesInvoice.objects.filter(customer_snapshot__subscription_id=sub_no_fe.pk).count(), 0
         )
+
+    def test_delete_subscription_with_usage_and_payments_archives_without_hard_delete(self):
+        from apps.audit.models import AuditLog
+        from apps.billing.models import DocumentUsageRecord, SubscriptionModuleBalance
+
+        self.client.force_authenticate(self.admin)
+        now = timezone.now()
+        sub = Subscription.objects.create(
+            tenant=self.tenant_fe,
+            plan=self.plan,
+            status=Subscription.Status.SUSPENDED,
+            billing_cycle=Subscription.BillingCycle.MONTHLY,
+            current_period_start=now - timedelta(days=5),
+            current_period_end=now + timedelta(days=25),
+            price_snapshot=Decimal("50000.00"),
+            auto_renew=True,
+            whatsapp_reminders_enabled=True,
+        )
+        balance = SubscriptionModuleBalance.objects.create(
+            subscription=sub,
+            tenant=self.tenant_fe,
+            company_nit_snapshot=self.tenant_fe.nit,
+            module=SubscriptionModuleBalance.Module.INVOICING,
+            quota=100,
+            committed_documents=100,
+            consumed_documents=1,
+            period_starts_at=sub.current_period_start,
+            period_ends_at=sub.current_period_end,
+            status=SubscriptionModuleBalance.Status.ACTIVE,
+        )
+        usage = DocumentUsageRecord.objects.create(
+            balance=balance,
+            tenant=self.tenant_fe,
+            company_nit_snapshot=self.tenant_fe.nit,
+            document_type="invoice",
+            operation_identifier=f"archive-test-op-{sub.pk}",
+            status=DocumentUsageRecord.Status.SUCCEEDED,
+            quantity=1,
+        )
+        payment = SubscriptionPayment.objects.create(
+            subscription=sub,
+            period_start=sub.current_period_start,
+            period_end=sub.current_period_end,
+            payment_kind="initial",
+            plan_name_snapshot=self.plan.name,
+            amount=Decimal("50000.00"),
+            currency="COP",
+            payment_method="manual",
+            status=SubscriptionPayment.Status.CONFIRMED,
+            provider="manual",
+            provider_reference="REF-ARCH-1",
+            externally_verified_at=now,
+            external_evidence={"source": "manual"},
+            paid_at=now,
+        )
+
+        # Even with fiscal usage + confirmed payment, DELETE archives safely instead of returning 409.
+        res = self.client.delete(f"/api/subscriptions/{sub.pk}/")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["status"], Subscription.Status.ARCHIVED)
+
+        sub.refresh_from_db()
+        balance.refresh_from_db()
+        self.assertEqual(sub.status, Subscription.Status.ARCHIVED)
+        self.assertFalse(sub.auto_renew)
+        self.assertFalse(sub.whatsapp_reminders_enabled)
+        self.assertEqual(balance.status, SubscriptionModuleBalance.Status.CANCELED)
+        self.assertTrue(DocumentUsageRecord.objects.filter(pk=usage.pk).exists())
+        self.assertTrue(SubscriptionPayment.objects.filter(pk=payment.pk).exists())
+        self.assertTrue(
+            SubscriptionHistory.objects.filter(subscription=sub, action="archived", to_status=Subscription.Status.ARCHIVED).exists()
+        )
+        self.assertTrue(
+            AuditLog.objects.filter(action="suscripcion_archivada", entity="Subscription", entity_id=sub.pk).exists()
+        )
+
+        # Hidden by default, visible when filtering status=archived.
+        default_list = self.client.get("/api/subscriptions/")
+        self.assertEqual(default_list.status_code, 200)
+        self.assertNotIn(sub.pk, [row["id"] for row in default_list.data["results"]])
+
+        archived_list = self.client.get("/api/subscriptions/?status=archived")
+        self.assertEqual(archived_list.status_code, 200)
+        self.assertIn(sub.pk, [row["id"] for row in archived_list.data["results"]])
+
+        summary = self.client.get("/api/subscriptions/billing-summary/")
+        self.assertEqual(summary.status_code, 200)
+        self.assertEqual(summary.data["total_subscriptions"], 0)
+        self.assertEqual(summary.data["archived_count"], 1)
+        self.assertEqual(Decimal(summary.data["confirmed_payments_amount"]), Decimal("50000.00"))

@@ -970,6 +970,39 @@ class CompanyApplicationService:
         )
 
     def archive_company(self, company):
+        if company.tenant_id:
+            from apps.subscriptions.models import Subscription
+
+            other_active_companies = Company.objects.filter(
+                tenant_id=company.tenant_id,
+                archived_at__isnull=True,
+            ).exclude(pk=company.pk).exists()
+            if not other_active_companies:
+                blocking_sub = (
+                    Subscription.objects.filter(tenant_id=company.tenant_id)
+                    .exclude(
+                        status__in=[
+                            Subscription.Status.ARCHIVED,
+                            Subscription.Status.CANCELED,
+                            Subscription.Status.EXPIRED,
+                            Subscription.Status.INACTIVE,
+                        ]
+                    )
+                    .order_by("-created_at")
+                    .first()
+                )
+                if blocking_sub:
+                    status_label = {
+                        Subscription.Status.ACTIVE: "activa",
+                        Subscription.Status.TRIALING: "en prueba",
+                        Subscription.Status.PAST_DUE: "en mora",
+                        Subscription.Status.PENDING: "pendiente",
+                        Subscription.Status.SUSPENDED: "suspendida",
+                    }.get(blocking_sub.status, blocking_sub.status)
+                    raise CompanyValidationError(
+                        f"No puedes desactivar y archivar este cliente porque tiene la suscripción #{blocking_sub.pk} ({status_label}). Primero desactiva y archiva la suscripción en Suscripciones y Cobros."
+                    )
+
         link = company.provider_links.filter(provider=CompanyProviderLink.PROVIDER_MATIAS, environment=self.connection.environment).first()
         if link and not link.matias_client_uuid and link.provider_status in (
             CompanyProviderLink.STATUS_PENDING_CREATION,

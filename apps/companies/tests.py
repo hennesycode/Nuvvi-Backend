@@ -326,6 +326,52 @@ class MatiasCompanySyncTests(TestCase):
         self.assertEqual(link.provider_status, CompanyProviderLink.STATUS_REMOTE_DISABLED)
         disable_mock.assert_called_once_with(client_uuid="client-uuid")
 
+    @patch("apps.companies.services.write_audit_log")
+    @patch.object(MatiasCompanyClient, "disable_company")
+    def test_delete_blocked_when_tenant_has_active_or_suspended_subscription(self, disable_mock, _audit_mock):
+        from datetime import timedelta
+        from decimal import Decimal
+        from django.utils import timezone
+        from apps.plans.models import Plan
+        from apps.subscriptions.models import Subscription
+        from apps.tenants.models import Tenant
+        from .services import CompanyValidationError
+
+        tenant = Tenant.objects.create(name="Empresa con Suscripción", nit="900888777", email="sub@example.test")
+        plan = Plan.objects.create(
+            code="plan-archive-guard",
+            name="Plan Guard",
+            plan_type=Plan.PlanType.BILLING,
+            monthly_price=Decimal("40000.00"),
+            is_active=True,
+        )
+        company = Company.objects.create(
+            tenant=tenant, environment="sandbox", legal_name="Empresa con Suscripción", nit="900888777",
+            email="sub@example.test", owner_first_name="Ana", owner_last_name="Test",
+            country_id="1", city_id="1", address="Calle 1", mobile="+573001234567",
+        )
+        now = timezone.now()
+        sub = Subscription.objects.create(
+            tenant=tenant,
+            plan=plan,
+            status=Subscription.Status.ACTIVE,
+            billing_cycle=Subscription.BillingCycle.MONTHLY,
+            current_period_start=now,
+            current_period_end=now + timedelta(days=30),
+        )
+
+        with self.assertRaises(CompanyValidationError) as ctx:
+            self.service.archive_company(company)
+        self.assertIn(f"#{sub.pk}", str(ctx.exception))
+        disable_mock.assert_not_called()
+
+        sub.status = Subscription.Status.ARCHIVED
+        sub.save(update_fields=["status"])
+        company_result = self.service.archive_company(company)
+        company_result.refresh_from_db()
+        self.assertEqual(company_result.local_status, Company.LOCAL_ARCHIVED)
+        self.assertIsNotNone(company_result.archived_at)
+
     @patch.object(MatiasCompanyClient, "disable_company")
     def test_delete_does_not_archive_when_provider_rejects_disable(self, disable_mock):
         company = Company.objects.create(
