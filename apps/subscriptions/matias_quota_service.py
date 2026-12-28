@@ -550,9 +550,15 @@ def sync_subscription_counters_from_balance(company: Company) -> None:
 
 def get_subscription_consumption_breakdown(subscription: Subscription) -> dict:
     """Desglose transparente de dónde provienen los documentos consumidos por módulo y ubicación."""
+    from django.db.models import OuterRef, Subquery
     from apps.invoicing.models import ElectronicNote, SalesInvoice
     from apps.pos.models import PosReturn, PosSale
-    from apps.support_documents.models import SupportAdjustmentNote, SupportDocument
+    from apps.support_documents.models import (
+        SupportAdjustmentNote,
+        SupportAdjustmentNoteEmissionAttempt,
+        SupportDocument,
+        SupportDocumentEmissionAttempt,
+    )
 
     companies = list(Company.objects.filter(tenant_id=subscription.tenant_id, archived_at__isnull=True))
     company_ids = [c.id for c in companies]
@@ -567,18 +573,38 @@ def get_subscription_consumption_breakdown(subscription: Subscription) -> dict:
     pos_ret_count = PosReturn.objects.filter(
         company_id__in=company_ids, electronic_note__isnull=True, fiscal_status=PosSale.FISCAL_ACCEPTED
     ).count()
-    ds_count = SupportDocument.objects.filter(
-        company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED, simulated=False
-    ).count()
-    na_count = SupportAdjustmentNote.objects.filter(
-        company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED, simulated=False
-    ).count()
-    ds_simulated_count = SupportDocument.objects.filter(
-        company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED, simulated=True
-    ).count()
-    na_simulated_count = SupportAdjustmentNote.objects.filter(
-        company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED, simulated=True
-    ).count()
+    last_ds_accepted_simulated = (
+        SupportDocumentEmissionAttempt.objects.filter(
+            document_id=OuterRef("pk"),
+            status="accepted",
+        )
+        .order_by("-attempt_number", "-created_at")
+        .values("simulated")[:1]
+    )
+    last_na_accepted_simulated = (
+        SupportAdjustmentNoteEmissionAttempt.objects.filter(
+            note_id=OuterRef("pk"),
+            status="accepted",
+        )
+        .order_by("-attempt_number", "-created_at")
+        .values("simulated")[:1]
+    )
+    ds_validated_qs = SupportDocument.objects.filter(
+        company_id__in=company_ids,
+        status=SupportDocument.STATUS_VALIDATED,
+    ).annotate(latest_accepted_simulated=Subquery(last_ds_accepted_simulated))
+    na_validated_qs = SupportAdjustmentNote.objects.filter(
+        company_id__in=company_ids,
+        status=SupportDocument.STATUS_VALIDATED,
+    ).annotate(latest_accepted_simulated=Subquery(last_na_accepted_simulated))
+
+    # Clasificación estricta por último intento aceptado (Subquery sin duplicados;
+    # un documento sin intento aceptado no se asume emitido realmente).
+    ds_real_qs = ds_validated_qs.filter(latest_accepted_simulated=False)
+    ds_count = ds_real_qs.count()
+    ds_simulated_count = ds_validated_qs.filter(latest_accepted_simulated=True).count()
+    na_count = na_validated_qs.filter(latest_accepted_simulated=False).count()
+    na_simulated_count = na_validated_qs.filter(latest_accepted_simulated=True).count()
 
     by_module = [
         {"module": "Facturas electrónicas (FEV)", "count": fev_count},
@@ -613,7 +639,7 @@ def get_subscription_consumption_breakdown(subscription: Subscription) -> dict:
         entry["total"] += float(row["total"] or 0)
 
     for row in (
-        SupportDocument.objects.filter(company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED, simulated=False)
+        ds_real_qs
         .values("company__legal_name")
         .annotate(count=Count("id"), total=Sum("total_fiscal"))
     ):

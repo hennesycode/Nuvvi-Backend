@@ -863,3 +863,120 @@ class SubscriptionElectronicInvoicingTests(TestCase):
         self.assertEqual(summary.data["total_subscriptions"], 0)
         self.assertEqual(summary.data["archived_count"], 1)
         self.assertEqual(Decimal(summary.data["confirmed_payments_amount"]), Decimal("50000.00"))
+
+    def test_portal_context_classifies_support_documents_by_latest_accepted_attempt(self):
+        from datetime import date
+        from apps.companies.models import Company
+        from apps.contacts.models import CommercialContact
+        from apps.suppliers.models import SupplierProfile
+        from apps.support_documents.models import (
+            SupportAdjustmentNote,
+            SupportAdjustmentNoteEmissionAttempt,
+            SupportDocument,
+            SupportDocumentEmissionAttempt,
+        )
+        from apps.tenants.models import TenantUser
+
+        owner = User.objects.create_user(
+            email="portal-ds-test@example.com",
+            password="StrongPassword123!",
+            full_name="Portal Owner",
+            admin_role=User.ROLE_COMPANY,
+        )
+        tenant = Tenant.objects.create(name="Portal DS Tenant", status=Tenant.Status.ACTIVE)
+        TenantUser.objects.create(tenant=tenant, user=owner, role=TenantUser.Role.OWNER, is_active=True)
+        company = Company.objects.create(
+            tenant=tenant,
+            owner_user=owner,
+            environment="sandbox",
+            legal_name="Empresa Portal DS SAS",
+            nit="900333444",
+            email="portal-ds@example.com",
+            owner_first_name="Portal",
+            owner_last_name="Owner",
+            country_id="45",
+            city_id="149",
+            address="Calle 1 # 2-3",
+            mobile="3001112233",
+            local_status=Company.LOCAL_ACTIVE,
+        )
+        sub = self.make_subscription(tenant=tenant, status=Subscription.Status.ACTIVE)
+        sub.matias_assigned_documents = 50
+        sub.matias_consumed_documents = 2
+        sub.matias_sync_status = "not_synced"
+        sub.save(update_fields=["matias_assigned_documents", "matias_consumed_documents", "matias_sync_status"])
+
+        contact = CommercialContact.objects.create(
+            tenant=tenant,
+            contact_type=CommercialContact.TYPE_SUPPLIER,
+            identity_document_id="7",
+            company_name="Proveedor Test",
+            dni="1063279307",
+            email="prov@example.com",
+        )
+        supplier = SupplierProfile.objects.create(company=company, environment="sandbox", contact=contact)
+
+        # 1. Real DS with repeated attempts (1 rejected, 2 accepted) -> counts as 1 real, NO duplication
+        ds_real = SupportDocument.objects.create(
+            company=company,
+            environment="sandbox",
+            supplier=supplier,
+            operation_date=date.today(),
+            status=SupportDocument.STATUS_VALIDATED,
+            total_fiscal=Decimal("15000.00"),
+        )
+        SupportDocumentEmissionAttempt.objects.create(document=ds_real, attempt_number=1, status="rejected", simulated=False)
+        SupportDocumentEmissionAttempt.objects.create(document=ds_real, attempt_number=2, status="accepted", simulated=False)
+
+        # 2. Simulated DS -> excluded from real, counted in simulated_excluded_total
+        ds_sim = SupportDocument.objects.create(
+            company=company,
+            environment="sandbox",
+            supplier=supplier,
+            operation_date=date.today(),
+            status=SupportDocument.STATUS_VALIDATED,
+            total_fiscal=Decimal("12000.00"),
+        )
+        SupportDocumentEmissionAttempt.objects.create(document=ds_sim, attempt_number=1, status="accepted", simulated=True)
+
+        # 3. Validated DS with NO attempts -> NOT assumed real
+        SupportDocument.objects.create(
+            company=company,
+            environment="sandbox",
+            supplier=supplier,
+            operation_date=date.today(),
+            status=SupportDocument.STATUS_VALIDATED,
+            total_fiscal=Decimal("9000.00"),
+        )
+
+        # 4. Real NAS (1 accepted simulated=False) + Simulated NAS (1 accepted simulated=True)
+        na_real = SupportAdjustmentNote.objects.create(
+            company=company,
+            environment="sandbox",
+            source_document=ds_real,
+            discrepancy_description="Ajuste real",
+            status=SupportDocument.STATUS_VALIDATED,
+            total_fiscal=Decimal("15000.00"),
+        )
+        SupportAdjustmentNoteEmissionAttempt.objects.create(note=na_real, attempt_number=1, status="accepted", simulated=False)
+
+        na_sim = SupportAdjustmentNote.objects.create(
+            company=company,
+            environment="sandbox",
+            source_document=ds_sim,
+            discrepancy_description="Ajuste simulado",
+            status=SupportDocument.STATUS_VALIDATED,
+            total_fiscal=Decimal("12000.00"),
+        )
+        SupportAdjustmentNoteEmissionAttempt.objects.create(note=na_sim, attempt_number=1, status="accepted", simulated=True)
+
+        portal_client = APIClient()
+        portal_client.force_authenticate(owner)
+        res = portal_client.get("/api/auth/portal-context/")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["active_company"]["id"], str(company.id))
+        breakdown = res.data["subscription"]["quota"]["breakdown"]
+        self.assertEqual(breakdown["ds_nas_total"], 2)
+        self.assertEqual(breakdown["nuvvi_validated_total"], 2)
+        self.assertEqual(breakdown["simulated_excluded_total"], 2)
+        self.assertTrue(breakdown["reconciled"])
