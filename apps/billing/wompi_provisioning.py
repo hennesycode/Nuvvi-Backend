@@ -763,8 +763,11 @@ def _send_plan_activated_email(
     )
     cert_html_row = (
         f"""<tr>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Certificado digital anual<br/><span style="font-size:11px;color:#6C8398;">Vigente hasta {cert_valid_until_label}</span></td>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;font-weight:700;color:{'#102F4B' if cert_cents > 0 else '#178C68'};">{escape(cert_label)}{' COP' if cert_cents > 0 else ''}</td>
+                  <td style="padding:11px 0;border-bottom:1px solid #E6F1FA;vertical-align:top;color:#526E85;font-size:13px;line-height:1.45;">
+                    Certificado digital anual
+                    <div style="font-size:11px;color:#7890A5;margin-top:2px;">Vigente hasta {cert_valid_until_label}</div>
+                  </td>
+                  <td style="padding:11px 0 11px 12px;border-bottom:1px solid #E6F1FA;vertical-align:top;text-align:right;white-space:nowrap;font-weight:700;font-size:13px;color:{'#102F4B' if cert_cents > 0 else '#178C68'};">{escape(cert_label)}{' COP' if cert_cents > 0 else ''}</td>
                 </tr>"""
         if cert_label
         else ""
@@ -777,21 +780,22 @@ def _send_plan_activated_email(
     if temp_password:
         temp_pwd_text = f"- Contraseña temporal: {temp_password}\n"
         temp_pwd_html = (
-            f'<p style="margin:0 0 8px;font-size:14px;color:#102F4B;">'
-            f'<strong>Contraseña temporal:</strong> '
-            f'<code style="background:#ffffff;border:1px solid #BFDDFB;border-radius:8px;padding:3px 8px;font-size:14px;font-weight:700;color:#246FC1;">{escape(temp_password)}</code>'
-            f"</p>"
+            f"""<tr>
+                      <td style="padding:9px 0;border-bottom:1px solid #D9ECFA;color:#526E85;font-size:13px;vertical-align:middle;">Contraseña temporal</td>
+                      <td style="padding:9px 0 9px 10px;border-bottom:1px solid #D9ECFA;text-align:right;vertical-align:middle;">
+                        <span style="display:inline-block;background-color:#FFFFFF;border:1px solid #BFDDFB;border-radius:8px;padding:4px 10px;font-family:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace;font-size:14px;font-weight:700;letter-spacing:.03em;color:#1D5FA8;">{escape(temp_password)}</span>
+                      </td>
+                    </tr>"""
         )
         access_note = (
-            "Al iniciar sesión por primera vez con esta contraseña temporal, Nuvvi te pedirá "
-            "crear tu contraseña personal y luego iniciar sesión nuevamente. "
+            "Al ingresar por primera vez, Nuvvi te pedirá crear tu contraseña personal y volver a iniciar sesión. "
             "Tu usuario siempre será tu número de documento."
         )
     else:
         temp_pwd_text = ""
         temp_pwd_html = ""
         access_note = (
-            "Tu cuenta ya existe en Nuvvi. Puedes ingresar inmediatamente con tu usuario (número de documento) y tu contraseña actual."
+            "Tu cuenta ya estaba activa en Nuvvi. Puedes ingresar directamente con tu usuario (número de documento) y tu contraseña actual."
         )
 
     include_einvoice_notice = subscription is None or bool(subscription.requires_electronic_invoice)
@@ -802,14 +806,20 @@ def _send_plan_activated_email(
         else "\n"
     )
     einvoice_html = (
-        f"""<div style="background:#EBFBF5;border:1px solid #A7E6D1;border-radius:14px;padding:14px 16px;margin:0 0 18px;">
-              <p style="margin:0;font-size:13px;color:#145943;"><strong>Factura electrónica DIAN:</strong> Tu factura del pago se enviará directamente a <strong>{escape(billing_email)}</strong>.</p>
-            </div>"""
+        f"""<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 22px;background-color:#ECFDF5;border:1px solid #A7F3D0;border-radius:14px;">
+              <tr>
+                <td style="padding:14px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;font-size:13px;line-height:1.5;color:#065F46;">
+                  <strong style="color:#047857;">Factura electrónica DIAN:</strong>
+                  Enviaremos tu factura del pago directamente a <strong style="color:#064E3B;">{escape(billing_email)}</strong>.
+                </td>
+              </tr>
+            </table>"""
         if include_einvoice_notice
         else ""
     )
 
     subject = f"¡Gracias por suscribirte a Nuvvi! Tu cuenta {order.offer_name} está activa"
+    preheader = f"Pago confirmado por {paid_label} COP. Tu plan {order.offer_name} ({cycle_label}) ya está activo."
     text_message = (
         f"Hola {user.full_name},\n\n"
         f"¡Gracias por suscribirte a Nuvvi! Confirmamos tu pago y ya activamos tu cuenta y tu plan {order.offer_name} ({cycle_label}).\n\n"
@@ -830,84 +840,164 @@ def _send_plan_activated_email(
         f"- {cta_label}: {cta_url}"
         f"{einvoice_text}"
     )
-    html_message = f"""
-    <div style="margin:0;padding:0;background:#F4F9FF;font-family:Arial,Helvetica,sans-serif;color:#102F4B;">
-      <div style="max-width:650px;margin:0 auto;padding:32px 16px;">
-        <div style="background:#ffffff;border:1px solid #D9ECFA;border-radius:28px;overflow:hidden;box-shadow:0 20px 50px rgba(36,111,193,.15);">
-          <div style="background:linear-gradient(135deg,#0C1E33,#1D5FA8,#246FC1);padding:34px 30px;text-align:center;color:#fff;">
-            <img src="{base_url}/logo-favicon-nuvvi.png" alt="Nuvvi" style="width:66px;height:66px;object-fit:contain;margin-bottom:12px;" />
-            <div style="display:inline-block;background:rgba(23,140,104,.28);border:1px solid rgba(167,230,209,.55);color:#D8F5EB;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:5px 14px;border-radius:999px;margin-bottom:10px;">Pago confirmado · Cuenta activa</div>
-            <h1 style="margin:0;font-size:25px;letter-spacing:-.01em;">¡Gracias por suscribirte a Nuvvi!</h1>
-            <p style="margin:8px 0 0;color:#D9ECFA;font-size:14px;">{escape(order.offer_name)} · Facturación {cycle_label}</p>
-          </div>
+    html_message = f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+  <meta name="x-apple-disable-message-reformatting" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="supported-color-schemes" content="light dark" />
+  <title>{escape(subject)}</title>
+  <style>
+    :root {{ color-scheme: light dark; supported-color-schemes: light dark; }}
+    @media only screen and (max-width: 600px) {{
+      .nv-container {{ padding: 16px 10px !important; }}
+      .nv-pad {{ padding: 24px 18px !important; }}
+      .nv-title {{ font-size: 22px !important; line-height: 1.25 !important; }}
+      .nv-total {{ font-size: 26px !important; }}
+    }}
+  </style>
+</head>
+<body style="margin:0;padding:0;background-color:#F2F6FB;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased;color:#102F4B;">
+  <!-- Preheader oculto para vista previa limpia en Gmail/Apple Mail -->
+  <div style="display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all;font-size:1px;line-height:1px;color:#F2F6FB;">
+    {escape(preheader)}&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;
+  </div>
 
-          <div style="padding:30px;">
-            <p style="font-size:16px;margin:0 0 10px;">Hola <strong>{escape(user.full_name)}</strong>,</p>
-            <p style="font-size:14px;line-height:1.65;color:#39566F;margin:0 0 22px;">
-              ¡Qué alegría tenerte con nosotros! Confirmamos tu pago correctamente, creamos tu cuenta de cliente, activamos tu suscripción y ya puedes ingresar a tu panel de Nuvvi.
-            </p>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#F2F6FB;">
+    <tr>
+      <td align="center" class="nv-container" style="padding:32px 16px;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;background-color:#FFFFFF;border:1px solid #DCE8F5;border-radius:22px;overflow:hidden;box-shadow:0 12px 36px rgba(16,47,75,0.08);">
+          <!-- Barra superior de marca (segura en modo claro y oscuro) -->
+          <tr>
+            <td style="height:5px;background-color:#246FC1;font-size:0;line-height:0;">&nbsp;</td>
+          </tr>
 
-            <div style="background:#F8FCFF;border:1px solid #D9ECFA;border-radius:18px;padding:20px;margin:0 0 18px;">
-              <p style="margin:0 0 12px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#246FC1;">Detalle de tu pago y suscripción</p>
-              <table style="width:100%;border-collapse:collapse;font-size:13px;color:#39566F;">
+          <!-- Cabecera limpia de alto contraste (evita inversión oscura sobre gradiente en Gmail iOS) -->
+          <tr>
+            <td class="nv-pad" style="padding:30px 32px 20px;text-align:center;background-color:#FFFFFF;border-bottom:1px solid #EEF4FA;">
+              <img src="{base_url}/logo-favicon-nuvvi.png" alt="Nuvvi" width="54" height="54" style="display:block;margin:0 auto 12px;width:54px;height:54px;object-fit:contain;border:0;" />
+              <div style="display:inline-block;background-color:#E6F7F0;border:1px solid #A7E6D1;color:#0F7655;font-size:11px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;padding:5px 12px;border-radius:999px;margin-bottom:12px;">
+                &#10003;&nbsp; Pago confirmado &middot; Cuenta activa
+              </div>
+              <h1 class="nv-title" style="margin:0;font-size:24px;line-height:1.25;font-weight:800;letter-spacing:-0.02em;color:#102F4B;">
+                &iexcl;Gracias por suscribirte a Nuvvi!
+              </h1>
+              <p style="margin:8px 0 0;font-size:14px;line-height:1.45;color:#526E85;">
+                {escape(order.offer_name)} &middot; Facturaci&oacute;n {cycle_label}
+              </p>
+            </td>
+          </tr>
+
+          <!-- Cuerpo principal -->
+          <tr>
+            <td class="nv-pad" style="padding:26px 32px 30px;background-color:#FFFFFF;">
+              <p style="margin:0 0 8px;font-size:15px;line-height:1.5;color:#102F4B;">
+                Hola <strong>{escape(user.full_name)}</strong>,
+              </p>
+              <p style="margin:0 0 22px;font-size:14px;line-height:1.65;color:#526E85;">
+                Confirmamos tu pago correctamente. Tu cuenta empresarial y tu suscripci&oacute;n ya est&aacute;n activas y listas para usar.
+              </p>
+
+              <!-- Resumen destacado del pago -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 22px;background-color:#F8FBFF;border:1px solid #DCE8F5;border-radius:16px;">
                 <tr>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Plan / Combo</td>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;font-weight:700;color:#102F4B;">{escape(order.offer_name)} ({cycle_label})</td>
+                  <td style="padding:18px 20px;">
+                    <p style="margin:0 0 4px;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#6C8398;">Total pagado hoy</p>
+                    <p class="nv-total" style="margin:0;font-size:28px;line-height:1.15;font-weight:800;letter-spacing:-0.02em;color:#246FC1;">{escape(paid_label)} <span style="font-size:14px;font-weight:700;color:#526E85;">COP</span></p>
+                    <p style="margin:6px 0 0;font-size:12px;color:#526E85;">
+                      Estado: <strong style="color:#0F7655;">Pagado y activo</strong> &middot; Pr&oacute;ximo cobro: <strong style="color:#102F4B;">{next_payment_label}</strong>
+                    </p>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- Detalle estructurado -->
+              <p style="margin:0 0 6px;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#246FC1;">Detalle de tu pago y suscripci&oacute;n</p>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 22px;border-collapse:collapse;">
+                <tr>
+                  <td style="padding:11px 0;border-bottom:1px solid #E6F1FA;vertical-align:top;color:#526E85;font-size:13px;">Plan / Combo</td>
+                  <td style="padding:11px 0 11px 12px;border-bottom:1px solid #E6F1FA;vertical-align:top;text-align:right;font-weight:700;font-size:13px;color:#102F4B;">{escape(order.offer_name)} ({cycle_label})</td>
                 </tr>
                 <tr>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Estado</td>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;font-weight:700;color:#178C68;">Pagado y activo</td>
+                  <td style="padding:11px 0;border-bottom:1px solid #E6F1FA;vertical-align:top;color:#526E85;font-size:13px;">Capacidad incluida</td>
+                  <td style="padding:11px 0 11px 12px;border-bottom:1px solid #E6F1FA;vertical-align:top;text-align:right;font-weight:700;font-size:13px;color:#102F4B;">{escape(docs_label)}</td>
                 </tr>
                 <tr>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Capacidad incluida</td>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;font-weight:700;color:#102F4B;">{escape(docs_label)}</td>
-                </tr>
-                <tr>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Suscripción ({cycle_label})</td>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;font-weight:700;color:#102F4B;">{escape(plan_label)} COP</td>
+                  <td style="padding:11px 0;border-bottom:1px solid #E6F1FA;vertical-align:top;color:#526E85;font-size:13px;">Suscripci&oacute;n ({cycle_label})</td>
+                  <td style="padding:11px 0 11px 12px;border-bottom:1px solid #E6F1FA;vertical-align:top;text-align:right;white-space:nowrap;font-weight:700;font-size:13px;color:#102F4B;">{escape(plan_label)} COP</td>
                 </tr>
                 {cert_html_row}
                 <tr>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Total pagado hoy</td>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;font-weight:800;color:#246FC1;">{escape(paid_label)} COP</td>
+                  <td style="padding:11px 0;border-bottom:1px solid #E6F1FA;vertical-align:top;color:#526E85;font-size:13px;">Referencia</td>
+                  <td style="padding:11px 0 11px 12px;border-bottom:1px solid #E6F1FA;vertical-align:top;text-align:right;">
+                    <span style="display:inline-block;background-color:#F2F6FB;border-radius:6px;padding:2px 7px;font-family:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace;font-size:12px;font-weight:600;color:#102F4B;">{escape(order.reference)}</span>
+                  </td>
                 </tr>
                 <tr>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Referencia</td>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;font-family:monospace;color:#102F4B;">{escape(order.reference)}</td>
+                  <td style="padding:11px 0;border-bottom:1px solid #E6F1FA;vertical-align:top;color:#526E85;font-size:13px;">Activaci&oacute;n</td>
+                  <td style="padding:11px 0 11px 12px;border-bottom:1px solid #E6F1FA;vertical-align:top;text-align:right;font-size:13px;color:#102F4B;">{paid_at_label}</td>
                 </tr>
                 <tr>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Fecha de activación</td>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;color:#102F4B;">{paid_at_label}</td>
-                </tr>
-                <tr>
-                  <td style="padding:8px 0 0;font-weight:700;color:#102F4B;">Próximo cobro ({cycle_label})</td>
-                  <td style="padding:8px 0 0;text-align:right;font-weight:800;color:#246FC1;font-size:14px;">{next_payment_label} · {escape(plan_label)} COP</td>
+                  <td style="padding:11px 0 0;vertical-align:top;font-weight:700;color:#102F4B;font-size:13px;">Pr&oacute;ximo cobro ({cycle_label})</td>
+                  <td style="padding:11px 0 0 12px;vertical-align:top;text-align:right;white-space:nowrap;font-weight:800;font-size:13px;color:#246FC1;">{next_payment_label} &middot; {escape(plan_label)} COP</td>
                 </tr>
               </table>
-            </div>
 
-            <div style="background:#EDF8FF;border:1px solid #BFDDFB;border-radius:18px;padding:18px;margin:0 0 18px;">
-              <p style="margin:0 0 8px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#246FC1;">Tus datos de acceso</p>
-              <p style="margin:0 0 6px;font-size:14px;color:#102F4B;"><strong>Usuario:</strong> {escape(username)}</p>
-              {temp_pwd_html}
-              <p style="margin:0 0 8px;font-size:14px;color:#102F4B;"><strong>Correo:</strong> {escape(user.email)}</p>
-              <p style="margin:0;font-size:12px;line-height:1.55;color:#39566F;">{escape(access_note)}</p>
-            </div>
+              <!-- Tarjeta de datos de acceso -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 24px;background-color:#F0F7FF;border:1px solid #C6E0FA;border-radius:16px;">
+                <tr>
+                  <td style="padding:18px 20px;">
+                    <p style="margin:0 0 8px;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#1D5FA8;">Tus datos de acceso</p>
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                      <tr>
+                        <td style="padding:8px 0;border-bottom:1px solid #D9ECFA;color:#526E85;font-size:13px;">Usuario (documento)</td>
+                        <td style="padding:8px 0 8px 10px;border-bottom:1px solid #D9ECFA;text-align:right;font-weight:700;font-size:14px;color:#102F4B;">{escape(username)}</td>
+                      </tr>
+                      {temp_pwd_html}
+                      <tr>
+                        <td style="padding:8px 0 0;color:#526E85;font-size:13px;">Correo</td>
+                        <td style="padding:8px 0 0 10px;text-align:right;font-size:13px;font-weight:600;color:#102F4B;word-break:break-all;">{escape(user.email)}</td>
+                      </tr>
+                    </table>
+                    <p style="margin:12px 0 0;font-size:12px;line-height:1.55;color:#39566F;">{escape(access_note)}</p>
+                  </td>
+                </tr>
+              </table>
 
-            <div style="text-align:center;margin:26px 0;">
-              <a href="{cta_url}" style="display:inline-block;background:#246FC1;color:#fff;text-decoration:none;font-weight:700;font-size:15px;padding:14px 30px;border-radius:14px;box-shadow:0 10px 26px rgba(36,111,193,.28);">{cta_label}</a>
-            </div>
+              <!-- Botón principal -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 22px;">
+                <tr>
+                  <td align="center">
+                    <a href="{cta_url}" style="display:block;width:100%;box-sizing:border-box;background-color:#246FC1;color:#FFFFFF;text-decoration:none;font-weight:700;font-size:15px;line-height:1;padding:15px 24px;border-radius:12px;text-align:center;">
+                      {cta_label}
+                    </a>
+                  </td>
+                </tr>
+              </table>
 
-            {einvoice_html}
+              {einvoice_html}
 
-            <p style="font-size:11px;line-height:1.55;color:#6C8398;margin:0;">
-              Gracias por confiar en Nuvvi. Si necesitas acompañamiento con tu habilitación DIAN, responde a este correo o contáctanos desde tu panel.
-            </p>
-          </div>
-        </div>
-      </div>
-    </div>
-    """
+              <p style="margin:0;font-size:12px;line-height:1.6;color:#6C8398;text-align:center;">
+                &iquest;Necesitas ayuda con tu habilitaci&oacute;n DIAN? Responde a este correo o escr&iacute;benos desde tu panel.
+              </p>
+            </td>
+          </tr>
+
+          <!-- Pie de página -->
+          <tr>
+            <td style="padding:18px 24px;background-color:#F8FBFF;border-top:1px solid #E6F1FA;text-align:center;">
+              <p style="margin:0;font-size:12px;font-weight:700;color:#39566F;">NUVVI <span style="font-weight:400;color:#7890A5;">by Hennesy</span></p>
+              <p style="margin:4px 0 0;font-size:11px;color:#7890A5;">Facturaci&oacute;n electr&oacute;nica y gesti&oacute;n empresarial en Colombia</p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"""
     return _send_transactional_email(
         to_email=user.email,
         subject=subject,
