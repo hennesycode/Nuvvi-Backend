@@ -295,3 +295,55 @@ class ElectronicNotesTests(TestCase):
         self.client.force_authenticate(self.other_user)
         res = self.client.get("/api/invoicing/notes/", HTTP_X_COMPANY_ID=str(self.company.pk))
         self.assertEqual(res.status_code, 403)
+
+    def test_debit_note_rejects_iva_when_issuer_not_iva_responsible(self):
+        from apps.invoicing.models import ElectronicNote
+        from apps.invoicing.notes import NoteError, save_note_draft
+
+        self.company.accounting_regime_code = "49"
+        self.company.accounting_regime_name = "No responsable de IVA"
+        self.company.save(update_fields=["accounting_regime_code", "accounting_regime_name"])
+
+        with self.assertRaises(NoteError) as ctx:
+            save_note_draft(
+                company=self.company,
+                invoice=self.invoice,
+                actor=self.user,
+                data={
+                    "note_type": ElectronicNote.TYPE_DEBIT,
+                    "correction_code": "3",
+                    "adjustment_mode": "debit_value",
+                    "lines": [
+                        {
+                            "product_name": "Cargo adicional",
+                            "quantity": "1",
+                            "unit_price": "2000",
+                            "price_includes_tax": False,
+                            "taxes": [{"tax_id": "1", "code": "01", "name": "IVA 19%", "kind": "percent", "rate": "19"}],
+                        }
+                    ],
+                },
+            )
+        self.assertEqual(ctx.exception.code, "incompatible_tax_for_issuer")
+
+        # 0% / excluded tax line must succeed cleanly with exact total $2.000
+        note = save_note_draft(
+            company=self.company,
+            invoice=self.invoice,
+            actor=self.user,
+            data={
+                "note_type": ElectronicNote.TYPE_DEBIT,
+                "correction_code": "3",
+                "adjustment_mode": "debit_value",
+                "lines": [
+                    {
+                        "product_name": "Cargo adicional",
+                        "quantity": "1",
+                        "unit_price": "2000",
+                        "price_includes_tax": False,
+                        "taxes": [],
+                    }
+                ],
+            },
+        )
+        self.assertEqual(str(note.total), "2000.00")

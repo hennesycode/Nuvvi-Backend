@@ -58,6 +58,49 @@ class NoteError(Exception):
         self.details = details or {}
 
 
+def company_is_iva_responsible(company) -> bool | None:
+    """Determina si el emisor es responsable de IVA según sus campos fiscales reales.
+
+    Retorna:
+    - ``False`` si está marcado como no responsable de IVA (código 49 / texto 'no responsable').
+    - ``True`` si está marcado como responsable de IVA (código 48 / 'impuesto sobre las ventas - iva').
+    - ``None`` si los campos fiscales no permiten determinarlo de forma concluyente.
+    """
+    code = str(getattr(company, "accounting_regime_code", "") or "").strip()
+    acc_name = str(getattr(company, "accounting_regime_name", "") or "").strip().lower()
+    fiscal_code = str(getattr(company, "fiscal_regime_code", "") or "").strip().upper()
+    fiscal_name = str(getattr(company, "fiscal_regime_name", "") or "").strip().lower()
+
+    if code == "49" or "no responsable" in acc_name or "no_responsable" in fiscal_name or "no responsable" in fiscal_name:
+        return False
+    if code == "48" or fiscal_code in {"48", "O-48"} or (
+        ("iva" in acc_name and "no responsable" not in acc_name)
+        or ("responsable de iva" in fiscal_name and "no responsable" not in fiscal_name)
+    ):
+        return True
+    return None
+
+
+def _is_positive_iva_tax(tax: dict) -> bool:
+    if not isinstance(tax, dict):
+        return False
+    code = str(tax.get("code") or "").strip()
+    tax_id = str(tax.get("tax_id") or "").strip()
+    name = str(tax.get("name") or "").strip().lower()
+    is_iva = code == "01" or tax_id == "1" or "iva" in name
+    if not is_iva:
+        return False
+    try:
+        rate = Decimal(str(tax.get("rate") or 0))
+    except Exception:
+        rate = Decimal("0")
+    try:
+        fixed = Decimal(str(tax.get("fixed_amount") or 0))
+    except Exception:
+        fixed = Decimal("0")
+    return rate > Decimal("0") or fixed > Decimal("0")
+
+
 def _dedupe_note_reasons(rows: list[dict]) -> list[dict]:
     seen: set[tuple[str, str]] = set()
     unique: list[dict] = []
@@ -430,6 +473,14 @@ def save_note_draft(*, company, invoice: SalesInvoice, data: dict, instance: Ele
                     {"tax_id": t.tax_id, "code": t.code, "name": t.name, "kind": t.kind, "rate": str(t.rate)}
                     for t in src_line.taxes.all()
                 ]
+            taxes_list = taxes_list or []
+            iva_flag = company_is_iva_responsible(company)
+            if iva_flag is False and any(_is_positive_iva_tax(t) for t in taxes_list):
+                raise NoteError(
+                    "El emisor está configurado como No responsable de IVA; no puede aplicar IVA mayor a 0% en esta nota.",
+                    code="incompatible_tax_for_issuer",
+                    status_code=400,
+                )
             prepared_lines.append(
                 {
                     "position": idx,
@@ -447,7 +498,7 @@ def save_note_draft(*, company, invoice: SalesInvoice, data: dict, instance: Ele
                     "price_includes_tax": bool(item.get("price_includes_tax", src_line.price_includes_tax if src_line else False)),
                     "discount_type": item.get("discount_type") or "",
                     "discount_value": Decimal(str(item.get("discount_value") or 0)),
-                    "taxes": taxes_list or [],
+                    "taxes": taxes_list,
                 }
             )
 

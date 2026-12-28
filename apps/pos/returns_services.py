@@ -658,6 +658,13 @@ def confirm_pos_return(
             fev_note_attempt_id = e_att.pk
         else:
             payload = build_pos_note_payload(pos_return)
+            if not simulate and not payload.get("resolution_number"):
+                raise PosError(
+                    "No hay una resolución fiscal activa para emitir la nota POS. "
+                    "Configúrala en POS → Cajas y turnos antes de registrar la devolución.",
+                    code="resolution_missing",
+                    status_code=409,
+                )
             att = PosReturnFiscalAttempt.objects.create(
                 company=company,
                 environment=company.environment,
@@ -944,6 +951,15 @@ def retry_or_reconcile_pos_return_fiscal(
                 _release_pos_return_quota(ret)
         return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
 
+    rebuilt_payload = build_pos_note_payload(ret)
+    if not simulate and not rebuilt_payload.get("resolution_number"):
+        raise PosError(
+            "No hay una resolución fiscal activa para reintentar esta nota POS. "
+            "Configúrala en POS → Cajas y turnos y vuelve a intentarlo.",
+            code="resolution_missing",
+            status_code=409,
+        )
+
     new_att = PosReturnFiscalAttempt.objects.create(
         company=company,
         environment=company.environment,
@@ -952,7 +968,7 @@ def retry_or_reconcile_pos_return_fiscal(
         attempt_number=last_att.attempt_number + 1,
         document_uuid=ret.document_uuid,
         status=PosFiscalEmissionAttempt.STATUS_QUEUED,
-        payload=last_att.payload,
+        payload=rebuilt_payload,
         simulated=simulate,
         simulation_scenario=simulation_scenario,
         created_by=user,
