@@ -214,3 +214,57 @@ class WompiCheckoutTests(APITestCase):
         # Idempotency: re-syncing APPROVED must NOT send a duplicate email
         _sync_order_status(order, {"id": "tx-ok-1", "status": "APPROVED", "payment_method_type": "NEQUI"})
         self.assertEqual(len(mail.outbox), 1)
+
+    def test_charge_bancolombia_uses_person_and_surfaces_422_without_502(self):
+        from unittest.mock import patch
+        from apps.dian.matias_service import encrypt_secret
+        from apps.billing.wompi_checkout import _extract_wompi_error, _normalize_wompi_phone, _sanitize_payment_description
+
+        self.cfg.encrypted_private_key = encrypt_secret("prv_test_demo_secret")
+        self.cfg.encrypted_integrity_secret = encrypt_secret("test_integrity_secret")
+        self.cfg.save(update_fields=["encrypted_private_key", "encrypted_integrity_secret"])
+
+        self.assertEqual(_normalize_wompi_phone("3001234567"), "+573001234567")
+        self.assertEqual(len(_sanitize_payment_description("Plan 'Nuvvi' " + "x" * 80)), 64)
+        self.assertNotIn("'", _sanitize_payment_description("Plan 'Nuvvi'"))
+        msg, err_type = _extract_wompi_error(
+            {"error": {"type": "INPUT_VALIDATION_ERROR", "messages": {"payment_method": ["user_type inválido"]}}}
+        )
+        self.assertEqual(err_type, "INPUT_VALIDATION_ERROR")
+        self.assertIn("payment_method", msg)
+
+        order = CheckoutOrder.objects.create(
+            reference="NVV-TEST-BC-01",
+            offer_kind="plan",
+            offer_id=self.plan.id,
+            offer_name=self.plan.name,
+            billing_cycle="monthly",
+            amount_in_cents=9900000,
+            currency="COP",
+            selected_method_key="bancolombia_transfer",
+            wompi_payment_type="BANCOLOMBIA_TRANSFER",
+            billing_data={
+                "person_type": "juridica",
+                "document_type": "NIT",
+                "document_number": "901234567",
+                "legal_name": "Empresa Demo SAS",
+                "email": "facturas@empresademo.co",
+                "phone": "3001234567",
+            },
+        )
+
+        with patch("apps.billing.wompi_checkout._http_json") as http_mock:
+            http_mock.return_value = (
+                422,
+                {"error": {"type": "INPUT_VALIDATION_ERROR", "messages": {"reference": ["La referencia ya existe"]}}},
+            )
+            res = self.client.post(
+                f"/api/public/checkout/orders/{order.reference}/charge/",
+                {"acceptance_token": "tok_test_abc", "payment_data": {}},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 422, res.data)
+            self.assertIn("La referencia ya existe", res.data["detail"])
+            sent_payload = http_mock.call_args.kwargs["payload"]
+            self.assertEqual(sent_payload["payment_method"]["user_type"], "PERSON")
+            self.assertEqual(sent_payload["customer_data"]["phone_number"], "+573001234567")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,6 +44,48 @@ DIAN_TAX_REGIMES = {
 }
 
 WOMPI_WEB_CHECKOUT_URL = "https://checkout.wompi.co/p/"
+logger = logging.getLogger(__name__)
+
+
+def _sanitize_payment_description(text: str) -> str:
+    cleaned = str(text or "").replace("'", "").replace('"', "").strip()
+    return (cleaned or "Suscripcion Nuvvi")[:64]
+
+
+def _normalize_wompi_phone(raw_phone: str) -> str:
+    digits = "".join(ch for ch in str(raw_phone or "") if ch.isdigit())
+    if len(digits) == 10 and digits.startswith("3"):
+        return f"+57{digits}"
+    if len(digits) == 12 and digits.startswith("573"):
+        return f"+{digits}"
+    if 10 <= len(digits) <= 15:
+        return f"+{digits}"
+    return ""
+
+
+def _extract_wompi_error(body: dict[str, Any]) -> tuple[str, str]:
+    err = body.get("error") if isinstance(body.get("error"), dict) else {}
+    err_type = str(err.get("type") or "").strip()
+    reason = str(err.get("reason") or "").strip()
+    messages = err.get("messages")
+    parts: list[str] = []
+    if reason:
+        parts.append(reason)
+    if isinstance(messages, dict):
+        for field, val in messages.items():
+            if isinstance(val, list):
+                joined = ", ".join(str(x) for x in val if x)
+                if joined:
+                    parts.append(f"{field}: {joined}")
+            elif val:
+                parts.append(f"{field}: {val}")
+    elif isinstance(messages, list):
+        parts.extend(str(x) for x in messages if x)
+    elif messages:
+        parts.append(str(messages))
+    if not parts and err_type:
+        parts.append(err_type)
+    return ("; ".join(parts) or "Wompi no pudo procesar la transacción."), err_type
 
 
 def _wompi_api_base(env: str) -> str:
@@ -90,6 +133,8 @@ def _http_json(
         except Exception:
             parsed = {"error": {"reason": raw[:300]}}
         return exc.code, parsed
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return 0, {"error": {"type": "NETWORK_ERROR", "reason": str(exc)[:300]}}
 
 
 def _to_cents(value: Decimal | str | None) -> int:
@@ -733,26 +778,27 @@ class PublicCheckoutChargeView(APIView):
             if not bank_code:
                 return Response({"detail": "Selecciona tu banco para pagar con PSE."}, status=status.HTTP_400_BAD_REQUEST)
             user_type = 1 if billing.get("person_type") == "juridica" else 0
+            doc_type = str(billing.get("document_type") or "CC").upper()
+            if doc_type not in {"CC", "NIT", "CE", "PP", "TI"}:
+                doc_type = "CC"
             payment_method_payload = {
                 "type": "PSE",
                 "user_type": user_type,
-                "user_legal_id_type": str(billing.get("document_type") or "CC"),
-                "user_legal_id": str(billing.get("document_number") or ""),
+                "user_legal_id_type": doc_type,
+                "user_legal_id": str(billing.get("document_number") or "").strip(),
                 "financial_institution_code": bank_code,
-                "payment_description": f"Suscripcion {order.offer_name} Nuvvi",
+                "payment_description": _sanitize_payment_description(f"Suscripcion {order.offer_name} Nuvvi"),
             }
         elif payment_type == "BANCOLOMBIA_TRANSFER":
             payment_method_payload = {
                 "type": "BANCOLOMBIA_TRANSFER",
-                "user_type": "Persona Juridica" if billing.get("person_type") == "juridica" else "Persona Natural",
-                "user_legal_id_type": str(billing.get("document_type") or "CC"),
-                "user_legal_id": str(billing.get("document_number") or ""),
-                "payment_description": f"Suscripcion {order.offer_name} Nuvvi",
+                "user_type": "PERSON",
+                "payment_description": _sanitize_payment_description(f"Suscripcion {order.offer_name} Nuvvi"),
             }
         elif payment_type == "BANCOLOMBIA_QR":
             payment_method_payload = {
                 "type": "BANCOLOMBIA_QR",
-                "payment_description": f"Suscripcion {order.offer_name} Nuvvi",
+                "payment_description": _sanitize_payment_description(f"Suscripcion {order.offer_name} Nuvvi"),
             }
         else:
             # Methods best handled via official hosted Wompi Web Checkout
@@ -771,22 +817,31 @@ class PublicCheckoutChargeView(APIView):
             order.reference, order.amount_in_cents, order.currency, integrity_secret
         )
 
+        customer_data: dict[str, Any] = {}
+        full_name = str(billing.get("legal_name") or "").strip()
+        if full_name:
+            customer_data["full_name"] = full_name
+        phone_e164 = _normalize_wompi_phone(str(billing.get("phone") or ""))
+        if phone_e164:
+            customer_data["phone_number"] = phone_e164
+        legal_id = str(billing.get("document_number") or "").strip()
+        legal_id_type = str(billing.get("document_type") or "CC").upper()
+        if legal_id and legal_id_type in {"CC", "NIT", "CE", "PP", "TI"}:
+            customer_data["legal_id"] = legal_id
+            customer_data["legal_id_type"] = legal_id_type
+
         tx_payload: dict[str, Any] = {
             "acceptance_token": acceptance_token,
             "amount_in_cents": order.amount_in_cents,
             "currency": order.currency,
-            "customer_email": str(billing.get("email") or ""),
+            "customer_email": str(billing.get("email") or "").strip(),
             "reference": order.reference,
             "signature": signature,
             "payment_method": payment_method_payload,
             "redirect_url": redirect_url,
-            "customer_data": {
-                "full_name": str(billing.get("legal_name") or ""),
-                "phone_number": str(billing.get("phone") or ""),
-                "legal_id": str(billing.get("document_number") or ""),
-                "legal_id_type": str(billing.get("document_type") or "CC"),
-            },
         }
+        if customer_data:
+            tx_payload["customer_data"] = customer_data
         if accept_personal_auth:
             tx_payload["accept_personal_auth"] = accept_personal_auth
 
@@ -794,17 +849,37 @@ class PublicCheckoutChargeView(APIView):
         code, body = _http_json(url, method="POST", payload=tx_payload, bearer_token=private_key, timeout=18)
 
         if code not in (200, 201):
-            err_msg = (
-                (body.get("error") or {}).get("reason")
-                or str((body.get("error") or {}).get("messages") or "")
-                or "Wompi no pudo procesar la transacción."
+            err_msg, err_type = _extract_wompi_error(body)
+            logger.warning(
+                "Wompi /transactions rejected ref=%s env=%s method=%s status=%s type=%s detail=%s redirect=%s",
+                order.reference,
+                cfg.environment,
+                payment_type,
+                code,
+                err_type,
+                err_msg,
+                redirect_url,
             )
             order.status = CheckoutOrder.Status.ERROR
-            order.status_message = str(err_msg)[:300]
+            order.status_message = err_msg[:300]
             order.save(update_fields=["status", "status_message", "updated_at"])
+            # Evita devolver 502 para errores 4xx de Wompi: proxies como Cloudflare
+            # reemplazan respuestas 502 por páginas HTML sin CORS (el navegador ve "Network Error").
+            http_status = (
+                status.HTTP_422_UNPROCESSABLE_ENTITY
+                if code == 422
+                else status.HTTP_400_BAD_REQUEST
+                if 400 <= code < 500
+                else status.HTTP_503_SERVICE_UNAVAILABLE
+            )
             return Response(
-                {"detail": order.status_message, "order": _serialize_public_order(order)},
-                status=status.HTTP_502_BAD_GATEWAY,
+                {
+                    "detail": order.status_message,
+                    "wompi_error_type": err_type,
+                    "wompi_status": code,
+                    "order": _serialize_public_order(order),
+                },
+                status=http_status,
             )
 
         tx_data = body.get("data") or {}
