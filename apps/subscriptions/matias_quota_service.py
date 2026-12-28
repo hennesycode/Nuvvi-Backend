@@ -567,8 +567,18 @@ def get_subscription_consumption_breakdown(subscription: Subscription) -> dict:
     pos_ret_count = PosReturn.objects.filter(
         company_id__in=company_ids, electronic_note__isnull=True, fiscal_status=PosSale.FISCAL_ACCEPTED
     ).count()
-    ds_count = SupportDocument.objects.filter(company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED).count()
-    na_count = SupportAdjustmentNote.objects.filter(company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED).count()
+    ds_count = SupportDocument.objects.filter(
+        company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED, simulated=False
+    ).count()
+    na_count = SupportAdjustmentNote.objects.filter(
+        company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED, simulated=False
+    ).count()
+    ds_simulated_count = SupportDocument.objects.filter(
+        company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED, simulated=True
+    ).count()
+    na_simulated_count = SupportAdjustmentNote.objects.filter(
+        company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED, simulated=True
+    ).count()
 
     by_module = [
         {"module": "Facturas electrónicas (FEV)", "count": fev_count},
@@ -603,7 +613,7 @@ def get_subscription_consumption_breakdown(subscription: Subscription) -> dict:
         entry["total"] += float(row["total"] or 0)
 
     for row in (
-        SupportDocument.objects.filter(company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED)
+        SupportDocument.objects.filter(company_id__in=company_ids, status=SupportDocument.STATUS_VALIDATED, simulated=False)
         .values("company__legal_name")
         .annotate(count=Count("id"), total=Sum("total_fiscal"))
     ):
@@ -623,6 +633,7 @@ def get_subscription_consumption_breakdown(subscription: Subscription) -> dict:
         "by_location": sorted(loc_map.values(), key=lambda x: x["count"], reverse=True),
         "nuvvi_validated_total": nuvvi_total,
         "ds_nas_total": ds_nas_total,
+        "simulated_excluded_total": ds_simulated_count + na_simulated_count,
         "in_flight_committed": _count_real_reserved_documents(company_ids),
         "external_or_unlinked": max(0, delta_vs_provider),
         "delta_vs_provider": delta_vs_provider,

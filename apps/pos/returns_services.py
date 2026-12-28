@@ -210,7 +210,34 @@ def build_pos_note_payload(pos_return: PosReturn) -> dict[str, Any]:
         ]
     from .checkout_services import _resolve_numbering_snapshot
 
+    # Prioriza resolución propia de Nota Crédito/Débito POS (94/93 o prefijo NCPE/NDPE)
+    # antes de usar el fallback de DPOS (20).
     note_res, note_pref = _resolve_numbering_snapshot(pos_return.company, pos_return.environment, type_doc_id)
+    if not note_res:
+        alt_type = 26 if is_credit else 25
+        note_res, note_pref = _resolve_numbering_snapshot(pos_return.company, pos_return.environment, alt_type)
+    if not note_res:
+        from apps.invoicing.models import NumberingRangeSnapshot
+
+        target_prefixes = ("NCPE", "NCP") if is_credit else ("NDPE", "NDP")
+        for snap in NumberingRangeSnapshot.objects.filter(
+            company=pos_return.company,
+            environment=pos_return.environment,
+            kind=NumberingRangeSnapshot.KIND_RESOLUTIONS,
+            success=True,
+        ).order_by("-fetched_at"):
+            for item in (snap.payload or {}).get("resolutions") or []:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("active") is False or item.get("is_active") is False:
+                    continue
+                pref_up = str(item.get("prefix") or "").strip().upper()
+                res_candidate = str(item.get("resolution_number") or "").strip()
+                if res_candidate and any(pref_up.startswith(tp) for tp in target_prefixes):
+                    note_res, note_pref = res_candidate, str(item.get("prefix") or "").strip()
+                    break
+            if note_res:
+                break
     if not note_res:
         note_res, note_pref = _resolve_numbering_snapshot(pos_return.company, pos_return.environment, 20)
     res_num = (note_res or pos_return.register.resolution_number or pos_config.pos_resolution_number or "").strip()
@@ -921,6 +948,7 @@ def retry_or_reconcile_pos_return_fiscal(
     if not last_att:
         raise PosError("No hay intento fiscal previo.", code="attempt_not_found", status_code=404)
 
+    released_from_uncertain = False
     if ret.fiscal_status == PosSale.FISCAL_UNCERTAIN:
         if last_att.simulated:
             res = _simulated_pos_note_response(
@@ -931,25 +959,82 @@ def retry_or_reconcile_pos_return_fiscal(
             classification, _, extracted = classify_matias_response(res)
             if classification == "accepted":
                 _apply_return_accepted(ret, last_att, extracted, actor=user)
+            return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
         else:
+            from apps.invoicing.emission import _response_confirms_not_found
+
             connection, link = invoicing_emission._connection(company)
             token = decrypt_secret(connection.encrypted_access_token)
+            lookups: list[str] = []
+            for cand in (last_att.matias_uuid, str(last_att.document_uuid or ""), str(ret.document_uuid or "")):
+                c = str(cand or "").strip()
+                if c and c not in lookups:
+                    lookups.append(c)
+            primary_lookup = lookups[0] if lookups else ""
             res = query_matias_status(
                 connection,
                 token=token,
                 client_uuid=link.matias_client_uuid,
-                lookup_uuid=last_att.matias_uuid or str(last_att.document_uuid),
+                lookup_uuid=primary_lookup,
                 zip_key=last_att.zip_key,
             )
             classification, code, extracted = classify_matias_response(res)
             if classification == "accepted":
                 _apply_return_accepted(ret, last_att, extracted, actor=user)
-            elif classification == "rejected":
+                return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
+            if classification == "rejected":
                 msg = str((extracted.get("raw") or {}).get("message") or "Rechazado en conciliación.")
                 PosReturnFiscalAttempt.objects.filter(pk=last_att.pk).update(status=PosFiscalEmissionAttempt.STATUS_REJECTED, provider_code=code, message=msg)
                 PosReturn.objects.filter(id=ret.id).update(fiscal_status=PosSale.FISCAL_REJECTED, last_fiscal_error=msg)
                 _release_pos_return_quota(ret)
-        return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
+                return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
+
+            # Confirmar ausencia explícita en TODOS los identificadores antes de liberar para reintento seguro
+            raw_resp = res.get("response") or {}
+            used_uuid_lookup = not bool(last_att.zip_key)
+            all_absent = _response_confirms_not_found(raw_resp, used_uuid_lookup=used_uuid_lookup)
+            if all_absent:
+                for extra_uuid in lookups[1:]:
+                    extra_res = query_matias_status(
+                        connection,
+                        token=token,
+                        client_uuid=link.matias_client_uuid,
+                        lookup_uuid=extra_uuid,
+                    )
+                    if extra_res.get("classification") == "accepted":
+                        _apply_return_accepted(ret, last_att, (extra_res.get("extracted") or {}).get("primary") or {}, actor=user)
+                        return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
+                    if extra_res.get("classification") == "rejected":
+                        msg = str(((extra_res.get("extracted") or {}).get("raw") or {}).get("message") or "Rechazado en conciliación.")
+                        PosReturnFiscalAttempt.objects.filter(pk=last_att.pk).update(status=PosFiscalEmissionAttempt.STATUS_REJECTED, message=msg)
+                        PosReturn.objects.filter(id=ret.id).update(fiscal_status=PosSale.FISCAL_REJECTED, last_fiscal_error=msg)
+                        _release_pos_return_quota(ret)
+                        return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
+                    if not _response_confirms_not_found(extra_res.get("response"), used_uuid_lookup=True):
+                        all_absent = False
+                        break
+
+            if not all_absent:
+                # Respuesta ambigua / 5xx / timeout: mantener UNCERTAIN (fail-closed, no reemitir)
+                return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
+
+            # Ausencia confirmada: rotar UUID y permitir reintento con resolución vigente sin tocar reintegro ni venta
+            new_uuid = uuid.uuid4()
+            PosReturnFiscalAttempt.objects.filter(pk=last_att.pk).update(
+                status=PosFiscalEmissionAttempt.STATUS_FAILED,
+                message=(
+                    f"Verificado en proveedor por UUID ({', '.join(lookups)}): no existe. "
+                    f"Liberada para reintento seguro con UUID {new_uuid}."
+                )[:1000],
+                updated_at=timezone.now(),
+            )
+            PosReturn.objects.filter(id=ret.id).update(
+                document_uuid=new_uuid,
+                fiscal_status=PosSale.FISCAL_REJECTED,
+                last_fiscal_error="",
+            )
+            ret.refresh_from_db()
+            released_from_uncertain = True
 
     rebuilt_payload = build_pos_note_payload(ret)
     if not simulate and not rebuilt_payload.get("resolution_number"):
@@ -973,5 +1058,7 @@ def retry_or_reconcile_pos_return_fiscal(
         simulation_scenario=simulation_scenario,
         created_by=user,
     )
+    if released_from_uncertain:
+        PosReturn.objects.filter(id=ret.id).update(fiscal_status=PosSale.FISCAL_PENDING)
     process_pos_return_fiscal_attempt(new_att.pk, actor=user)
     return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
