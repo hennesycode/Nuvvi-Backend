@@ -331,11 +331,12 @@ def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[st
         env = "sandbox"
 
     # 1. Tenant (Commercial Client visible in /admin/clientes & /admin/suscripciones)
+    # Match strictly by NIT when provided so a reused email never hijacks another document's tenant.
     tenant = order.provisioned_tenant
     if tenant is None:
         if nit:
             tenant = Tenant.objects.filter(nit=nit).first()
-        if tenant is None and billing_email:
+        elif billing_email:
             tenant = Tenant.objects.filter(email__iexact=billing_email).first()
         if tenant is None:
             tenant = Tenant.objects.create(
@@ -377,19 +378,46 @@ def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[st
         defaults={"role": TenantUser.Role.OWNER, "is_active": True},
     )
 
-    # 2. Company record (scoped to environment) — includes archived records to avoid
-    #    UniqueConstraint collisions on (environment, nit) and (environment, email).
+    # 2. Company record (scoped to environment) — match strictly by NIT when provided so an
+    #    archived company with a DIFFERENT document is never reactivated or mixed with a new checkout.
     was_company_archived = False
     company = order.provisioned_company
     if company is None:
         base_qs = Company.objects.filter(environment=env, is_platform_issuer=False)
         if nit:
             company = base_qs.filter(nit=nit).order_by("archived_at").first()
-        if company is None and billing_email:
+        elif billing_email:
             company = base_qs.filter(email__iexact=billing_email).order_by("archived_at").first()
 
         catalog_fields = resolve_company_matias_catalog_fields(env, billing)
         if company is None:
+            # Release email on any ARCHIVED company with a different NIT so unique_company_email_per_environment
+            # is respected without touching the archived company's NIT, client_uuid, or history.
+            if billing_email:
+                email_conflict = Company.objects.filter(environment=env, email__iexact=billing_email).first()
+                if email_conflict is not None:
+                    if email_conflict.archived_at is not None and not email_conflict.is_platform_issuer:
+                        freed_email = f"archived-{email_conflict.pk.hex[:8]}-{billing_email}"[:254]
+                        email_conflict.email = freed_email
+                        email_conflict.save(update_fields=["email", "updated_at"])
+                        write_audit_log(
+                            action="checkout_archived_email_released",
+                            entity="companies.Company",
+                            entity_id=None,
+                            status=AuditLog.STATUS_WARNING,
+                            message="Se liberó correo de ficha archivada con otro documento al registrar cliente nuevo por pago Wompi.",
+                            metadata={
+                                "reference": order.reference,
+                                "archived_company_id": str(email_conflict.pk),
+                                "archived_nit": email_conflict.nit,
+                                "new_nit": nit or holder["document_number"],
+                                "new_email_for_archived": freed_email,
+                            },
+                        )
+                    else:
+                        raise ValidationError(
+                            f"El correo {billing_email} ya está asignado a la empresa activa {email_conflict.legal_name} ({email_conflict.nit})."
+                        )
             company = Company.objects.create(
                 tenant=tenant,
                 environment=env,
@@ -965,7 +993,7 @@ def _send_plan_activated_email(
         else ""
     )
 
-    subject = f"¡Gracias por suscribirte a Nuvvi! Tu cuenta {order.offer_name} está activa"
+    subject = f"¡Gracias por suscribirte a Nuvvi! Tu cuenta y acceso a {order.offer_name}"
     preheader = f"Pago confirmado por {paid_label} COP. Tu plan {order.offer_name} ({cycle_label}) ya está activo."
     text_message = (
         f"Hola {user.full_name},\n\n"
@@ -1189,13 +1217,44 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
         user = order.provisioned_user
         was_user_inactive = False
         if user is None:
-            existing_user = User.objects.filter(email__iexact=email).first()
-            if existing_user is None and doc_num:
+            # Match by document number (identification_number) FIRST so a reused email never hijacks
+            # another person's/archived client's account or overwrites their document number.
+            existing_user = None
+            if doc_num:
                 existing_user = User.objects.filter(
                     identification_number=doc_num,
                     is_staff=False,
                     is_superuser=False,
                 ).first()
+            if existing_user is None:
+                email_user = User.objects.filter(email__iexact=email).first()
+                if email_user is not None:
+                    same_doc = not doc_num or not email_user.identification_number or email_user.identification_number == doc_num
+                    if same_doc or email_user.is_staff or email_user.is_superuser:
+                        existing_user = email_user
+                    elif not email_user.is_active:
+                        # Inactive archived user with a DIFFERENT document: release its email so the
+                        # new client gets a clean account with their own document number.
+                        freed_user_email = f"archived-{email_user.pk}-{email}"[:254]
+                        email_user.email = freed_user_email
+                        email_user.save(update_fields=["email", "updated_at"])
+                        write_audit_log(
+                            action="checkout_archived_user_email_released",
+                            entity="accounts.User",
+                            entity_id=email_user.pk,
+                            status=AuditLog.STATUS_WARNING,
+                            message="Se liberó correo de usuario archivado con otro documento al crear cuenta nueva por pago Wompi.",
+                            metadata={
+                                "reference": order.reference,
+                                "archived_user_id": email_user.pk,
+                                "archived_document": email_user.identification_number,
+                                "new_document": doc_num,
+                            },
+                        )
+                    else:
+                        raise ValidationError(
+                            f"El correo {email} ya pertenece a otro usuario activo con documento {email_user.identification_number}."
+                        )
             if existing_user:
                 user = existing_user
                 was_user_inactive = not user.is_active
@@ -1376,45 +1435,81 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
             metadata={"reference": order.reference},
         )
 
-    if user is not None and not order.welcome_email_sent_at:
-        try:
-            delivery_ref = _send_plan_activated_email(order, user, subscription, token_to_send)
-            order.welcome_email_sent_at = timezone.now()
-            order.save(update_fields=["welcome_email_sent_at", "updated_at"])
-            logger.info(
-                "Checkout welcome email sent ref=%s email=%s delivery_ref=%s",
-                order.reference,
-                user.email,
-                delivery_ref,
-            )
-            write_audit_log(
-                action="checkout_plan_activated_email_sent",
-                entity="billing.CheckoutOrder",
-                entity_id=None,
-                status=AuditLog.STATUS_SUCCESS,
-                message=f"Correo de plan activado enviado ({order.reference}).",
-                metadata={
-                    "reference": order.reference,
-                    "email": user.email,
-                    "username": user.username,
-                    "delivery_ref": delivery_ref,
-                    "subscription_id": subscription.id if subscription else None,
-                },
-            )
-        except Exception as exc:
-            logger.error(
-                "Checkout welcome email FAILED ref=%s email=%s error=%s",
-                order.reference,
-                user.email,
-                exc,
-            )
-            write_audit_log(
-                action="checkout_plan_activated_email_failed",
-                entity="billing.CheckoutOrder",
-                entity_id=None,
-                status=AuditLog.STATUS_ERROR,
-                message=f"No se pudo enviar correo de plan activado ({order.reference}).",
-                error_message=str(exc),
-                metadata={"reference": order.reference, "email": user.email},
-            )
+    # Send exactly ONE unified welcome email (purchase confirmation + access credentials) using an
+    # atomic conditional claim so concurrent webhook/polling calls never send duplicate emails.
+    should_attempt_welcome_email = False
+    if user is not None:
+        if token_to_send or not user.must_change_password or user.is_staff or user.is_superuser:
+            should_attempt_welcome_email = True
+        elif (
+            user.invitation_sent_at is None
+            or (timezone.now() - user.invitation_sent_at).total_seconds() > 30
+        ):
+            # Previous attempt likely failed while sending after setting temp_password;
+            # wait 30s so a concurrent thread holding the fresh password is never preempted.
+            should_attempt_welcome_email = True
+
+    if user is not None and should_attempt_welcome_email:
+        claimed_at = timezone.now()
+        claimed = CheckoutOrder.objects.filter(
+            pk=order.pk,
+            welcome_email_sent_at__isnull=True,
+        ).update(welcome_email_sent_at=claimed_at, updated_at=claimed_at)
+        if claimed:
+            order.welcome_email_sent_at = claimed_at
+            if (
+                not token_to_send
+                and user.must_change_password
+                and not user.is_staff
+                and not user.is_superuser
+            ):
+                retry_temp_password = _generate_temp_password()
+                user.set_password(retry_temp_password)
+                user.invitation_sent_at = claimed_at
+                user.save(update_fields=["password", "invitation_sent_at", "updated_at"])
+                token_to_send = retry_temp_password
+            try:
+                delivery_ref = _send_plan_activated_email(order, user, subscription, token_to_send)
+                logger.info(
+                    "Checkout welcome email sent ref=%s email=%s delivery_ref=%s",
+                    order.reference,
+                    user.email,
+                    delivery_ref,
+                )
+                write_audit_log(
+                    action="checkout_plan_activated_email_sent",
+                    entity="billing.CheckoutOrder",
+                    entity_id=None,
+                    status=AuditLog.STATUS_SUCCESS,
+                    message=f"Correo unificado de plan activado y acceso enviado ({order.reference}).",
+                    metadata={
+                        "reference": order.reference,
+                        "email": user.email,
+                        "username": user.username,
+                        "delivery_ref": delivery_ref,
+                        "includes_temp_password": bool(token_to_send),
+                        "subscription_id": subscription.id if subscription else None,
+                    },
+                )
+            except Exception as exc:
+                CheckoutOrder.objects.filter(
+                    pk=order.pk,
+                    welcome_email_sent_at=claimed_at,
+                ).update(welcome_email_sent_at=None, updated_at=timezone.now())
+                order.welcome_email_sent_at = None
+                logger.error(
+                    "Checkout welcome email FAILED ref=%s email=%s error=%s",
+                    order.reference,
+                    user.email,
+                    exc,
+                )
+                write_audit_log(
+                    action="checkout_plan_activated_email_failed",
+                    entity="billing.CheckoutOrder",
+                    entity_id=None,
+                    status=AuditLog.STATUS_ERROR,
+                    message=f"No se pudo enviar correo de plan activado ({order.reference}).",
+                    error_message=str(exc),
+                    metadata={"reference": order.reference, "email": user.email},
+                )
     return order

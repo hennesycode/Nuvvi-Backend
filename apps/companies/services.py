@@ -366,7 +366,7 @@ class CompanyApplicationService:
             return attempt
         return CompanySyncAttempt.objects.create(request_identifier=None, **values)
 
-    def find_remote_match(self, *, nit, email):
+    def find_remote_match(self, *, nit, email, strict_nit=False):
         items, response = self.list_all_remote_companies()
         if not response["ok"]:
             return None, response
@@ -377,9 +377,15 @@ class CompanyApplicationService:
                 continue
             remotes.append(remote)
         self.update_linked_companies_count(len(remotes))
-        for remote in remotes:
-            if (nit and remote["nit"] == nit) or (email and remote["email"] == email):
-                return remote, response
+        # Match exact NIT/document first so a reused email never hijacks a different client.
+        if nit:
+            for remote in remotes:
+                if remote["nit"] == nit:
+                    return remote, response
+        if not strict_nit and email:
+            for remote in remotes:
+                if remote["email"] == email:
+                    return remote, response
         return None, response
 
     def list_all_remote_companies(self):
@@ -943,7 +949,11 @@ class CompanyApplicationService:
                     list_response = detail
 
         if remote is None:
-            remote, list_response = self.find_remote_match(nit=company.nit, email=company.email)
+            remote, list_response = self.find_remote_match(
+                nit=company.nit,
+                email=company.email,
+                strict_nit=bool(company.nit),
+            )
             self.record_attempt(
                 company=company,
                 operation="SYNC",
@@ -1080,7 +1090,11 @@ class CompanyApplicationService:
         )
         created_remote = extract_remote_company(response.get("data"), default_enabled=True) if success else None
         if not created_remote or not created_remote.get("client_uuid"):
-            created_remote = self.recover_remote_company(nit=company.nit, email=company.email)
+            created_remote = self.recover_remote_company(
+                nit=company.nit,
+                email=company.email,
+                strict_nit=bool(company.nit),
+            )
         if created_remote and created_remote.get("client_uuid"):
             self.update_link_from_remote(link, created_remote)
             detail = self.client.get_company(client_uuid=link.matias_client_uuid)
@@ -1147,11 +1161,11 @@ class CompanyApplicationService:
             "error": link.last_error_message,
         }
 
-    def recover_remote_company(self, *, nit, email):
+    def recover_remote_company(self, *, nit, email, strict_nit=False):
         for delay in (0, 0.5, 1):
             if delay:
                 time.sleep(delay)
-            remote, _ = self.find_remote_match(nit=nit, email=email)
+            remote, _ = self.find_remote_match(nit=nit, email=email, strict_nit=strict_nit)
             if remote:
                 return remote
         return None

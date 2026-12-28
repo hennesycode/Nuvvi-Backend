@@ -1112,3 +1112,167 @@ class WompiCheckoutTests(APITestCase):
             res_err = resolve_next_free_document_number(issuer, resolution)
             self.assertFalse(res_err["ok"])
             self.assertEqual(res_err["reason"], "remote_lookup_failed")
+
+    def test_checkout_reused_email_different_nit_creates_new_company_without_hijacking_archived(self):
+        from unittest.mock import MagicMock, patch
+        from django.core import mail
+        from django.utils import timezone
+        from apps.accounts.models import User
+        from apps.billing.models import CheckoutOrder
+        from apps.billing.wompi_provisioning import provision_customer_account_for_order
+        from apps.companies.models import Company
+        from apps.companies.services import CompanyApplicationService
+        from apps.tenants.models import Tenant
+
+        old_user = User.objects.create_user(
+            email="shared@nuvvi.co",
+            username="1006858289",
+            password="OldPassword123!",
+            full_name="Cliente Archivado",
+            identification_type="cc",
+            identification_number="1006858289",
+            is_active=False,
+        )
+        old_tenant = Tenant.objects.create(
+            name="Archivado Old",
+            legal_name="Archivado Old",
+            nit="1006858289",
+            email="shared@nuvvi.co",
+            status=Tenant.Status.ACTIVE,
+        )
+        old_company = Company.objects.create(
+            tenant=old_tenant,
+            environment="sandbox",
+            legal_name="Archivado Old",
+            nit="1006858289",
+            email="shared@nuvvi.co",
+            owner_first_name="Cliente",
+            owner_last_name="Archivado",
+            owner_user=old_user,
+            country_id="45",
+            city_id="829",
+            address="Dir antigua",
+            mobile="+573000000000",
+            local_status=Company.LOCAL_ARCHIVED,
+            archived_at=timezone.now(),
+        )
+
+        # Remote strict_nit lookup must NOT match archived 1006858289 by email alone
+        svc = CompanyApplicationService(environment="sandbox", user=None, request=None)
+        svc.client = MagicMock()
+        svc.client.list_companies.return_value = {
+            "ok": True,
+            "status_code": 200,
+            "data": {
+                "success": True,
+                "dataRecords": {
+                    "data": [
+                        {
+                            "client_uuid": "old-uuid-1006858289",
+                            "company_name": "Archivado Old",
+                            "dni": "1006858289",
+                            "email": "shared@nuvvi.co",
+                            "is_active": 0,
+                        }
+                    ],
+                    "last_page": 1,
+                },
+            },
+        }
+        with patch.object(svc, "update_linked_companies_count"):
+            match, _ = svc.find_remote_match(nit="9999999902", email="shared@nuvvi.co", strict_nit=True)
+            self.assertIsNone(match)
+
+        order = CheckoutOrder.objects.create(
+            reference="NVV-NEW-DOC-02",
+            environment="sandbox",
+            offer_kind="plan",
+            offer_id=self.plan.id,
+            offer_name=self.plan.name,
+            billing_cycle="monthly",
+            amount_in_cents=17604000,
+            currency="COP",
+            selected_method_key="nequi",
+            wompi_payment_type="NEQUI",
+            status=CheckoutOrder.Status.APPROVED,
+            billing_data={
+                "person_type": "natural",
+                "document_type": "CC",
+                "document_number": "9999999902",
+                "legal_name": "Cliente Nuevo Dos",
+                "email": "shared@nuvvi.co",
+                "phone": "3009998877",
+                "department": "Meta",
+                "city": "Villavicencio",
+                "address": "Calle 20 # 30-40",
+                "tax_regime": "no_responsable_iva",
+            },
+            account_data={"same_as_billing": True},
+        )
+        mail.outbox.clear()
+        with patch("apps.billing.wompi_provisioning._sync_company_and_quota_with_matias"), \
+             patch("apps.invoicing.platform_issuer.create_subscription_invoice_for_order"):
+            updated = provision_customer_account_for_order(order.id)
+
+        old_company.refresh_from_db()
+        old_user.refresh_from_db()
+        self.assertEqual(old_company.nit, "1006858289")
+        self.assertIsNotNone(old_company.archived_at)
+        self.assertTrue(old_company.email.startswith("archived-"))
+        self.assertFalse(old_user.is_active)
+        self.assertEqual(old_user.identification_number, "1006858289")
+
+        new_company = updated.provisioned_company
+        new_user = updated.provisioned_user
+        self.assertNotEqual(new_company.pk, old_company.pk)
+        self.assertEqual(new_company.nit, "9999999902")
+        self.assertEqual(new_company.email, "shared@nuvvi.co")
+        self.assertNotEqual(new_user.pk, old_user.pk)
+        self.assertEqual(new_user.identification_number, "9999999902")
+        self.assertEqual(new_user.username, "9999999902")
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("acceso", mail.outbox[0].subject.lower())
+
+        # Re-running provisioning must NOT send a second welcome email
+        with patch("apps.billing.wompi_provisioning._sync_company_and_quota_with_matias"), \
+             patch("apps.invoicing.platform_issuer.create_subscription_invoice_for_order"):
+            provision_customer_account_for_order(order.id)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_welcome_email_failure_releases_atomic_claim(self):
+        from unittest.mock import patch
+        from apps.billing.models import CheckoutOrder
+        from apps.billing.wompi_provisioning import provision_customer_account_for_order
+
+        order = CheckoutOrder.objects.create(
+            reference="NVV-EMAIL-RETRY-01",
+            environment="sandbox",
+            offer_kind="plan",
+            offer_id=self.plan.id,
+            offer_name=self.plan.name,
+            billing_cycle="monthly",
+            amount_in_cents=4990000,
+            currency="COP",
+            selected_method_key="nequi",
+            wompi_payment_type="NEQUI",
+            status=CheckoutOrder.Status.APPROVED,
+            billing_data={
+                "person_type": "natural",
+                "document_type": "CC",
+                "document_number": "9999999903",
+                "legal_name": "Cliente Retry",
+                "email": "retry.email@nuvvi.co",
+                "phone": "3005554433",
+                "department": "Meta",
+                "city": "Villavicencio",
+                "address": "Calle 30 # 10-20",
+                "tax_regime": "no_responsable_iva",
+            },
+            account_data={"same_as_billing": True},
+        )
+        with patch("apps.billing.wompi_provisioning._sync_company_and_quota_with_matias"), \
+             patch("apps.invoicing.platform_issuer.create_subscription_invoice_for_order"), \
+             patch("apps.billing.wompi_provisioning._send_plan_activated_email", side_effect=RuntimeError("SMTP down")):
+            provision_customer_account_for_order(order.id)
+        order.refresh_from_db()
+        self.assertIsNone(order.welcome_email_sent_at)
