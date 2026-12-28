@@ -780,3 +780,68 @@ class WompiCheckoutTests(APITestCase):
         self.assertFalse(_response_confirms_not_found({"ok": True, "status_code": 200, "data": {"dataRecord": {}, "success": True}}))
         self.assertFalse(_response_confirms_not_found({"ok": True, "status_code": 200, "data": {"dataRecord": None, "success": False}}))
         self.assertFalse(_response_confirms_not_found({"ok": True, "status_code": 200, "data": {"dataRecord": None, "data": {"id": 1}, "success": True}}))
+
+    def test_has_local_invoice_number_collision_uses_real_salesinvoice_fields(self):
+        from decimal import Decimal
+        from apps.companies.models import Company
+        from apps.invoicing.fiscal import has_local_invoice_number_collision
+        from apps.invoicing.models import InvoiceFiscalPreparation, SalesInvoice
+
+        issuer = Company.objects.create(
+            tenant=None,
+            environment="sandbox",
+            is_platform_issuer=True,
+            legal_name="Nuvvi Casa",
+            nit="1006116883",
+            email="casa.col@nuvvi.cloud",
+            owner_first_name="Maria",
+            owner_last_name="Ramirez",
+            country_id="45",
+            city_id="1",
+            address="Carrera 6",
+            mobile="3001112222",
+            local_status=Company.LOCAL_ACTIVE,
+            onboarding_status=Company.ONBOARDING_READY_TO_INVOICE,
+        )
+        inv = SalesInvoice.objects.create(
+            company=issuer,
+            environment="sandbox",
+            customer_name="Cliente Test",
+            customer_dni="900000001",
+            status=SalesInvoice.STATUS_VALIDATED,
+            prefix="FEV",
+            number="2",
+            fiscal_number="FEV2",
+            total=Decimal("100.00"),
+            subtotal_net=Decimal("100.00"),
+            subtotal_gross=Decimal("100.00"),
+        )
+        InvoiceFiscalPreparation.objects.create(
+            invoice=inv,
+            company=issuer,
+            environment="sandbox",
+            invoice_version=1,
+            resolution_id="1",
+            resolution_number="18760000001",
+            prefix="FEV",
+            payload_hash="a" * 64,
+            payload={},
+        )
+        self.assertTrue(
+            has_local_invoice_number_collision(
+                issuer,
+                environment="sandbox",
+                prefix="FEV",
+                document_number=2,
+                resolution_number="18760000001",
+            )
+        )
+        self.assertFalse(
+            has_local_invoice_number_collision(
+                issuer,
+                environment="sandbox",
+                prefix="FEV",
+                document_number=3,
+                resolution_number="18760000001",
+            )
+        )

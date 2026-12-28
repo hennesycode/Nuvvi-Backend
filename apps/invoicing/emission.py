@@ -666,18 +666,16 @@ def start_emission(invoice, preparation, *, actor=None, simulate=False, simulati
             raise EmissionError("El consecutivo explícito no es un entero válido.", code="invalid_payload")
         if explicit_num <= 0:
             raise EmissionError("El consecutivo explícito debe ser mayor que cero.", code="invalid_payload")
-        local_dup = (
-            SalesInvoice.objects.filter(
-                company=invoice.company,
-                environment=invoice.company.environment,
-                resolution_number=preparation.resolution_number,
-                prefix=preparation.prefix,
-                document_number=str(explicit_num),
-            )
-            .exclude(pk=invoice.pk)
-            .exists()
-        )
-        if local_dup:
+        from .fiscal import has_local_invoice_number_collision
+
+        if has_local_invoice_number_collision(
+            invoice.company,
+            environment=invoice.company.environment,
+            prefix=preparation.prefix,
+            document_number=explicit_num,
+            resolution_number=preparation.resolution_number,
+            exclude_invoice_id=invoice.pk,
+        ):
             raise EmissionError(
                 f"El consecutivo {preparation.prefix}{explicit_num} ya está usado por otra factura local.",
                 code="duplicate_document_number",
@@ -905,21 +903,24 @@ def resolve_uncertain_invoice_for_retry(invoice, *, actor=None, document_number:
 
     # Si se especificó un consecutivo explícito, verificar que no colisione localmente
     if document_number is not None:
+        from .fiscal import has_local_invoice_number_collision
+
         doc_num_int = int(document_number)
-        local_dup = (
-            SalesInvoice.objects.filter(
-                company=invoice.company,
-                environment=invoice.company.environment,
-                document_number=str(doc_num_int),
-            )
-            .exclude(pk=invoice.pk)
-            .exists()
-        )
-        if local_dup:
+        latest_prep = invoice.preparations.order_by("-created_at").first()
+        prep_prefix = latest_prep.prefix if latest_prep else (invoice.prefix or "")
+        prep_res_num = latest_prep.resolution_number if latest_prep else ""
+        if has_local_invoice_number_collision(
+            invoice.company,
+            environment=invoice.company.environment,
+            prefix=prep_prefix,
+            document_number=doc_num_int,
+            resolution_number=prep_res_num,
+            exclude_invoice_id=invoice.pk,
+        ):
             return {
                 "action": "still_uncertain",
                 "invoice": invoice,
-                "reason": f"local_document_number_collision_{doc_num_int}",
+                "reason": f"local_document_number_collision_{prep_prefix}{doc_num_int}",
             }
 
     old_uuid = str(invoice.document_uuid or "")

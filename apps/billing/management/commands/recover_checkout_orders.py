@@ -99,10 +99,14 @@ class Command(BaseCommand):
                         actor=None,
                         document_number=doc_number,
                     )
+                    inv_number = (
+                        getattr(inv, "fiscal_number", "")
+                        or f"{getattr(inv, 'prefix', '') or ''}{getattr(inv, 'number', '') or ''}"
+                    )
                     self.stdout.write(
                         f"INVOICE {updated.reference} · id={getattr(inv, 'id', None)} "
                         f"status={getattr(inv, 'status', None)} "
-                        f"number={getattr(inv, 'prefix', '')}{getattr(inv, 'document_number', '')} "
+                        f"number={inv_number} "
                         f"cufe={bool(getattr(inv, 'cufe', ''))}"
                     )
                 if updated and updated.provisioned_subscription_id:

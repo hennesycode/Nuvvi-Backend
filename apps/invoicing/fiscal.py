@@ -261,6 +261,34 @@ def _evaluate_platform_issuer_readiness(company, *, active_resolution=None, conn
     return ready, issues
 
 
+def has_local_invoice_number_collision(
+    company,
+    *,
+    environment: str,
+    prefix: str,
+    document_number: int,
+    resolution_number: str = "",
+    exclude_invoice_id=None,
+) -> bool:
+    """Verifica colisión local usando los campos reales de SalesInvoice (number, prefix, fiscal_number)."""
+    from django.db.models import Q
+
+    num_str = str(int(document_number))
+    clean_prefix = str(prefix or "").strip()
+    full_number = f"{clean_prefix}{num_str}"
+    number_q = Q(fiscal_number=full_number) | Q(number=full_number)
+    if clean_prefix:
+        number_q |= Q(prefix=clean_prefix, number=num_str)
+    else:
+        number_q |= Q(prefix__in=("", None), number=num_str)
+    qs = SalesInvoice.objects.filter(company=company, environment=environment).filter(number_q)
+    if resolution_number:
+        qs = qs.filter(preparations__resolution_number=resolution_number)
+    if exclude_invoice_id is not None:
+        qs = qs.exclude(pk=exclude_invoice_id)
+    return qs.distinct().exists()
+
+
 def _quota_status(company):
     if getattr(company, "is_platform_issuer", False):
         return "ok", "Cuenta principal Casa de Software: sin límite local (consume bolsa global MATIAS)."
@@ -619,18 +647,14 @@ def prepare_invoice(
                     f"El consecutivo {doc_num_int} está fuera del rango autorizado ({r_from}–{r_up}).",
                 )
             else:
-                collision = (
-                    SalesInvoice.objects.filter(
-                        company=company,
-                        environment=company.environment,
-                        resolution_number=resolution["resolution_number"],
-                        prefix=resolution.get("prefix") or "",
-                        document_number=str(doc_num_int),
-                    )
-                    .exclude(pk=invoice.pk)
-                    .first()
-                )
-                if collision:
+                if has_local_invoice_number_collision(
+                    company,
+                    environment=company.environment,
+                    prefix=resolution.get("prefix") or "",
+                    document_number=doc_num_int,
+                    resolution_number=resolution["resolution_number"],
+                    exclude_invoice_id=invoice.pk,
+                ):
                     fail(
                         "document_number",
                         "Consecutivo",
