@@ -376,3 +376,122 @@ class WompiCheckoutTests(APITestCase):
         self.assertIsNotNone(inv)
         self.assertEqual(inv.lines.count(), 2)
         self.assertEqual(inv.total, Decimal("176040.00"))
+
+    def test_approved_order_reactivates_archived_company_and_updates_data(self):
+        from django.contrib.auth import get_user_model
+        from django.core import mail
+        from django.utils import timezone
+        from apps.billing.wompi_checkout import _sync_order_status
+        from apps.companies.models import Company
+        from apps.leads.models import Lead
+        from apps.tenants.models import Tenant
+
+        User = get_user_model()
+        old_user = User.objects.create_user(
+            email="alejo.test@nuvvi.co",
+            password="OldPassword123!",
+            full_name="Maria Paula Old",
+            admin_role=User.ROLE_COMPANY,
+            is_active=False,
+        )
+        old_tenant = Tenant.objects.create(
+            name="Maria Paula Old",
+            legal_name="Maria Paula Old",
+            nit="1006858288",
+            email="alejo.test@nuvvi.co",
+            phone="+573000000000",
+            status=Tenant.Status.SUSPENDED,
+        )
+        archived_company = Company.objects.create(
+            tenant=old_tenant,
+            environment="sandbox",
+            legal_name="Maria Paula Old",
+            nit="1006858288",
+            email="alejo.test@nuvvi.co",
+            owner_first_name="Maria Paula",
+            owner_last_name="Old",
+            owner_user=old_user,
+            country_id="",
+            city_id="",
+            address="Dir antigua",
+            mobile="+573000000000",
+            local_status=Company.LOCAL_ARCHIVED,
+            archived_at=timezone.now(),
+        )
+        lead = Lead.objects.create(
+            first_name="Alejandro",
+            last_name="Martinez",
+            email="alejo.test@nuvvi.co",
+            phone="3003117559",
+            company_name="HENNESY",
+            document_type="CC",
+            document_number="1006858288",
+            source="comenzar",
+            funnel_stage=Lead.FunnelStage.PENDING_PAYMENT,
+            status=Lead.Status.TO_CONTACT,
+        )
+        order = CheckoutOrder.objects.create(
+            reference="NVV-REACTIVATE-01",
+            environment="sandbox",
+            offer_kind="plan",
+            offer_id=self.plan.id,
+            offer_name=self.plan.name,
+            billing_cycle="monthly",
+            amount_in_cents=17604000,
+            currency="COP",
+            selected_method_key="nequi",
+            wompi_payment_type="NEQUI",
+            lead=lead,
+            billing_data={
+                "person_type": "natural",
+                "document_type": "CC",
+                "document_number": "1006858288",
+                "legal_name": "HENNESY",
+                "email": "alejo.test@nuvvi.co",
+                "phone": "3003117559",
+                "department": "Meta",
+                "city": "Villavicencio",
+                "address": "Calle Nueva 10-20",
+                "tax_regime": "no_responsable_iva",
+            },
+            account_data={"same_as_billing": True},
+            wompi_response_snapshot={
+                "pricing": {
+                    "plan_amount_in_cents": 4990000,
+                    "certificate_amount_in_cents": 12614000,
+                    "certificate_included": False,
+                }
+            },
+        )
+
+        mail.outbox.clear()
+        _sync_order_status(order, {"id": "tx-react-1", "status": "APPROVED", "payment_method_type": "NEQUI"})
+        order.refresh_from_db()
+        archived_company.refresh_from_db()
+        old_tenant.refresh_from_db()
+        old_user.refresh_from_db()
+        lead.refresh_from_db()
+
+        self.assertEqual(order.provisioned_company_id, archived_company.pk)
+        self.assertIsNone(archived_company.archived_at)
+        self.assertEqual(archived_company.local_status, Company.LOCAL_ACTIVE)
+        self.assertEqual(archived_company.legal_name, "HENNESY")
+        self.assertEqual(archived_company.address, "Calle Nueva 10-20")
+        self.assertEqual(old_tenant.status, Tenant.Status.ACTIVE)
+        self.assertEqual(old_tenant.legal_name, "HENNESY")
+        self.assertTrue(old_user.is_active)
+        self.assertTrue(old_user.must_change_password)
+        self.assertEqual(old_user.username, "1006858288")
+        self.assertIsNotNone(order.provisioned_subscription_id)
+        self.assertEqual(order.provisioned_subscription.payments.count(), 1)
+        self.assertEqual(lead.status, Lead.Status.CONVERTED)
+        self.assertEqual(lead.funnel_stage, Lead.FunnelStage.COMPLETED)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("Contraseña temporal", mail.outbox[0].body)
+
+        # Public status endpoint reports provisioned=True
+        status_res = self.client.get(f"/api/public/checkout/orders/{order.reference}/status/")
+        self.assertEqual(status_res.status_code, 200)
+        self.assertTrue(status_res.data["order"]["provisioned"])
+        self.assertTrue(status_res.data["order"]["account_created"])
+        self.assertTrue(status_res.data["order"]["subscription_created"])

@@ -423,21 +423,30 @@ def _sync_order_status(order: CheckoutOrder, tx_data: dict[str, Any]) -> Checkou
         order.paid_at = timezone.now()
     order.save()
 
-    if order.lead_id and mapped == CheckoutOrder.Status.APPROVED and old_status != CheckoutOrder.Status.APPROVED:
-        lead = order.lead
-        if lead:
-            lead.funnel_stage = Lead.FunnelStage.COMPLETED
-            lead.status = Lead.Status.CONVERTED
-            lead.last_activity_at = timezone.now()
-            lead.save(update_fields=["funnel_stage", "status", "last_activity_at", "updated_at"])
-            LeadActivity.objects.create(
-                lead=lead,
-                activity_type=LeadActivity.ActivityType.STATUS_CHANGED,
-                description=f"Pago aprobado en Wompi ({order.reference} · {order.offer_name}).",
-                metadata={"reference": order.reference, "wompi_tx": order.wompi_transaction_id},
-            )
     if mapped == CheckoutOrder.Status.APPROVED:
-        provision_customer_account_for_order(order.id)
+        try:
+            provision_customer_account_for_order(order.id)
+        except Exception as exc:
+            logger.exception(
+                "Checkout provisioning failed for approved order ref=%s error=%s",
+                order.reference,
+                exc,
+            )
+            from apps.audit.models import AuditLog
+            from apps.audit.services import write_audit_log
+
+            write_audit_log(
+                action="checkout_provisioning_failed",
+                entity="billing.CheckoutOrder",
+                entity_id=None,
+                status=AuditLog.STATUS_ERROR,
+                message=f"Pago aprobado ({order.reference}), pero falló la activación automática.",
+                error_message=str(exc)[:500],
+                metadata={
+                    "reference": order.reference,
+                    "wompi_transaction_id": order.wompi_transaction_id,
+                },
+            )
         order.refresh_from_db()
     return order
 
@@ -515,6 +524,9 @@ def _serialize_public_order(order: CheckoutOrder) -> dict[str, Any]:
         "paid_at": order.paid_at,
         "created_at": order.created_at,
         "welcome_email_sent": bool(order.welcome_email_sent_at),
+        "account_created": bool(order.provisioned_user_id),
+        "subscription_created": bool(order.provisioned_subscription_id),
+        "provisioned": bool(order.provisioned_user_id and order.provisioned_subscription_id),
         "billing_summary": {
             "person_type": billing.get("person_type", ""),
             "document_type": billing.get("document_type", ""),
@@ -993,6 +1005,24 @@ class PublicCheckoutOrderStatusView(APIView):
                 tx_data = body.get("data") or {}
                 if str(tx_data.get("reference") or "") == order.reference:
                     _sync_order_status(order, tx_data)
+        elif (
+            order.status == CheckoutOrder.Status.APPROVED
+            and (
+                not order.provisioned_user_id
+                or not order.provisioned_subscription_id
+                or not order.welcome_email_sent_at
+            )
+        ):
+            # Recuperación automática e idempotente de órdenes ya aprobadas sin activar.
+            try:
+                provision_customer_account_for_order(order.id)
+                order.refresh_from_db()
+            except Exception as exc:
+                logger.exception(
+                    "Checkout provisioning retry failed ref=%s error=%s",
+                    order.reference,
+                    exc,
+                )
 
         return Response({"order": _serialize_public_order(order)})
 

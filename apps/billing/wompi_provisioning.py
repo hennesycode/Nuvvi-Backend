@@ -122,11 +122,14 @@ def _resolve_plan_and_bundle(order: CheckoutOrder) -> tuple[Plan | None, PlanBun
     return plan, None
 
 
-def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[str, str]) -> tuple[Tenant, Company]:
+def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[str, str]) -> tuple[Tenant, Company, bool]:
     billing = order.billing_data or {}
     nit = normalize_nit(billing.get("document_number") or holder["document_number"])
     billing_email = normalize_email(billing.get("email") or user.email)
     legal_name = str(billing.get("legal_name") or holder["full_name"] or user.full_name).strip()[:255]
+    raw_phone = str(billing.get("phone") or holder["phone"] or "").strip()
+    mobile_digits = "".join(ch for ch in raw_phone if ch.isdigit())[-10:]
+    mobile_formatted = f"+57{mobile_digits}" if mobile_digits else ""
     env = str(getattr(settings, "DIAN_ENVIRONMENT", "sandbox") or "sandbox")
     if env not in ("sandbox", "production"):
         env = "sandbox"
@@ -144,12 +147,32 @@ def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[st
                 legal_name=legal_name,
                 nit=nit,
                 email=billing_email,
-                phone=f"+57{billing.get('phone') or holder['phone']}" if (billing.get("phone") or holder["phone"]) else "",
+                phone=mobile_formatted,
                 status=Tenant.Status.ACTIVE,
             )
-        elif tenant.status != Tenant.Status.ACTIVE:
-            tenant.status = Tenant.Status.ACTIVE
-            tenant.save(update_fields=["status", "updated_at"])
+        else:
+            t_updates: list[str] = []
+            if tenant.status != Tenant.Status.ACTIVE:
+                tenant.status = Tenant.Status.ACTIVE
+                t_updates.append("status")
+            if legal_name and tenant.name != legal_name:
+                tenant.name = legal_name
+                t_updates.append("name")
+            if legal_name and tenant.legal_name != legal_name:
+                tenant.legal_name = legal_name
+                t_updates.append("legal_name")
+            if billing_email and tenant.email.lower() != billing_email.lower():
+                tenant.email = billing_email
+                t_updates.append("email")
+            if mobile_formatted and tenant.phone != mobile_formatted:
+                tenant.phone = mobile_formatted
+                t_updates.append("phone")
+            if nit and not tenant.nit:
+                tenant.nit = nit
+                t_updates.append("nit")
+            if t_updates:
+                t_updates.append("updated_at")
+                tenant.save(update_fields=t_updates)
 
     # Link customer user as OWNER of this tenant
     TenantUser.objects.update_or_create(
@@ -158,18 +181,17 @@ def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[st
         defaults={"role": TenantUser.Role.OWNER, "is_active": True},
     )
 
-    # 2. Company record (scoped to environment)
+    # 2. Company record (scoped to environment) — includes archived records to avoid
+    #    UniqueConstraint collisions on (environment, nit) and (environment, email).
+    was_company_archived = False
     company = order.provisioned_company
     if company is None:
-        company = (
-            Company.objects.filter(environment=env, nit=nit, archived_at__isnull=True).first()
-            if nit
-            else None
-        )
+        base_qs = Company.objects.filter(environment=env, is_platform_issuer=False)
+        if nit:
+            company = base_qs.filter(nit=nit).order_by("archived_at").first()
         if company is None and billing_email:
-            company = Company.objects.filter(
-                environment=env, email__iexact=billing_email, archived_at__isnull=True
-            ).first()
+            company = base_qs.filter(email__iexact=billing_email).order_by("archived_at").first()
+
         if company is None:
             company = Company.objects.create(
                 tenant=tenant,
@@ -179,7 +201,7 @@ def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[st
                 email=billing_email,
                 owner_first_name=holder["first_name"] or legal_name[:120],
                 owner_last_name=holder["last_name"],
-                owner_user=user if not user.is_staff else None,
+                owner_user=user if (not user.is_staff and not user.is_superuser) else None,
                 identity_document_code=str(billing.get("document_type") or "NIT"),
                 verification_digit=str(billing.get("verification_digit") or ""),
                 organization_type_name=(
@@ -190,21 +212,93 @@ def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[st
                 department_id="",
                 city_id="",
                 address=str(billing.get("address") or "")[:255],
-                mobile=f"+57{billing.get('phone') or holder['phone']}" if (billing.get("phone") or holder["phone"]) else "",
+                mobile=mobile_formatted,
                 local_status=Company.LOCAL_ACTIVE,
                 onboarding_status=Company.ONBOARDING_TAX_INFORMATION_PENDING,
             )
         else:
-            updates: list[str] = []
-            if company.tenant_id is None:
-                company.tenant = tenant
-                updates.append("tenant")
-            if company.local_status != Company.LOCAL_ACTIVE:
-                company.local_status = Company.LOCAL_ACTIVE
-                updates.append("local_status")
-            if updates:
-                updates.append("updated_at")
-                company.save(update_fields=updates)
+            was_company_archived = bool(company.archived_at or company.local_status == Company.LOCAL_ARCHIVED)
+            # If another archived row holds the incoming email, release it to avoid unique collision.
+            target_email = company.email
+            if billing_email and billing_email.lower() != (company.email or "").lower():
+                email_conflict = (
+                    Company.objects.filter(environment=env, email__iexact=billing_email)
+                    .exclude(pk=company.pk)
+                    .first()
+                )
+                if email_conflict is None:
+                    target_email = billing_email
+                elif email_conflict.archived_at is not None and not email_conflict.is_platform_issuer:
+                    freed_email = f"archived-{email_conflict.pk.hex[:8]}-{billing_email}"[:254]
+                    email_conflict.email = freed_email
+                    email_conflict.save(update_fields=["email", "updated_at"])
+                    target_email = billing_email
+                    write_audit_log(
+                        action="checkout_archived_email_released",
+                        entity="companies.Company",
+                        entity_id=None,
+                        status=AuditLog.STATUS_WARNING,
+                        message="Se liberó correo de ficha archivada duplicada al reactivar cliente por pago Wompi.",
+                        metadata={
+                            "reference": order.reference,
+                            "archived_company_id": str(email_conflict.pk),
+                            "reactivated_company_id": str(company.pk),
+                            "new_email_for_archived": freed_email,
+                        },
+                    )
+                else:
+                    logger.warning(
+                        "Cannot update company email during checkout ref=%s because active company %s uses %s",
+                        order.reference,
+                        email_conflict.pk,
+                        billing_email,
+                    )
+
+            company.tenant = tenant
+            company.legal_name = legal_name
+            company.email = target_email
+            if nit and not company.nit:
+                company.nit = nit
+            company.owner_first_name = (holder["first_name"] or legal_name[:120])[:120]
+            company.owner_last_name = holder["last_name"][:120]
+            if not user.is_staff and not user.is_superuser:
+                company.owner_user = user
+            doc_type = str(billing.get("document_type") or "").strip().upper()
+            if doc_type:
+                company.identity_document_code = doc_type
+            if billing.get("verification_digit") is not None:
+                company.verification_digit = str(billing.get("verification_digit") or "")[:2]
+            if billing.get("person_type"):
+                company.organization_type_name = (
+                    "Persona jurídica" if billing.get("person_type") == "juridica" else "Persona natural"
+                )
+            if billing.get("tax_regime"):
+                company.fiscal_regime_name = str(billing.get("tax_regime") or "")[:160]
+            if billing.get("address"):
+                company.address = str(billing.get("address") or "")[:255]
+            if mobile_formatted:
+                company.mobile = mobile_formatted
+            company.local_status = Company.LOCAL_ACTIVE
+            company.archived_at = None
+            if company.onboarding_status == Company.ONBOARDING_COMPANY_REGISTERED:
+                company.onboarding_status = Company.ONBOARDING_TAX_INFORMATION_PENDING
+            company.save()
+
+            if was_company_archived:
+                write_audit_log(
+                    action="checkout_archived_company_reactivated",
+                    entity="companies.Company",
+                    entity_id=None,
+                    status=AuditLog.STATUS_SUCCESS,
+                    message=f"Cliente archivado reactivado y actualizado tras pago Wompi ({order.reference}).",
+                    metadata={
+                        "reference": order.reference,
+                        "company_id": str(company.pk),
+                        "nit": company.nit,
+                        "email": company.email,
+                        "legal_name": company.legal_name,
+                    },
+                )
 
     CompanyProviderLink.objects.get_or_create(
         company=company,
@@ -212,7 +306,7 @@ def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[st
         environment=company.environment,
         defaults={"provider_status": CompanyProviderLink.STATUS_PENDING_CREATION},
     )
-    return tenant, company
+    return tenant, company, was_company_archived
 
 
 logger = logging.getLogger(__name__)
@@ -416,15 +510,39 @@ def _sync_company_and_quota_with_matias(company: Company, subscription: Subscrip
         service = CompanyApplicationService(environment=company.environment, user=None, request=None)
         try:
             service.sync_company(company)
+            link = company.provider_links.filter(
+                provider=CompanyProviderLink.PROVIDER_MATIAS,
+                environment=company.environment,
+            ).first()
+            if link and link.matias_client_uuid and not link.enabled_in_provider:
+                import json as _json
+                from apps.companies.services import _build_customer_update_records, response_success
+
+                enable_res = service.client.enable_company(client_uuid=link.matias_client_uuid)
+                enable_ok = enable_res.get("ok") and response_success(enable_res.get("data"))
+                service.record_attempt(
+                    company=company,
+                    operation="ENABLE",
+                    response=enable_res,
+                    method="POST",
+                    successful=enable_ok,
+                )
+                if enable_ok:
+                    records = _build_customer_update_records(company, {})
+                    service.client.update_company(
+                        client_uuid=link.matias_client_uuid,
+                        payload={"records": _json.dumps(records, separators=(",", ":"))},
+                    )
+                    service.sync_company(company)
         except Exception as exc:
             write_audit_log(
                 action="checkout_matias_company_sync_warning",
                 entity="companies.Company",
-                entity_id=company.id,
+                entity_id=None,
                 status=AuditLog.STATUS_WARNING,
                 message="No se pudo sincronizar automáticamente la empresa con MATIAS tras el pago.",
                 error_message=str(exc),
-                metadata={"reference": order.reference, "environment": company.environment},
+                metadata={"reference": order.reference, "company_id": str(company.id), "environment": company.environment},
             )
 
         # 2. If the company is linked & registered in MATIAS, assign document quota immediately
@@ -663,10 +781,61 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
         id_type = DOC_TYPE_TO_USER_ID.get(holder["document_type"], "cc")
 
         user = order.provisioned_user
+        was_user_inactive = False
         if user is None:
-            existing_by_email = User.objects.filter(email__iexact=email).first()
-            if existing_by_email:
-                user = existing_by_email
+            existing_user = User.objects.filter(email__iexact=email).first()
+            if existing_user is None and doc_num:
+                existing_user = User.objects.filter(
+                    identification_number=doc_num,
+                    is_staff=False,
+                    is_superuser=False,
+                ).first()
+            if existing_user:
+                user = existing_user
+                was_user_inactive = not user.is_active
+                if not user.is_staff and not user.is_superuser:
+                    u_updates: list[str] = []
+                    if not user.is_active:
+                        user.is_active = True
+                        u_updates.append("is_active")
+                    if holder["full_name"] and user.full_name != holder["full_name"]:
+                        user.full_name = holder["full_name"]
+                        u_updates.append("full_name")
+                    if holder["first_name"] and user.first_name != holder["first_name"]:
+                        user.first_name = holder["first_name"]
+                        u_updates.append("first_name")
+                    if holder["last_name"] and user.last_name != holder["last_name"]:
+                        user.last_name = holder["last_name"]
+                        u_updates.append("last_name")
+                    if doc_num and user.identification_number != doc_num:
+                        user.identification_number = doc_num
+                        u_updates.append("identification_number")
+                    if id_type and user.identification_type != id_type:
+                        user.identification_type = id_type
+                        u_updates.append("identification_type")
+                    if holder["department"] and user.department != holder["department"]:
+                        user.department = holder["department"]
+                        u_updates.append("department")
+                    if holder["city"] and user.city != holder["city"]:
+                        user.city = holder["city"]
+                        u_updates.append("city")
+                    if holder["address"] and user.address != holder["address"]:
+                        user.address = holder["address"]
+                        u_updates.append("address")
+                    if holder["phone"] and user.phone_number != holder["phone"]:
+                        user.phone_number = holder["phone"]
+                        u_updates.append("phone_number")
+                    if doc_num and (not user.username or user.username != doc_num):
+                        if not User.objects.filter(username__iexact=doc_num).exclude(pk=user.pk).exists():
+                            user.username = doc_num
+                            u_updates.append("username")
+                    if email and user.email.lower() != email.lower():
+                        if not User.objects.filter(email__iexact=email).exclude(pk=user.pk).exists():
+                            user.email = email
+                            u_updates.append("email")
+                    if u_updates:
+                        u_updates.append("updated_at")
+                        user.save(update_fields=u_updates)
             else:
                 base_username = doc_num or email.split("@")[0][:40]
                 username = base_username
@@ -699,8 +868,8 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
             order.provisioned_at = order.provisioned_at or timezone.now()
             order.save(update_fields=["provisioned_user", "provisioned_at", "updated_at"])
 
-        # Create/link Tenant & Company
-        tenant, company = _ensure_tenant_and_company(order, user, holder)
+        # Create/link/reactivate Tenant & Company (handles archived records without UniqueConstraint crash)
+        tenant, company, was_company_archived = _ensure_tenant_and_company(order, user, holder)
         order.provisioned_tenant = tenant
         order.provisioned_company = company
 
@@ -716,13 +885,14 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
             ]
         )
 
-        # Generate strong temporary password for new non-staff users (forces change on first login)
-        if (
+        # Generate strong temporary password for new or reactivated non-staff users (forces change on first login)
+        should_issue_temp_password = (
             not user.is_staff
             and not user.is_superuser
-            and not user.has_usable_password()
             and not order.welcome_email_sent_at
-        ):
+            and (not user.has_usable_password() or was_user_inactive or was_company_archived)
+        )
+        if should_issue_temp_password:
             temp_password = _generate_temp_password()
             user.set_password(temp_password)
             user.must_change_password = True
