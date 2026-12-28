@@ -192,13 +192,18 @@ def extract_remote_company(raw, *, default_enabled=False):
 
 def _build_customer_update_records(company, data):
     country_id = int(data.get("country_id") or company.country_id or 45)
+    raw_mobile = str(data.get("mobile", company.mobile) or "").strip()
+    mobile_digits = "".join(ch for ch in raw_mobile if ch.isdigit())
+    if mobile_digits.startswith("57") and len(mobile_digits) == 12:
+        mobile_digits = mobile_digits[2:]
+    clean_mobile = mobile_digits if 7 <= len(mobile_digits) <= 15 else raw_mobile
     records = {
         "country_id": country_id,
         "dni": company.nit,
         "company_name": str(data.get("company_name", company.legal_name)).strip(),
         "email": normalize_email(data.get("email", company.email)),
         "address": str(data.get("address", company.address)).strip(),
-        "mobile": str(data.get("mobile", company.mobile)).strip(),
+        "mobile": clean_mobile,
     }
     trade_name = str(data.get("trade_name", company.trade_name) or "").strip()
     if trade_name:
@@ -923,6 +928,19 @@ class CompanyApplicationService:
             or str(data.get("trade_name", company.trade_name) or "").strip() != company.trade_name
             or new_email != normalize_email(company.email)
             or payload["mobile"] != company.mobile
+            or any(
+                field in data and str(data.get(field) or "").strip() != str(getattr(company, field, "") or "").strip()
+                for field in (
+                    "phone",
+                    "address",
+                    "country_id",
+                    "city_id",
+                    "identity_document_id",
+                    "organization_type_id",
+                    "accounting_regime_id",
+                    "fiscal_regime_id",
+                )
+            )
         )
         if provider_fields_changed:
             link.provider_status = CompanyProviderLink.STATUS_PENDING_UPDATE
@@ -932,8 +950,9 @@ class CompanyApplicationService:
                 client_uuid=link.matias_client_uuid,
                 payload={"records": json.dumps(records, separators=(",", ":"))},
             )
-            self.record_attempt(company=company, operation="UPDATE", response=response, method="PUT", successful=response["ok"])
-            if not response["ok"] or not response_success(response.get("data")):
+            response_ok = bool(response["ok"] and response_success(response.get("data")))
+            self.record_attempt(company=company, operation="UPDATE", response=response, method="PUT", successful=response_ok)
+            if not response_ok:
                 link.provider_status = CompanyProviderLink.STATUS_SYNC_ERROR
                 link.last_error_code = str(response.get("status_code") or "PROVIDER_ERROR")
                 link.last_error_message = response.get("error") or "El proveedor rechazó la actualización."

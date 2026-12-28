@@ -434,7 +434,15 @@ def _build_customer(invoice):
     return {key: value for key, value in customer.items() if value not in (None, "")}
 
 
-def build_payload(invoice, resolution, *, document_uuid, graphic_representation=True, send_email=False):
+def build_payload(
+    invoice,
+    resolution,
+    *,
+    document_uuid,
+    graphic_representation=True,
+    send_email=False,
+    document_number=None,
+):
     matias_money = build_stored_matias_money(invoice)
     payments = [
         {
@@ -480,6 +488,8 @@ def build_payload(invoice, resolution, *, document_uuid, graphic_representation=
         }
     if resolution.get("prefix"):
         payload["prefix"] = resolution["prefix"]
+    if document_number is not None:
+        payload["document_number"] = int(document_number)
     if not _is_consumer_final(invoice):
         payload["customer"] = _build_customer(invoice)
     if invoice.notes:
@@ -487,7 +497,16 @@ def build_payload(invoice, resolution, *, document_uuid, graphic_representation=
     return payload
 
 
-def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send_email=False, user=None, request=None):
+def prepare_invoice(
+    invoice,
+    *,
+    resolution_id,
+    graphic_representation=True,
+    send_email=False,
+    user=None,
+    request=None,
+    document_number=None,
+):
     if invoice.status not in (SalesInvoice.STATUS_DRAFT, SalesInvoice.STATUS_REJECTED):
         raise FiscalError("Solo se preparan borradores o facturas rechazadas.", code="not_draft")
     company = invoice.company
@@ -582,6 +601,50 @@ def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send
                 "Alistamiento DIAN",
                 platform_issues[0] if platform_issues else "El emisor principal no cumple los requisitos fiscales.",
             )
+
+    if document_number is not None:
+        try:
+            doc_num_int = int(document_number)
+        except (TypeError, ValueError):
+            doc_num_int = 0
+        if doc_num_int <= 0:
+            fail("document_number", "Consecutivo", "El consecutivo explícito debe ser un entero positivo.")
+        elif resolution and not resolution_error:
+            r_from = int(resolution.get("range_from") or 0)
+            r_up = int(resolution.get("range_up") or 0)
+            if (r_from and doc_num_int < r_from) or (r_up and doc_num_int > r_up):
+                fail(
+                    "document_number",
+                    "Consecutivo",
+                    f"El consecutivo {doc_num_int} está fuera del rango autorizado ({r_from}–{r_up}).",
+                )
+            else:
+                collision = (
+                    SalesInvoice.objects.filter(
+                        company=company,
+                        environment=company.environment,
+                        resolution_number=resolution["resolution_number"],
+                        prefix=resolution.get("prefix") or "",
+                        document_number=str(doc_num_int),
+                    )
+                    .exclude(pk=invoice.pk)
+                    .first()
+                )
+                if collision:
+                    fail(
+                        "document_number",
+                        "Consecutivo",
+                        f"El consecutivo {resolution.get('prefix') or ''}{doc_num_int} ya está asignado a otra factura local.",
+                    )
+                else:
+                    _check(
+                        checks,
+                        "document_number",
+                        "Consecutivo explícito",
+                        "ok",
+                        f"{resolution.get('prefix') or ''}{doc_num_int} (sin colisión local).",
+                    )
+        document_number = doc_num_int if doc_num_int > 0 else None
 
     # Cliente
     snapshot = invoice.customer_snapshot or {}
@@ -731,6 +794,7 @@ def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send
         document_uuid=document_uuid,
         graphic_representation=graphic_representation,
         send_email=send_email,
+        document_number=document_number,
     )
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
     payload_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()

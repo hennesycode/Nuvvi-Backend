@@ -637,7 +637,16 @@ def _resolve_matias_customer_fiscal_ids(
     return result
 
 
-def _auto_emit_platform_invoice(invoice: SalesInvoice, *, platform_company: Company, customer_snapshot: dict, email: str, reference: str, actor=None) -> SalesInvoice:
+def _auto_emit_platform_invoice(
+    invoice: SalesInvoice,
+    *,
+    platform_company: Company,
+    customer_snapshot: dict,
+    email: str,
+    reference: str,
+    actor=None,
+    document_number: int | None = None,
+) -> SalesInvoice:
     try:
         from .emission import emission_enabled_for, process_attempt, start_emission
         from .fiscal import fetch_resolutions, latest_preparation, prepare_invoice
@@ -701,7 +710,7 @@ def _auto_emit_platform_invoice(invoice: SalesInvoice, *, platform_company: Comp
             )
             return invoice
 
-        if invoice.status == SalesInvoice.STATUS_PREPARED:
+        if invoice.status == SalesInvoice.STATUS_PREPARED and document_number is None:
             preparation = latest_preparation(invoice)
             if preparation is not None and preparation.invoice_version == invoice.version:
                 attempt = start_emission(invoice, preparation, actor=actor)
@@ -709,12 +718,17 @@ def _auto_emit_platform_invoice(invoice: SalesInvoice, *, platform_company: Comp
                 invoice.refresh_from_db()
                 return invoice
 
+        if invoice.status == SalesInvoice.STATUS_PREPARED and document_number is not None:
+            invoice.status = SalesInvoice.STATUS_DRAFT
+            invoice.save(update_fields=["status", "updated_at"])
+
         prep = prepare_invoice(
             invoice,
             resolution_id=active_res["id"],
             user=actor,
             send_email=bool(email),
             graphic_representation=True,
+            document_number=document_number,
         )
         if prep.get("prepared"):
             preparation = InvoiceFiscalPreparation.objects.get(pk=prep["preparation_id"])
@@ -752,7 +766,13 @@ def _auto_emit_platform_invoice(invoice: SalesInvoice, *, platform_company: Comp
     return invoice
 
 
-def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, actor=None) -> SalesInvoice | None:
+def create_subscription_invoice_for_order(
+    order,
+    *,
+    auto_emit: bool = True,
+    actor=None,
+    document_number: int | None = None,
+) -> SalesInvoice | None:
     """Crea la factura electrónica de NUVVI (Casa de Software) por el pago de una suscripción Wompi.
 
     Respeta estrictamente las compuertas fail-closed de MATIAS/DIAN:
@@ -832,6 +852,7 @@ def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, acto
                     email=snap.get("email") or email,
                     reference=order.reference,
                     actor=actor,
+                    document_number=document_number,
                 )
         return existing
 
@@ -1007,6 +1028,7 @@ def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, acto
             email=email,
             reference=order.reference,
             actor=actor,
+            document_number=document_number,
         )
     return invoice
 

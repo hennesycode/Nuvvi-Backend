@@ -122,6 +122,109 @@ def _resolve_plan_and_bundle(order: CheckoutOrder) -> tuple[Plan | None, PlanBun
     return plan, None
 
 
+def _norm_lookup(value: str | None) -> str:
+    import unicodedata
+
+    raw = unicodedata.normalize("NFKD", str(value or "").strip().lower())
+    return " ".join("".join(ch for ch in raw if not unicodedata.combining(ch)).split())
+
+
+def resolve_company_matias_catalog_fields(env: str, billing: dict) -> dict[str, str]:
+    """Resuelve IDs reales de catálogos MATIAS para cliente (CC/NIT, persona natural/jurídica, país, depto, ciudad)."""
+    doc_type = str(billing.get("document_type") or "").strip().upper()
+    person_type = str(billing.get("person_type") or "").strip().lower()
+    dept_name = str(billing.get("department") or "").strip()
+    city_name = str(billing.get("city") or "").strip()
+
+    resolved = {
+        "identity_document_id": "",
+        "identity_document_code": doc_type,
+        "identity_document_name": "",
+        "organization_type_id": "",
+        "organization_type_code": "",
+        "organization_type_name": (
+            "Persona jurídica" if person_type == "juridica" else ("Persona natural" if person_type == "natural" else "")
+        ),
+        "country_id": "",
+        "department_id": "",
+        "city_id": "",
+    }
+    try:
+        from apps.companies.serializers import fetch_catalogs
+
+        catalogs = fetch_catalogs(env)
+    except Exception as exc:
+        logger.warning("Could not load MATIAS catalogs for checkout company env=%s error=%s", env, exc)
+        return resolved
+
+    # Tipo de documento (ej. CC -> code 13, NIT -> code 31)
+    if doc_type:
+        doc_code_map = {"NIT": "31", "CC": "13", "CE": "22", "TI": "12", "PP": "41", "DIE": "47"}
+        expected_code = doc_code_map.get(doc_type, "")
+        for row in catalogs.get("identity_documents") or []:
+            abbr = str(row.get("abbreviation") or "").strip().upper()
+            code = str(row.get("code") or "").strip()
+            if (abbr and abbr == doc_type) or (expected_code and code == expected_code):
+                resolved["identity_document_id"] = str(row.get("id") or "").strip()
+                resolved["identity_document_name"] = str(
+                    row.get("document_name") or row.get("name") or row.get("description") or ""
+                ).strip()
+                break
+
+    # Tipo de organización (1 = Persona jurídica, 2 = Persona natural)
+    if person_type in ("juridica", "natural"):
+        target_code = "1" if person_type == "juridica" else "2"
+        keyword = "juridic" if person_type == "juridica" else "natural"
+        for row in catalogs.get("organization_types") or []:
+            code = str(row.get("code") or row.get("id") or "").strip()
+            label = _norm_lookup(row.get("type_organization") or row.get("name") or row.get("description") or "")
+            if code == target_code or keyword in label:
+                resolved["organization_type_id"] = str(row.get("id") or "").strip()
+                resolved["organization_type_code"] = str(row.get("code") or target_code).strip()
+                name = str(row.get("type_organization") or row.get("name") or row.get("description") or "").strip()
+                if name:
+                    resolved["organization_type_name"] = name
+                break
+
+    # País (Colombia)
+    for row in catalogs.get("countries") or []:
+        cname = _norm_lookup(row.get("country_name") or row.get("name") or "")
+        abbr = str(row.get("abbreviation_A2") or row.get("code") or "").strip().upper()
+        if cname == "colombia" or abbr == "CO":
+            resolved["country_id"] = str(row.get("id") or "").strip()
+            break
+
+    # Departamento
+    target_dept = _norm_lookup(dept_name)
+    if target_dept:
+        for row in catalogs.get("departments") or []:
+            dname = _norm_lookup(row.get("name_department") or row.get("name") or row.get("label") or "")
+            if dname and (dname == target_dept or target_dept in dname or dname in target_dept):
+                resolved["department_id"] = str(row.get("id") or "").strip()
+                break
+
+    # Ciudad / municipio
+    target_city = _norm_lookup(city_name)
+    if target_city:
+        exact_matches: list[dict] = []
+        dept_matches: list[dict] = []
+        for row in catalogs.get("cities") or []:
+            cname = _norm_lookup(row.get("name_city") or row.get("name") or row.get("label") or "")
+            if cname == target_city:
+                exact_matches.append(row)
+                if resolved["department_id"] and str(row.get("department_id") or "").strip() == resolved["department_id"]:
+                    dept_matches.append(row)
+        chosen = dept_matches[0] if dept_matches else (exact_matches[0] if len(exact_matches) == 1 else None)
+        if chosen is None and exact_matches and not resolved["department_id"]:
+            chosen = exact_matches[0]
+        if chosen:
+            resolved["city_id"] = str(chosen.get("id") or "").strip()
+            if not resolved["department_id"] and chosen.get("department_id"):
+                resolved["department_id"] = str(chosen.get("department_id")).strip()
+
+    return resolved
+
+
 def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[str, str]) -> tuple[Tenant, Company, bool]:
     billing = order.billing_data or {}
     nit = normalize_nit(billing.get("document_number") or holder["document_number"])
@@ -192,6 +295,7 @@ def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[st
         if company is None and billing_email:
             company = base_qs.filter(email__iexact=billing_email).order_by("archived_at").first()
 
+        catalog_fields = resolve_company_matias_catalog_fields(env, billing)
         if company is None:
             company = Company.objects.create(
                 tenant=tenant,
@@ -202,15 +306,18 @@ def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[st
                 owner_first_name=holder["first_name"] or legal_name[:120],
                 owner_last_name=holder["last_name"],
                 owner_user=user if (not user.is_staff and not user.is_superuser) else None,
-                identity_document_code=str(billing.get("document_type") or "NIT"),
+                identity_document_id=catalog_fields["identity_document_id"],
+                identity_document_code=catalog_fields["identity_document_code"] or "NIT",
+                identity_document_name=catalog_fields["identity_document_name"],
                 verification_digit=str(billing.get("verification_digit") or ""),
-                organization_type_name=(
-                    "Persona jurídica" if billing.get("person_type") == "juridica" else "Persona natural"
-                ),
+                organization_type_id=catalog_fields["organization_type_id"],
+                organization_type_code=catalog_fields["organization_type_code"],
+                organization_type_name=catalog_fields["organization_type_name"]
+                or ("Persona jurídica" if billing.get("person_type") == "juridica" else "Persona natural"),
                 fiscal_regime_name=str(billing.get("tax_regime") or ""),
-                country_id="",  # Pending verified MATIAS catalog mapping
-                department_id="",
-                city_id="",
+                country_id=catalog_fields["country_id"],
+                department_id=catalog_fields["department_id"],
+                city_id=catalog_fields["city_id"],
                 address=str(billing.get("address") or "")[:255],
                 mobile=mobile_formatted,
                 local_status=Company.LOCAL_ACTIVE,
@@ -263,15 +370,31 @@ def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[st
             company.owner_last_name = holder["last_name"][:120]
             if not user.is_staff and not user.is_superuser:
                 company.owner_user = user
-            doc_type = str(billing.get("document_type") or "").strip().upper()
+            doc_type = catalog_fields["identity_document_code"] or str(billing.get("document_type") or "").strip().upper()
             if doc_type:
                 company.identity_document_code = doc_type
+            if catalog_fields["identity_document_id"]:
+                company.identity_document_id = catalog_fields["identity_document_id"]
+            if catalog_fields["identity_document_name"]:
+                company.identity_document_name = catalog_fields["identity_document_name"]
             if billing.get("verification_digit") is not None:
                 company.verification_digit = str(billing.get("verification_digit") or "")[:2]
-            if billing.get("person_type"):
+            if catalog_fields["organization_type_id"]:
+                company.organization_type_id = catalog_fields["organization_type_id"]
+            if catalog_fields["organization_type_code"]:
+                company.organization_type_code = catalog_fields["organization_type_code"]
+            if catalog_fields["organization_type_name"]:
+                company.organization_type_name = catalog_fields["organization_type_name"]
+            elif billing.get("person_type"):
                 company.organization_type_name = (
                     "Persona jurídica" if billing.get("person_type") == "juridica" else "Persona natural"
                 )
+            if catalog_fields["country_id"]:
+                company.country_id = catalog_fields["country_id"]
+            if catalog_fields["department_id"]:
+                company.department_id = catalog_fields["department_id"]
+            if catalog_fields["city_id"]:
+                company.city_id = catalog_fields["city_id"]
             if billing.get("tax_regime"):
                 company.fiscal_regime_name = str(billing.get("tax_regime") or "")[:160]
             if billing.get("address"):
@@ -514,24 +637,70 @@ def _sync_company_and_quota_with_matias(company: Company, subscription: Subscrip
                 provider=CompanyProviderLink.PROVIDER_MATIAS,
                 environment=company.environment,
             ).first()
-            if link and link.matias_client_uuid and not link.enabled_in_provider:
+            if link and link.matias_client_uuid:
                 import json as _json
                 from apps.companies.services import _build_customer_update_records, response_success
 
-                enable_res = service.client.enable_company(client_uuid=link.matias_client_uuid)
-                enable_ok = enable_res.get("ok") and response_success(enable_res.get("data"))
-                service.record_attempt(
-                    company=company,
-                    operation="ENABLE",
-                    response=enable_res,
-                    method="POST",
-                    successful=enable_ok,
+                if not link.enabled_in_provider:
+                    enable_res = service.client.enable_company(client_uuid=link.matias_client_uuid)
+                    enable_ok = bool(enable_res.get("ok") and response_success(enable_res.get("data")))
+                    service.record_attempt(
+                        company=company,
+                        operation="ENABLE",
+                        response=enable_res,
+                        method="POST",
+                        successful=enable_ok,
+                    )
+                    if not enable_ok:
+                        write_audit_log(
+                            action="checkout_matias_enable_warning",
+                            entity="companies.Company",
+                            entity_id=None,
+                            status=AuditLog.STATUS_WARNING,
+                            message="MATIAS no permitió habilitar el cliente archivado.",
+                            error_message=str(enable_res.get("error") or "")[:300],
+                            metadata={"reference": order.reference, "company_id": str(company.id)},
+                        )
+
+                # Push updated fiscal/contact fields (identity_document_id, type_organization_id, city_id, etc.)
+                # and verify response from MATIAS.
+                records = _build_customer_update_records(company, {})
+                snapshot = link.last_remote_snapshot if isinstance(link.last_remote_snapshot, dict) else {}
+                remote_mismatch = any(
+                    str(snapshot.get(k) or "") != str(records.get(k) or "")
+                    for k in ("identity_document_id", "type_organization_id", "company_name", "email", "address")
+                    if k in records and records.get(k) not in (None, "")
                 )
-                if enable_ok:
-                    records = _build_customer_update_records(company, {})
-                    service.client.update_company(
+                if not link.enabled_in_provider or remote_mismatch:
+                    update_res = service.client.update_company(
                         client_uuid=link.matias_client_uuid,
                         payload={"records": _json.dumps(records, separators=(",", ":"))},
+                    )
+                    update_ok = bool(update_res.get("ok") and response_success(update_res.get("data")))
+                    service.record_attempt(
+                        company=company,
+                        operation="UPDATE",
+                        response=update_res,
+                        method="PUT",
+                        successful=update_ok,
+                    )
+                    write_audit_log(
+                        action="checkout_matias_company_updated" if update_ok else "checkout_matias_company_update_warning",
+                        entity="companies.Company",
+                        entity_id=None,
+                        status=AuditLog.STATUS_SUCCESS if update_ok else AuditLog.STATUS_WARNING,
+                        message=(
+                            "Datos fiscales del cliente actualizados y verificados en MATIAS."
+                            if update_ok
+                            else "MATIAS rechazó la actualización fiscal del cliente tras el pago."
+                        ),
+                        error_message="" if update_ok else str(update_res.get("error") or "")[:300],
+                        metadata={
+                            "reference": order.reference,
+                            "company_id": str(company.id),
+                            "identity_document_id": records.get("identity_document_id"),
+                            "type_organization_id": records.get("type_organization_id"),
+                        },
                     )
                     service.sync_company(company)
         except Exception as exc:

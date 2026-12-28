@@ -489,20 +489,29 @@ def process_attempt(attempt_id, actor=None):
             release_resources(invoice)
             return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
         query = urlencode({"client_uuid": link.matias_client_uuid}) if link and link.matias_client_uuid else ""
-        prior_rejected_uuid = (
-            invoice.emission_attempts.filter(
-                status=InvoiceEmissionAttempt.STATUS_REJECTED,
+        explicit_doc_number = preparation.payload.get("document_number")
+        if explicit_doc_number:
+            # Consecutivo explícito verificado (ej. recuperación ante colisión FEV1/FEV2):
+            # usa POST /invoice según documentación MATIAS, sin tocar documentos previos.
+            base_endpoint = "/invoice"
+            endpoint = f"{base_endpoint}?{query}" if query else base_endpoint
+            method = "POST"
+        else:
+            prior_rejected_uuid = (
+                invoice.emission_attempts.filter(
+                    status=InvoiceEmissionAttempt.STATUS_REJECTED,
+                    document_uuid=invoice.document_uuid,
+                )
+                .exclude(matias_uuid="")
+                .order_by("-attempt_number")
+                .values_list("matias_uuid", flat=True)
+                .first()
+                or ""
             )
-            .exclude(matias_uuid="")
-            .order_by("-attempt_number")
-            .values_list("matias_uuid", flat=True)
-            .first()
-            or ""
-        )
-        is_patch_retry = bool(prior_rejected_uuid)
-        base_endpoint = f"/auto-increment/invoices/{prior_rejected_uuid}" if is_patch_retry else "/auto-increment/invoices"
-        endpoint = f"{base_endpoint}?{query}" if query else base_endpoint
-        method = "PATCH" if is_patch_retry else "POST"
+            is_patch_retry = bool(prior_rejected_uuid)
+            base_endpoint = f"/auto-increment/invoices/{prior_rejected_uuid}" if is_patch_retry else "/auto-increment/invoices"
+            endpoint = f"{base_endpoint}?{query}" if query else base_endpoint
+            method = "PATCH" if is_patch_retry else "POST"
         SalesInvoice.objects.filter(pk=invoice.pk).update(status=SalesInvoice.STATUS_SENDING, sent_at=timezone.now(), updated_at=timezone.now())
         try:
             response = matias_request(
@@ -648,8 +657,32 @@ def start_emission(invoice, preparation, *, actor=None, simulate=False, simulati
         raise EmissionError("La factura no está en un estado emisible.", code="invalid_state")
     if preparation.status != InvoiceFiscalPreparation.STATUS_PREPARED or preparation.invoice_version != invoice.version:
         raise EmissionError("La preparación fiscal está desactualizada.", code="stale_preparation")
-    if not preparation.payload or preparation.payload.get("document_number"):
-        raise EmissionError("El payload no es válido para numeración automática.", code="invalid_payload")
+    if not preparation.payload:
+        raise EmissionError("El payload fiscal está vacío.", code="invalid_payload")
+    if preparation.payload.get("document_number"):
+        try:
+            explicit_num = int(preparation.payload["document_number"])
+        except (TypeError, ValueError):
+            raise EmissionError("El consecutivo explícito no es un entero válido.", code="invalid_payload")
+        if explicit_num <= 0:
+            raise EmissionError("El consecutivo explícito debe ser mayor que cero.", code="invalid_payload")
+        local_dup = (
+            SalesInvoice.objects.filter(
+                company=invoice.company,
+                environment=invoice.company.environment,
+                resolution_number=preparation.resolution_number,
+                prefix=preparation.prefix,
+                document_number=str(explicit_num),
+            )
+            .exclude(pk=invoice.pk)
+            .exists()
+        )
+        if local_dup:
+            raise EmissionError(
+                f"El consecutivo {preparation.prefix}{explicit_num} ya está usado por otra factura local.",
+                code="duplicate_document_number",
+                status_code=409,
+            )
     reserve_resources(invoice)
     with transaction.atomic():
         # Serializa la creación del intento sobre la factura para que dos solicitudes

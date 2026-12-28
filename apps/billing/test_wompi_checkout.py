@@ -593,3 +593,92 @@ class WompiCheckoutTests(APITestCase):
         self.assertEqual(_normalize_matias_mobile("3003117559"), "3003117559")
         self.assertEqual(_normalize_matias_mobile("12345"), "")
         self.assertEqual(_normalize_matias_mobile(""), "")
+
+    def test_resolve_company_matias_catalog_fields_maps_cc_and_natural_person(self):
+        from unittest.mock import patch
+        from apps.billing.wompi_provisioning import resolve_company_matias_catalog_fields
+
+        fake_catalogs = {
+            "countries": [{"id": 45, "country_name": "Colombia", "abbreviation_A2": "CO"}],
+            "departments": [{"id": 20, "name_department": "Meta"}],
+            "cities": [{"id": 50001, "name_city": "Villavicencio", "department_id": 20}],
+            "identity_documents": [
+                {"id": 3, "abbreviation": "CC", "code": "13", "document_name": "Cédula de ciudadanía"},
+                {"id": 6, "abbreviation": "NIT", "code": "31", "document_name": "NIT"},
+            ],
+            "organization_types": [
+                {"id": 1, "code": "1", "type_organization": "Persona Jurídica"},
+                {"id": 2, "code": "2", "type_organization": "Persona Natural"},
+            ],
+        }
+        with patch("apps.companies.serializers.fetch_catalogs", return_value=fake_catalogs):
+            res = resolve_company_matias_catalog_fields(
+                "sandbox",
+                {
+                    "document_type": "CC",
+                    "person_type": "natural",
+                    "department": "Meta",
+                    "city": "Villavicencio",
+                },
+            )
+            self.assertEqual(res["identity_document_id"], "3")
+            self.assertEqual(res["identity_document_code"], "CC")
+            self.assertEqual(res["organization_type_id"], "2")
+            self.assertEqual(res["organization_type_code"], "2")
+            self.assertEqual(res["country_id"], "45")
+            self.assertEqual(res["department_id"], "20")
+            self.assertEqual(res["city_id"], "50001")
+
+    def test_update_company_sends_put_when_only_fiscal_ids_change(self):
+        import json
+        from unittest.mock import MagicMock, patch
+        from apps.companies.models import Company, CompanyProviderLink
+        from apps.companies.services import CompanyApplicationService
+
+        company = Company.objects.create(
+            tenant=None,
+            environment="sandbox",
+            legal_name="HENNESY",
+            nit="1006858288",
+            email="fiscal.test@nuvvi.co",
+            owner_first_name="Alejandro",
+            owner_last_name="Martinez",
+            country_id="45",
+            city_id="50001",
+            address="Calle 1",
+            mobile="3003117559",
+            identity_document_id="6",
+            identity_document_code="NIT",
+            organization_type_id="1",
+            organization_type_code="1",
+            local_status=Company.LOCAL_ACTIVE,
+        )
+        CompanyProviderLink.objects.create(
+            company=company,
+            provider=CompanyProviderLink.PROVIDER_MATIAS,
+            environment="sandbox",
+            matias_company_id="99",
+            matias_client_uuid="uuid-alejandro-99",
+            enabled_in_provider=True,
+            provider_status=CompanyProviderLink.STATUS_REGISTERED,
+        )
+        fake_client = MagicMock()
+        fake_client.update_company.return_value = {"ok": True, "status_code": 200, "data": {"success": True}}
+        fake_client.get_company.return_value = {"ok": True, "status_code": 200, "data": {"data": {"client_uuid": "uuid-alejandro-99", "company_name": "HENNESY", "dni": "1006858288", "email": "fiscal.test@nuvvi.co", "is_active": 1}}}
+
+        service = CompanyApplicationService(environment="sandbox", user=None, request=None)
+        service.client = fake_client
+        service.update_company(
+            company,
+            data={
+                "identity_document_id": "3",
+                "identity_document_code": "CC",
+                "organization_type_id": "2",
+                "organization_type_code": "2",
+                "organization_type_name": "Persona Natural",
+            },
+        )
+        self.assertTrue(fake_client.update_company.called)
+        sent_records = json.loads(fake_client.update_company.call_args.kwargs["payload"]["records"])
+        self.assertEqual(sent_records["identity_document_id"], 3)
+        self.assertEqual(sent_records["type_organization_id"], 2)

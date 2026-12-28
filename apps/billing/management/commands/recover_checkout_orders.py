@@ -17,12 +17,25 @@ class Command(BaseCommand):
         parser.add_argument(
             "--retry-invoices",
             action="store_true",
-            help="Reintenta enriquecer y emitir facturas en borrador para órdenes aprobadas.",
+            help="Reintenta enriquecer y emitir facturas en borrador o rechazadas para órdenes aprobadas.",
+        )
+        parser.add_argument(
+            "--document-number",
+            type=int,
+            default=None,
+            help="Consecutivo explícito (POST /invoice) para resolver colisiones de numeración sin tocar documentos previos.",
+        )
+        parser.add_argument(
+            "--sync-client",
+            action="store_true",
+            help="Resuelve IDs reales de catálogos MATIAS (CC/NIT, persona natural/jurídica, ciudad) y actualiza el cliente en MATIAS.",
         )
 
     def handle(self, *args, **options):
         ref = (options.get("reference") or "").strip()
         retry_invoices = bool(options.get("retry_invoices"))
+        doc_number = options.get("document_number")
+        sync_client = bool(options.get("sync_client"))
         qs = CheckoutOrder.objects.filter(status=CheckoutOrder.Status.APPROVED).order_by("created_at")
         if ref:
             qs = qs.filter(reference=ref)
@@ -36,18 +49,61 @@ class Command(BaseCommand):
                 or not order.provisioned_subscription_id
                 or not order.welcome_email_sent_at
             )
-            if not needs_work and not retry_invoices and not ref:
+            if not needs_work and not retry_invoices and not sync_client and not ref:
                 continue
             processed += 1
             try:
                 updated = provision_customer_account_for_order(order.id)
+                if sync_client and updated and updated.provisioned_company_id:
+                    from apps.billing.wompi_provisioning import (
+                        _sync_company_and_quota_with_matias,
+                        resolve_company_matias_catalog_fields,
+                    )
+
+                    company = updated.provisioned_company
+                    billing = updated.billing_data or {}
+                    cat = resolve_company_matias_catalog_fields(company.environment, billing)
+                    changed_fields: list[str] = []
+                    for field in (
+                        "identity_document_id",
+                        "identity_document_code",
+                        "identity_document_name",
+                        "organization_type_id",
+                        "organization_type_code",
+                        "organization_type_name",
+                        "country_id",
+                        "department_id",
+                        "city_id",
+                    ):
+                        val = cat.get(field) or ""
+                        if val and getattr(company, field, "") != val:
+                            setattr(company, field, val)
+                            changed_fields.append(field)
+                    if changed_fields:
+                        changed_fields.append("updated_at")
+                        company.save(update_fields=changed_fields)
+                    if updated.provisioned_subscription:
+                        _sync_company_and_quota_with_matias(company, updated.provisioned_subscription, updated)
+                    self.stdout.write(
+                        f"CLIENT {updated.reference} · company={company.id} "
+                        f"doc={company.identity_document_code}({company.identity_document_id}) "
+                        f"org={company.organization_type_name}({company.organization_type_id}) "
+                        f"city={company.city_id}"
+                    )
                 if retry_invoices and updated and updated.provisioned_subscription_id:
                     from apps.invoicing.platform_issuer import create_subscription_invoice_for_order
 
-                    inv = create_subscription_invoice_for_order(updated, auto_emit=True, actor=None)
+                    inv = create_subscription_invoice_for_order(
+                        updated,
+                        auto_emit=True,
+                        actor=None,
+                        document_number=doc_number,
+                    )
                     self.stdout.write(
                         f"INVOICE {updated.reference} · id={getattr(inv, 'id', None)} "
-                        f"status={getattr(inv, 'status', None)} cufe={bool(getattr(inv, 'cufe', ''))}"
+                        f"status={getattr(inv, 'status', None)} "
+                        f"number={getattr(inv, 'prefix', '')}{getattr(inv, 'document_number', '')} "
+                        f"cufe={bool(getattr(inv, 'cufe', ''))}"
                     )
                 if updated and updated.provisioned_subscription_id:
                     recovered += 1
