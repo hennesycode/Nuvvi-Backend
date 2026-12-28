@@ -495,3 +495,41 @@ class WompiCheckoutTests(APITestCase):
         self.assertTrue(status_res.data["order"]["provisioned"])
         self.assertTrue(status_res.data["order"]["account_created"])
         self.assertTrue(status_res.data["order"]["subscription_created"])
+
+    def test_invoice_snapshot_resolves_real_matias_city_and_department_ids(self):
+        from unittest.mock import patch
+        from apps.invoicing.platform_issuer import _resolve_matias_customer_fiscal_ids
+
+        fake_catalogs = {
+            "countries": [{"id": 45, "country_name": "Colombia", "abbreviation_A2": "CO"}],
+            "departments": [{"id": 20, "name_department": "Meta"}],
+            "cities": [
+                {"id": 50001, "name_city": "Villavicencio", "department_id": 20},
+                {"id": 11001, "name_city": "Bogotá D.C.", "department_id": 11},
+            ],
+            "identity_documents": [
+                {"id": 3, "abbreviation": "CC", "code": "13"},
+                {"id": 6, "abbreviation": "NIT", "code": "31"},
+            ],
+        }
+        with patch("apps.companies.serializers.fetch_catalogs", return_value=fake_catalogs):
+            resolved = _resolve_matias_customer_fiscal_ids(
+                "sandbox",
+                doc_type="CC",
+                department_name="Meta",
+                city_name="Villavicencio",
+                customer_company=None,
+            )
+            self.assertEqual(resolved["identity_document_id"], "3")
+            self.assertEqual(resolved["country_id"], "45")
+            self.assertEqual(resolved["department_id"], "20")
+            self.assertEqual(resolved["city_id"], "50001")
+
+            missing = _resolve_matias_customer_fiscal_ids(
+                "sandbox",
+                doc_type="CC",
+                department_name="Meta",
+                city_name="Ciudad Inexistente",
+                customer_company=None,
+            )
+            self.assertEqual(missing["city_id"], "")

@@ -14,9 +14,15 @@ class Command(BaseCommand):
             default="",
             help="Referencia específica de CheckoutOrder (opcional).",
         )
+        parser.add_argument(
+            "--retry-invoices",
+            action="store_true",
+            help="Reintenta enriquecer y emitir facturas en borrador para órdenes aprobadas.",
+        )
 
     def handle(self, *args, **options):
         ref = (options.get("reference") or "").strip()
+        retry_invoices = bool(options.get("retry_invoices"))
         qs = CheckoutOrder.objects.filter(status=CheckoutOrder.Status.APPROVED).order_by("created_at")
         if ref:
             qs = qs.filter(reference=ref)
@@ -30,11 +36,19 @@ class Command(BaseCommand):
                 or not order.provisioned_subscription_id
                 or not order.welcome_email_sent_at
             )
-            if not needs_work and not ref:
+            if not needs_work and not retry_invoices and not ref:
                 continue
             processed += 1
             try:
                 updated = provision_customer_account_for_order(order.id)
+                if retry_invoices and updated and updated.provisioned_subscription_id:
+                    from apps.invoicing.platform_issuer import create_subscription_invoice_for_order
+
+                    inv = create_subscription_invoice_for_order(updated, auto_emit=True, actor=None)
+                    self.stdout.write(
+                        f"INVOICE {updated.reference} · id={getattr(inv, 'id', None)} "
+                        f"status={getattr(inv, 'status', None)} cufe={bool(getattr(inv, 'cufe', ''))}"
+                    )
                 if updated and updated.provisioned_subscription_id:
                     recovered += 1
                     self.stdout.write(

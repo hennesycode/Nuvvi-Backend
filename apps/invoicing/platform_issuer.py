@@ -524,43 +524,199 @@ def _log_subscription_invoice_skipped(*, subscription, reference: str, payment_i
     )
 
 
+def _norm_lookup_text(value: str | None) -> str:
+    import unicodedata
+
+    raw = unicodedata.normalize("NFKD", str(value or "").strip().lower())
+    return " ".join("".join(ch for ch in raw if not unicodedata.combining(ch)).split())
+
+
+def _resolve_matias_customer_fiscal_ids(
+    env: str,
+    *,
+    doc_type: str,
+    department_name: str,
+    city_name: str,
+    customer_company: Company | None = None,
+) -> dict[str, str]:
+    """Resuelve IDs fiscales reales del adquiriente usando la ficha sincronizada y catálogos MATIAS.
+
+    Nunca inventa IDs: si un dato no existe en catálogos ni en la empresa, queda vacío
+    para que las validaciones fail-closed de prepare_invoice lo reporten claramente.
+    """
+    result = {
+        "identity_document_id": str(getattr(customer_company, "identity_document_id", "") or "").strip(),
+        "country_id": str(getattr(customer_company, "country_id", "") or "").strip(),
+        "department_id": str(getattr(customer_company, "department_id", "") or "").strip(),
+        "city_id": str(getattr(customer_company, "city_id", "") or "").strip(),
+        "tax_regime_id": str(getattr(customer_company, "accounting_regime_id", "") or "").strip(),
+        "tax_level_id": str(getattr(customer_company, "fiscal_regime_id", "") or "").strip(),
+    }
+
+    if all(result[k] for k in ("identity_document_id", "country_id", "city_id")):
+        return result
+
+    try:
+        from apps.companies.serializers import fetch_catalogs
+
+        catalogs = fetch_catalogs(env)
+    except Exception as exc:
+        logger.warning("Could not load MATIAS catalogs for invoice snapshot env=%s error=%s", env, exc)
+        return result
+
+    # 1. Tipo de documento
+    if not result["identity_document_id"] and doc_type:
+        doc_code_map = {"NIT": "31", "CC": "13", "CE": "22", "TI": "12", "PP": "41", "DIE": "47"}
+        expected_code = doc_code_map.get(doc_type.upper(), "")
+        for row in catalogs.get("identity_documents") or []:
+            abbr = str(row.get("abbreviation") or "").strip().upper()
+            code = str(row.get("code") or "").strip()
+            if (abbr and abbr == doc_type.upper()) or (expected_code and code == expected_code):
+                row_id = str(row.get("id") or "").strip()
+                if row_id:
+                    result["identity_document_id"] = row_id
+                    break
+
+    # 2. País (Colombia)
+    if not result["country_id"]:
+        for row in catalogs.get("countries") or []:
+            cname = _norm_lookup_text(row.get("country_name") or row.get("name") or "")
+            abbr = str(row.get("abbreviation_A2") or row.get("code") or "").strip().upper()
+            if cname == "colombia" or abbr == "CO":
+                row_id = str(row.get("id") or "").strip()
+                if row_id:
+                    result["country_id"] = row_id
+                    break
+
+    # 3. Departamento
+    target_dept = _norm_lookup_text(department_name)
+    if not result["department_id"] and target_dept:
+        for row in catalogs.get("departments") or []:
+            dname = _norm_lookup_text(row.get("name_department") or row.get("name") or row.get("label") or "")
+            if dname and (dname == target_dept or target_dept in dname or dname in target_dept):
+                row_id = str(row.get("id") or "").strip()
+                if row_id:
+                    result["department_id"] = row_id
+                    break
+
+    # 4. Municipio / Ciudad (prioriza coincidencia dentro del departamento resuelto)
+    target_city = _norm_lookup_text(city_name)
+    if not result["city_id"] and target_city:
+        cities = catalogs.get("cities") or []
+        exact_matches: list[dict] = []
+        dept_matches: list[dict] = []
+        for row in cities:
+            cname = _norm_lookup_text(row.get("name_city") or row.get("name") or row.get("label") or "")
+            if not cname:
+                continue
+            if cname == target_city:
+                exact_matches.append(row)
+                row_dept = str(row.get("department_id") or "").strip()
+                if result["department_id"] and row_dept == result["department_id"]:
+                    dept_matches.append(row)
+        chosen = dept_matches[0] if dept_matches else (exact_matches[0] if len(exact_matches) == 1 else None)
+        if chosen is None and exact_matches and not result["department_id"]:
+            chosen = exact_matches[0]
+        if chosen:
+            row_id = str(chosen.get("id") or "").strip()
+            if row_id:
+                result["city_id"] = row_id
+            if not result["department_id"] and chosen.get("department_id"):
+                result["department_id"] = str(chosen.get("department_id")).strip()
+
+    return result
+
+
 def _auto_emit_platform_invoice(invoice: SalesInvoice, *, platform_company: Company, customer_snapshot: dict, email: str, reference: str, actor=None) -> SalesInvoice:
     try:
         from .emission import emission_enabled_for, process_attempt, start_emission
         from .fiscal import fetch_resolutions, prepare_invoice
 
-        if emission_enabled_for(platform_company):
-            res_data = fetch_resolutions(platform_company, sync=False)
-            active_res = next((r for r in (res_data.get("resolutions") or []) if r.get("active")), None)
-            if not active_res:
-                logger.warning(
-                    "Platform invoice auto-emit skipped ref=%s reason=no_active_resolution env=%s",
-                    reference,
-                    platform_company.environment,
-                )
-            elif not customer_snapshot.get("identity_document_id"):
-                logger.warning(
-                    "Platform invoice auto-emit skipped ref=%s reason=missing_identity_document_id doc_code=%s",
-                    reference,
-                    customer_snapshot.get("identity_document_code"),
-                )
-            else:
-                prep = prepare_invoice(
-                    invoice,
-                    resolution_id=active_res["id"],
-                    user=actor,
-                    send_email=bool(email),
-                    graphic_representation=True,
-                )
-                if prep.get("prepared"):
-                    attempt = start_emission(invoice, actor=actor)
-                    process_attempt(attempt.id)
-                    invoice.refresh_from_db()
-        else:
+        if not emission_enabled_for(platform_company):
             logger.warning(
                 "Platform invoice auto-emit skipped ref=%s reason=emission_disabled env=%s",
                 reference,
                 platform_company.environment,
+            )
+            write_audit_log(
+                actor=actor,
+                action="platform_subscription_invoice_auto_emit_deferred",
+                entity="invoicing.SalesInvoice",
+                entity_id=None,
+                status=AuditLog.STATUS_WARNING,
+                message=f"Factura {reference} quedó en borrador: emisión deshabilitada en {platform_company.environment}.",
+                metadata={"invoice_id": str(invoice.id), "reference": reference, "reason": "emission_disabled"},
+            )
+            return invoice
+
+        res_data = fetch_resolutions(platform_company, sync=False)
+        active_res = next((r for r in (res_data.get("resolutions") or []) if r.get("active")), None)
+        if not active_res:
+            logger.warning(
+                "Platform invoice auto-emit skipped ref=%s reason=no_active_resolution env=%s",
+                reference,
+                platform_company.environment,
+            )
+            write_audit_log(
+                actor=actor,
+                action="platform_subscription_invoice_auto_emit_deferred",
+                entity="invoicing.SalesInvoice",
+                entity_id=None,
+                status=AuditLog.STATUS_WARNING,
+                message=f"Factura {reference} quedó en borrador: sin resolución activa en {platform_company.environment}.",
+                metadata={"invoice_id": str(invoice.id), "reference": reference, "reason": "no_active_resolution"},
+            )
+            return invoice
+
+        if not customer_snapshot.get("identity_document_id") or not customer_snapshot.get("city_id"):
+            missing = []
+            if not customer_snapshot.get("identity_document_id"):
+                missing.append("identity_document_id")
+            if not customer_snapshot.get("city_id"):
+                missing.append("city_id")
+            logger.warning(
+                "Platform invoice auto-emit skipped ref=%s reason=missing_fiscal_ids missing=%s",
+                reference,
+                missing,
+            )
+            write_audit_log(
+                actor=actor,
+                action="platform_subscription_invoice_prep_blocked",
+                entity="invoicing.SalesInvoice",
+                entity_id=None,
+                status=AuditLog.STATUS_WARNING,
+                message=f"Factura {reference} quedó en borrador: faltan datos fiscales del adquiriente ({', '.join(missing)}).",
+                metadata={"invoice_id": str(invoice.id), "reference": reference, "missing": missing},
+            )
+            return invoice
+
+        prep = prepare_invoice(
+            invoice,
+            resolution_id=active_res["id"],
+            user=actor,
+            send_email=bool(email),
+            graphic_representation=True,
+        )
+        if prep.get("prepared"):
+            attempt = start_emission(invoice, actor=actor)
+            process_attempt(attempt.id)
+            invoice.refresh_from_db()
+        else:
+            blocking = prep.get("blocking") or []
+            logger.warning(
+                "Platform invoice prep blocked ref=%s invoice=%s blocking=%s",
+                reference,
+                invoice.id,
+                blocking,
+            )
+            write_audit_log(
+                actor=actor,
+                action="platform_subscription_invoice_prep_blocked",
+                entity="invoicing.SalesInvoice",
+                entity_id=None,
+                status=AuditLog.STATUS_WARNING,
+                message=f"Factura {reference} bloqueada en preparación fiscal: {' | '.join(str(b) for b in blocking[:3])}",
+                metadata={"invoice_id": str(invoice.id), "reference": reference, "blocking": blocking},
             )
     except Exception as exc:  # noqa: BLE001 - fail-closed: factura queda lista en borrador
         write_audit_log(
@@ -597,13 +753,6 @@ def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, acto
     env = resolve_platform_environment(order.environment)
     company, _ = get_or_init_platform_issuer(env, actor=actor)
 
-    existing = SalesInvoice.objects.filter(
-        company=company,
-        customer_snapshot__checkout_order_reference=order.reference,
-    ).first()
-    if existing:
-        return existing
-
     billing = order.billing_data or {}
     doc_type = str(billing.get("document_type") or "NIT").upper()
     doc_num = "".join(ch for ch in str(billing.get("document_number") or "") if ch.isdigit())
@@ -612,6 +761,43 @@ def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, acto
     phone = "".join(ch for ch in str(billing.get("phone") or "") if ch.isdigit())[-10:]
     address = str(billing.get("address") or "").strip()[:255]
     person_type = str(billing.get("person_type") or "juridica").lower()
+    department_name = str(billing.get("department") or "").strip()
+    city_name = str(billing.get("city") or "").strip()
+    customer_company = getattr(order, "provisioned_company", None)
+
+    resolved_ids = _resolve_matias_customer_fiscal_ids(
+        env,
+        doc_type=doc_type,
+        department_name=department_name,
+        city_name=city_name,
+        customer_company=customer_company,
+    )
+
+    existing = SalesInvoice.objects.filter(
+        company=company,
+        customer_snapshot__checkout_order_reference=order.reference,
+    ).first()
+    if existing:
+        if existing.status == SalesInvoice.STATUS_DRAFT:
+            snap = dict(existing.customer_snapshot or {})
+            updated_snap = False
+            for field in ("identity_document_id", "country_id", "department_id", "city_id", "tax_regime_id", "tax_level_id"):
+                if not snap.get(field) and resolved_ids.get(field):
+                    snap[field] = resolved_ids[field]
+                    updated_snap = True
+            if updated_snap:
+                existing.customer_snapshot = snap
+                existing.save(update_fields=["customer_snapshot", "updated_at"])
+            if auto_emit:
+                existing = _auto_emit_platform_invoice(
+                    existing,
+                    platform_company=company,
+                    customer_snapshot=snap,
+                    email=snap.get("email") or email,
+                    reference=order.reference,
+                    actor=actor,
+                )
+        return existing
 
     amount_cop = (Decimal(order.amount_in_cents or 0) / Decimal("100")).quantize(Decimal("0.01"))
     if amount_cop <= 0:
@@ -667,33 +853,22 @@ def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, acto
     ]
     computed = compute_document(line_inputs, {})
 
-    identity_document_id = ""
-    try:
-        from apps.companies.serializers import fetch_catalogs
-
-        catalogs = fetch_catalogs(env)
-        doc_code_map = {"NIT": "31", "CC": "13", "CE": "22", "TI": "12", "PP": "41", "DIE": "47"}
-        expected_code = doc_code_map.get(doc_type, "")
-        for row in catalogs.get("identity_documents") or []:
-            abbr = str(row.get("abbreviation") or "").strip().upper()
-            code = str(row.get("code") or "").strip()
-            if (abbr and abbr == doc_type) or (expected_code and code == expected_code):
-                identity_document_id = str(row.get("id") or "")
-                break
-    except Exception:
-        identity_document_id = ""
-
     customer_snapshot = {
         "company_name": legal_name,
         "dni": doc_num,
         "email": email,
-        "identity_document_id": identity_document_id,
+        "identity_document_id": resolved_ids["identity_document_id"],
         "identity_document_code": doc_type,
         "verification_digit": str(billing.get("verification_digit") or ""),
         "type_organization_id": 1 if person_type == "juridica" else 2,
+        "tax_regime_id": resolved_ids["tax_regime_id"] or "2",
+        "tax_level_id": resolved_ids["tax_level_id"] or "5",
+        "country_id": resolved_ids["country_id"] or "45",
+        "department_id": resolved_ids["department_id"],
+        "city_id": resolved_ids["city_id"],
         "address": address,
-        "department_name": str(billing.get("department") or ""),
-        "city_name": str(billing.get("city") or ""),
+        "department_name": department_name,
+        "city_name": city_name,
         "mobile": f"+57{phone}" if phone else "",
         "skip_inventory_deduction": True,
         "source": "wompi_subscription_checkout",
