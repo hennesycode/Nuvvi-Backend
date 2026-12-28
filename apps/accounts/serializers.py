@@ -197,6 +197,10 @@ class PasswordChangeSerializer(serializers.Serializer):
         return value
 
     def validate(self, attrs):
+        if attrs["password"] == attrs["current_password"]:
+            raise serializers.ValidationError(
+                {"password": "La nueva contraseña debe ser diferente a tu contraseña temporal o actual."}
+            )
         if attrs["password"] != attrs["password_confirm"]:
             raise serializers.ValidationError({"password_confirm": "Las contraseñas no coinciden."})
         validate_password(attrs["password"], self.context["request"].user)

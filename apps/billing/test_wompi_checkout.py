@@ -208,8 +208,24 @@ class WompiCheckoutTests(APITestCase):
         self.assertEqual(login_res.status_code, 200, login_res.data)
         self.assertTrue(login_res.data["user"]["must_change_password"])
 
-        # Changing password clears must_change_password and forces re-login
+        # Before changing password, portal access is blocked and reusing temp password is rejected
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {login_res.data['access']}")
+        portal_blocked = self.client.get("/api/auth/portal-context/")
+        self.assertEqual(portal_blocked.status_code, 403, portal_blocked.data)
+        self.assertEqual(portal_blocked.data.get("code"), "password_change_required")
+
+        same_pwd_res = self.client.post(
+            "/api/auth/change-password/",
+            {
+                "current_password": temp_password,
+                "password": temp_password,
+                "password_confirm": temp_password,
+            },
+            format="json",
+        )
+        self.assertEqual(same_pwd_res.status_code, 400, same_pwd_res.data)
+
+        # Changing password clears must_change_password and invalidates existing refresh tokens
         pwd_res = self.client.post(
             "/api/auth/change-password/",
             {
@@ -223,6 +239,33 @@ class WompiCheckoutTests(APITestCase):
         user.refresh_from_db()
         self.assertTrue(user.check_password("PasswordFuerte2026*"))
         self.assertFalse(user.must_change_password)
+        self.client.credentials()
+
+        # Refresh token from temporary session is blacklisted
+        refresh_res = self.client.post(
+            "/api/auth/token/refresh/",
+            {"refresh": login_res.data["refresh"]},
+            format="json",
+        )
+        self.assertEqual(refresh_res.status_code, 401, refresh_res.data)
+
+        # Old temporary password no longer works; new password logs in without modal flag
+        old_login = self.client.post(
+            "/api/auth/token/",
+            {"email": "1020345678", "password": temp_password},
+            format="json",
+        )
+        self.assertEqual(old_login.status_code, 401)
+        new_login = self.client.post(
+            "/api/auth/token/",
+            {"email": "1020345678", "password": "PasswordFuerte2026*"},
+            format="json",
+        )
+        self.assertEqual(new_login.status_code, 200, new_login.data)
+        self.assertFalse(new_login.data["user"]["must_change_password"])
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {new_login.data['access']}")
+        portal_ok = self.client.get("/api/auth/portal-context/")
+        self.assertEqual(portal_ok.status_code, 200, portal_ok.data)
         self.client.credentials()
 
         # Idempotency: re-syncing APPROVED must NOT send a duplicate email

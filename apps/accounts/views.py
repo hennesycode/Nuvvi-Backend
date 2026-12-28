@@ -357,6 +357,22 @@ class PortalContextView(APIView):
         from apps.tenants.models import TenantUser
 
         user = request.user
+        auth = getattr(request, "auth", None)
+        is_impersonating = bool(auth and getattr(auth, "get", None) and auth.get("impersonating"))
+        if (
+            user.must_change_password
+            and not user.is_staff
+            and not user.is_superuser
+            and not is_impersonating
+        ):
+            return Response(
+                {
+                    "detail": "Debes actualizar tu contraseña temporal antes de acceder a tu cuenta.",
+                    "code": "password_change_required",
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         companies_qs = (
             Company.objects.select_related("tenant")
             .filter(archived_at__isnull=True)
