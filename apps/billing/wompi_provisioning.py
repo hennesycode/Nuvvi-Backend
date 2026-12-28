@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
 from datetime import timedelta
 from decimal import Decimal
@@ -214,6 +215,62 @@ def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[st
     return tenant, company
 
 
+logger = logging.getLogger(__name__)
+
+
+def _extract_order_pricing(order: CheckoutOrder) -> dict:
+    snapshot = order.wompi_response_snapshot if isinstance(order.wompi_response_snapshot, dict) else {}
+    pricing = snapshot.get("pricing") if isinstance(snapshot.get("pricing"), dict) else {}
+    plan_cents = int(pricing.get("plan_amount_in_cents") or order.amount_in_cents or 0)
+    cert_cents = int(pricing.get("certificate_amount_in_cents") or 0)
+    if plan_cents + cert_cents != int(order.amount_in_cents or 0) or plan_cents <= 0:
+        plan_cents = int(order.amount_in_cents or 0)
+        cert_cents = 0
+    return {
+        "plan_amount_in_cents": plan_cents,
+        "certificate_amount_in_cents": cert_cents,
+        "certificate_included": bool(pricing.get("certificate_included", False)),
+        "total_amount_in_cents": int(order.amount_in_cents or 0),
+    }
+
+
+def _send_transactional_email(*, to_email: str, subject: str, text_message: str, html_message: str) -> str:
+    """Usa Brevo API cuando está configurada en producción; cae a Django send_mail en dev/tests."""
+    provider_name = str(getattr(settings, "EMAIL_DELIVERY_PROVIDER", "brevo") or "brevo").strip().lower()
+    brevo_key = str(getattr(settings, "BREVO_API_KEY", "") or "").strip()
+    from_email = str(
+        getattr(settings, "EMAIL_FROM_ADDRESS", "") or getattr(settings, "DEFAULT_FROM_EMAIL", "") or "no-reply@nuvvi.cloud"
+    ).strip()
+    from_name = str(getattr(settings, "EMAIL_FROM_NAME", "") or "NUVVI").strip()
+    reply_to = str(getattr(settings, "EMAIL_REPLY_TO", "") or "").strip()
+
+    if provider_name == "brevo" and brevo_key:
+        from apps.invoicing.email_providers import EmailMessagePayload, get_email_provider
+
+        provider = get_email_provider()
+        return provider.send(
+            EmailMessagePayload(
+                to=[to_email],
+                subject=subject,
+                html_body=html_message,
+                text_body=text_message,
+                from_email=from_email,
+                from_name=from_name,
+                reply_to=reply_to,
+            )
+        )
+
+    send_mail(
+        subject,
+        text_message,
+        settings.DEFAULT_FROM_EMAIL,
+        [to_email],
+        html_message=html_message,
+        fail_silently=False,
+    )
+    return "django-mail-sent"
+
+
 def _ensure_active_subscription(
     order: CheckoutOrder, tenant: Tenant, company: Company
 ) -> Subscription | None:
@@ -232,6 +289,9 @@ def _ensure_active_subscription(
     )
     period_end = add_billing_period(paid_at, cycle, anchor_day=paid_at.day)
     paid_amount = (Decimal(order.amount_in_cents) / Decimal("100")).quantize(Decimal("0.01"))
+    pricing = _extract_order_pricing(order)
+    plan_amount = (Decimal(pricing["plan_amount_in_cents"]) / Decimal("100")).quantize(Decimal("0.01"))
+    cert_amount = (Decimal(pricing["certificate_amount_in_cents"]) / Decimal("100")).quantize(Decimal("0.01"))
 
     subscription = Subscription(
         tenant=tenant,
@@ -245,14 +305,14 @@ def _ensure_active_subscription(
         currency=order.currency or "COP",
         auto_renew=False,
     )
-    # Snapshot catalog price when it matches the paid amount so renewals automatically pick up future plan price updates
+    # Snapshot del precio recurrente del plan (sin incluir el certificado anual de pago único).
     from apps.subscriptions.services import resolve_catalog_base_price
 
     catalog_price = resolve_catalog_base_price(subscription, plan=plan, bundle=bundle, cycle=cycle)
-    if catalog_price is not None and catalog_price == paid_amount:
+    if catalog_price is not None and catalog_price == plan_amount:
         subscription.snapshot_current_plan()
     else:
-        subscription.snapshot_current_plan(agreed_price=paid_amount)
+        subscription.snapshot_current_plan(agreed_price=plan_amount)
     subscription.save()
 
     # Record verified external Wompi payment (passes SubscriptionPayment.clean())
@@ -274,6 +334,9 @@ def _ensure_active_subscription(
             "wompi_transaction_id": order.wompi_transaction_id,
             "wompi_status": "APPROVED",
             "payment_method_type": order.wompi_payment_type,
+            "plan_amount": str(plan_amount),
+            "certificate_amount": str(cert_amount),
+            "certificate_included_annual": pricing["certificate_included"],
         },
         externally_verified_at=paid_at,
         paid_at=paid_at,
@@ -289,6 +352,8 @@ def _ensure_active_subscription(
             "order_reference": order.reference,
             "wompi_transaction_id": order.wompi_transaction_id,
             "amount": str(paid_amount),
+            "plan_amount": str(plan_amount),
+            "certificate_amount": str(cert_amount),
             "currency": order.currency or "COP",
             "period_start": paid_at.isoformat(),
             "period_end": period_end.isoformat(),
@@ -361,10 +426,27 @@ def _send_plan_activated_email(
     billing_email = str((order.billing_data or {}).get("email") or user.email)
     username = user.username or user.identification_number or user.email
     cycle_label = "Anual" if order.billing_cycle == "yearly" else "Mensual"
+    pricing = _extract_order_pricing(order)
+    plan_label = _format_cop(pricing["plan_amount_in_cents"])
+    cert_cents = pricing["certificate_amount_in_cents"]
+    cert_label = _format_cop(cert_cents) if cert_cents > 0 else ("Incluido" if pricing["certificate_included"] else "")
     paid_label = _format_cop(order.amount_in_cents)
     paid_at_label = _format_bogota_datetime(order.paid_at or timezone.now())
     next_payment_label = (
         _format_bogota_date(subscription.current_period_end) if subscription else "Por confirmar"
+    )
+    cert_text_line = (
+        f"- Certificado digital anual: {cert_label}{' COP' if cert_cents > 0 else ''}\n"
+        if cert_label
+        else ""
+    )
+    cert_html_row = (
+        f"""<tr>
+                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Certificado digital anual</td>
+                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;font-weight:700;color:{'#102F4B' if cert_cents > 0 else '#178C68'};">{escape(cert_label)}{' COP' if cert_cents > 0 else ''}</td>
+                </tr>"""
+        if cert_label
+        else ""
     )
     docs_quota = compute_base_quota(subscription) if subscription else 0
     docs_label = f"{docs_quota:,} documentos incluidos".replace(",", ".") if docs_quota > 0 else "Según plan contratado"
@@ -403,10 +485,11 @@ def _send_plan_activated_email(
         f"Hola {user.full_name},\n\n"
         f"¡Gracias por tu compra! Tu plan {order.offer_name} ({cycle_label}) ha sido activado.\n\n"
         f"DETALLE DEL PLAN\n"
-        f"- Plan: {order.offer_name} ({cycle_label})\n"
+        f"- Plan: {order.offer_name} ({cycle_label}) — {plan_label} COP\n"
+        f"{cert_text_line}"
         f"- Estado: Activo y pagado\n"
         f"- Capacidad: {docs_label}\n"
-        f"- Valor pagado: {paid_label} COP\n"
+        f"- Total pagado: {paid_label} COP\n"
         f"- Referencia: {order.reference}\n"
         f"- Fecha de activación: {paid_at_label}\n"
         f"- Próxima fecha de pago: {next_payment_label}\n\n"
@@ -449,7 +532,12 @@ def _send_plan_activated_email(
                   <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;font-weight:700;color:#102F4B;">{escape(docs_label)}</td>
                 </tr>
                 <tr>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Valor pagado</td>
+                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Suscripción ({cycle_label})</td>
+                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;font-weight:700;color:#102F4B;">{escape(plan_label)} COP</td>
+                </tr>
+                {cert_html_row}
+                <tr>
+                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Total pagado</td>
                   <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;font-weight:700;color:#246FC1;">{escape(paid_label)} COP</td>
                 </tr>
                 <tr>
@@ -488,13 +576,11 @@ def _send_plan_activated_email(
       </div>
     </div>
     """
-    send_mail(
-        subject,
-        text_message,
-        settings.DEFAULT_FROM_EMAIL,
-        [user.email],
+    return _send_transactional_email(
+        to_email=user.email,
+        subject=subject,
+        text_message=text_message,
         html_message=html_message,
-        fail_silently=False,
     )
 
 
@@ -664,9 +750,15 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
 
     if user is not None and not order.welcome_email_sent_at:
         try:
-            _send_plan_activated_email(order, user, subscription, token_to_send)
+            delivery_ref = _send_plan_activated_email(order, user, subscription, token_to_send)
             order.welcome_email_sent_at = timezone.now()
             order.save(update_fields=["welcome_email_sent_at", "updated_at"])
+            logger.info(
+                "Checkout welcome email sent ref=%s email=%s delivery_ref=%s",
+                order.reference,
+                user.email,
+                delivery_ref,
+            )
             write_audit_log(
                 action="checkout_plan_activated_email_sent",
                 entity="billing.CheckoutOrder",
@@ -677,10 +769,17 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
                     "reference": order.reference,
                     "email": user.email,
                     "username": user.username,
+                    "delivery_ref": delivery_ref,
                     "subscription_id": subscription.id if subscription else None,
                 },
             )
         except Exception as exc:
+            logger.error(
+                "Checkout welcome email FAILED ref=%s email=%s error=%s",
+                order.reference,
+                user.email,
+                exc,
+            )
             write_audit_log(
                 action="checkout_plan_activated_email_failed",
                 entity="billing.CheckoutOrder",

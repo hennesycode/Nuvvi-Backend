@@ -24,6 +24,7 @@ from apps.companies.services import calculate_nit_verification_digit
 from apps.dian.matias_service import decrypt_secret
 from apps.leads.models import Lead, LeadActivity
 from apps.plans.models import Plan, PlanBundle
+from apps.plans.pricing import compute_online_certificate_fee
 
 from .models import CheckoutOrder, WompiGatewayConfig
 from .wompi_provisioning import provision_customer_account_for_order, resolve_account_holder
@@ -206,6 +207,43 @@ def _fetch_merchant_acceptance(cfg: WompiGatewayConfig) -> dict[str, Any]:
     return {}
 
 
+def _build_offer_pricing(
+    *,
+    kind: str,
+    offer_id: int,
+    name: str,
+    billing_cycle: str,
+    plan_price: Decimal | str | None,
+    base_certificate_fee: Decimal | str | None,
+    certificate_included_annual: bool,
+) -> dict[str, Any] | None:
+    plan_cents = _to_cents(plan_price)
+    if plan_cents <= 0:
+        return None
+    if billing_cycle == "monthly":
+        cert_amount = compute_online_certificate_fee(base_certificate_fee)
+        cert_cents = _to_cents(cert_amount)
+        cert_included = False
+    else:
+        cert_amount = Decimal("0.00")
+        cert_cents = 0
+        cert_included = bool(certificate_included_annual)
+    total_cents = plan_cents + cert_cents
+    total_price = (Decimal(total_cents) / Decimal("100")).quantize(Decimal("0.01"))
+    return {
+        "kind": kind,
+        "id": offer_id,
+        "name": name,
+        "plan_amount_in_cents": plan_cents,
+        "plan_price": f"{(Decimal(plan_cents) / Decimal('100')):.2f}",
+        "certificate_amount_in_cents": cert_cents,
+        "certificate_price": f"{cert_amount:.2f}",
+        "certificate_included": cert_included,
+        "amount_in_cents": total_cents,
+        "price": f"{total_price:.2f}",
+    }
+
+
 def _resolve_offer(offer_kind: str, offer_id: int, billing_cycle: str) -> dict[str, Any] | None:
     if billing_cycle not in ("monthly", "yearly"):
         return None
@@ -218,16 +256,15 @@ def _resolve_offer(offer_kind: str, offer_id: int, billing_cycle: str) -> dict[s
         if not bundle or bundle.quote_only:
             return None
         price = bundle.monthly_price if billing_cycle == "monthly" else bundle.yearly_price
-        cents = _to_cents(price)
-        if cents <= 0:
-            return None
-        return {
-            "kind": "bundle",
-            "id": bundle.id,
-            "name": f"Combo {bundle.name}",
-            "amount_in_cents": cents,
-            "price": str(price),
-        }
+        return _build_offer_pricing(
+            kind="bundle",
+            offer_id=bundle.id,
+            name=f"Combo {bundle.name}",
+            billing_cycle=billing_cycle,
+            plan_price=price,
+            base_certificate_fee=bundle.billing_plan.monthly_certificate_fee,
+            certificate_included_annual=bool(bundle.billing_plan.certificate_included_annual),
+        )
 
     plan = Plan.objects.filter(
         pk=offer_id,
@@ -237,16 +274,15 @@ def _resolve_offer(offer_kind: str, offer_id: int, billing_cycle: str) -> dict[s
     if not plan or plan.quote_only:
         return None
     price = plan.monthly_price if billing_cycle == "monthly" else plan.yearly_price
-    cents = _to_cents(price)
-    if cents <= 0:
-        return None
-    return {
-        "kind": "plan",
-        "id": plan.id,
-        "name": plan.name,
-        "amount_in_cents": cents,
-        "price": str(price),
-    }
+    return _build_offer_pricing(
+        kind="plan",
+        offer_id=plan.id,
+        name=plan.name,
+        billing_cycle=billing_cycle,
+        plan_price=price,
+        base_certificate_fee=plan.monthly_certificate_fee,
+        certificate_included_annual=bool(plan.certificate_included_annual),
+    )
 
 
 def _validate_billing_data(raw: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
@@ -372,12 +408,17 @@ def _sync_order_status(order: CheckoutOrder, tx_data: dict[str, Any]) -> Checkou
     order.wompi_status_raw = raw_status[:40]
     order.status = mapped
     order.status_message = str(tx_data.get("status_message") or "")[:300]
-    order.wompi_response_snapshot = {
+    prev_snapshot = order.wompi_response_snapshot if isinstance(order.wompi_response_snapshot, dict) else {}
+    existing_pricing = prev_snapshot.get("pricing") if isinstance(prev_snapshot.get("pricing"), dict) else None
+    next_snapshot = {
         "id": tx_data.get("id"),
         "status": raw_status,
         "payment_method_type": tx_data.get("payment_method_type"),
         "finalized_at": tx_data.get("finalized_at"),
     }
+    if existing_pricing:
+        next_snapshot["pricing"] = existing_pricing
+    order.wompi_response_snapshot = next_snapshot
     if mapped == CheckoutOrder.Status.APPROVED and not order.paid_at:
         order.paid_at = timezone.now()
     order.save()
@@ -441,6 +482,11 @@ def _serialize_public_order(order: CheckoutOrder) -> dict[str, Any]:
         else holder.get("document_number", "")
     )
     method_meta = next((m for m in WOMPI_METHODS_CATALOG if m["key"] == order.selected_method_key), None)
+    snapshot = order.wompi_response_snapshot if isinstance(order.wompi_response_snapshot, dict) else {}
+    pricing = snapshot.get("pricing") if isinstance(snapshot.get("pricing"), dict) else {}
+    plan_cents = int(pricing.get("plan_amount_in_cents") or order.amount_in_cents)
+    cert_cents = int(pricing.get("certificate_amount_in_cents") or 0)
+    cert_included = bool(pricing.get("certificate_included", False))
     return {
         "id": str(order.id),
         "reference": order.reference,
@@ -452,6 +498,12 @@ def _serialize_public_order(order: CheckoutOrder) -> dict[str, Any]:
         "currency": order.currency,
         "amount_in_cents": order.amount_in_cents,
         "amount_cop": order.amount_in_cents // 100,
+        "pricing_summary": {
+            "plan_amount_in_cents": plan_cents,
+            "certificate_amount_in_cents": cert_cents,
+            "certificate_included": cert_included,
+            "total_amount_in_cents": order.amount_in_cents,
+        },
         "selected_method_key": order.selected_method_key,
         "selected_method_label": method_meta["label"] if method_meta else (order.wompi_payment_type or "Wompi"),
         "wompi_payment_type": order.wompi_payment_type,
@@ -668,6 +720,16 @@ class PublicCheckoutOrderCreateView(APIView):
             status=CheckoutOrder.Status.PENDING,
             billing_data=billing_data,
             account_data=account_data,
+            wompi_response_snapshot={
+                "pricing": {
+                    "plan_amount_in_cents": resolved["plan_amount_in_cents"],
+                    "plan_price": resolved["plan_price"],
+                    "certificate_amount_in_cents": resolved["certificate_amount_in_cents"],
+                    "certificate_price": resolved["certificate_price"],
+                    "certificate_included": resolved["certificate_included"],
+                    "total_amount_in_cents": resolved["amount_in_cents"],
+                }
+            },
         )
 
         if lead:
@@ -678,7 +740,9 @@ class PublicCheckoutOrderCreateView(APIView):
                 "id": resolved["id"],
                 "name": resolved["name"],
                 "billingCycle": billing_cycle,
-                "price": resolved["price"],
+                "price": resolved["plan_price"],
+                "certificatePrice": resolved["certificate_price"],
+                "totalPrice": resolved["price"],
                 "quoteOnly": False,
             }
             lead.last_activity_at = timezone.now()

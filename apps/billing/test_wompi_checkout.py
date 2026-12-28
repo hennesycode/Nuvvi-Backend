@@ -268,3 +268,91 @@ class WompiCheckoutTests(APITestCase):
             sent_payload = http_mock.call_args.kwargs["payload"]
             self.assertEqual(sent_payload["payment_method"]["user_type"], "PERSON")
             self.assertEqual(sent_payload["customer_data"]["phone_number"], "+573001234567")
+
+    @override_settings(
+        EMAIL_DELIVERY_PROVIDER="brevo",
+        BREVO_API_KEY="xkeysib-test-key",
+        EMAIL_FROM_ADDRESS="facturacion@nuvvi.cloud",
+        EMAIL_FROM_NAME="NUVVI",
+    )
+    def test_monthly_plan_charges_certificate_with_hidden_adjustment_and_sends_brevo_email(self):
+        from decimal import Decimal
+        from unittest.mock import patch
+        from apps.billing.wompi_checkout import _resolve_offer, _sync_order_status
+        from apps.invoicing.platform_issuer import create_subscription_invoice_for_order
+        from apps.plans.pricing import compute_online_certificate_fee
+
+        self.plan.monthly_price = Decimal("49900.00")
+        self.plan.yearly_price = Decimal("499000.00")
+        self.plan.monthly_certificate_fee = Decimal("119000.00")
+        self.plan.certificate_included_annual = True
+        self.plan.save()
+
+        self.assertEqual(compute_online_certificate_fee(Decimal("119000.00")), Decimal("126140.00"))
+
+        monthly = _resolve_offer("plan", self.plan.id, "monthly")
+        self.assertEqual(monthly["plan_amount_in_cents"], 4990000)
+        self.assertEqual(monthly["certificate_amount_in_cents"], 12614000)
+        self.assertEqual(monthly["amount_in_cents"], 17604000)
+        self.assertFalse(monthly["certificate_included"])
+
+        yearly = _resolve_offer("plan", self.plan.id, "yearly")
+        self.assertEqual(yearly["plan_amount_in_cents"], 49900000)
+        self.assertEqual(yearly["certificate_amount_in_cents"], 0)
+        self.assertEqual(yearly["amount_in_cents"], 49900000)
+        self.assertTrue(yearly["certificate_included"])
+
+        order = CheckoutOrder.objects.create(
+            reference="NVV-CERT-001",
+            offer_kind="plan",
+            offer_id=self.plan.id,
+            offer_name=self.plan.name,
+            billing_cycle="monthly",
+            currency="COP",
+            amount_in_cents=monthly["amount_in_cents"],
+            selected_method_key="nequi",
+            wompi_payment_type="NEQUI",
+            billing_data={
+                "person_type": "juridica",
+                "document_type": "NIT",
+                "document_number": "901234567",
+                "legal_name": "Empresa Certificado SAS",
+                "email": "facturas@certificado.co",
+                "phone": "3001234567",
+                "department": "Meta",
+                "city": "Villavicencio",
+                "address": "Cra 1 # 2-3",
+                "tax_regime": "responsable_iva",
+            },
+            wompi_response_snapshot={
+                "pricing": {
+                    "plan_amount_in_cents": monthly["plan_amount_in_cents"],
+                    "plan_price": monthly["plan_price"],
+                    "certificate_amount_in_cents": monthly["certificate_amount_in_cents"],
+                    "certificate_price": monthly["certificate_price"],
+                    "certificate_included": False,
+                    "total_amount_in_cents": monthly["amount_in_cents"],
+                }
+            },
+        )
+
+        with patch("apps.invoicing.email_providers.BrevoEmailProvider.send", return_value="brevo-msg-999") as brevo_send:
+            _sync_order_status(order, {"id": "tx-cert-1", "status": "APPROVED", "payment_method_type": "NEQUI"})
+            order.refresh_from_db()
+            self.assertEqual(order.wompi_response_snapshot["pricing"]["certificate_amount_in_cents"], 12614000)
+            self.assertTrue(brevo_send.called)
+            email_payload = brevo_send.call_args.args[0]
+            self.assertIn("126.140", email_payload.text_body)
+            self.assertNotIn("6%", email_payload.text_body)
+            self.assertNotIn("6%", email_payload.html_body)
+
+        sub = order.provisioned_subscription
+        self.assertEqual(sub.price_snapshot, Decimal("49900.00"))
+        payment = sub.payments.get(provider="wompi")
+        self.assertEqual(payment.amount, Decimal("176040.00"))
+        self.assertEqual(payment.external_evidence["certificate_amount"], "126140.00")
+
+        inv = create_subscription_invoice_for_order(order, auto_emit=False)
+        self.assertIsNotNone(inv)
+        self.assertEqual(inv.lines.count(), 2)
+        self.assertEqual(inv.total, Decimal("176040.00"))

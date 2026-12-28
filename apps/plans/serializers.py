@@ -5,6 +5,7 @@ from django.db.models import Max
 from drf_spectacular.utils import extend_schema_field, inline_serializer
 from rest_framework import serializers
 from .models import Capability, Plan, PlanBundle, PlanCategory
+from .pricing import compute_online_certificate_fee
 
 
 class PlanCategorySerializer(serializers.ModelSerializer):
@@ -39,6 +40,7 @@ class PlanSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source="category.name", read_only=True, allow_null=True)
     validated_capabilities = serializers.SerializerMethodField()
     plan_capabilities = serializers.SerializerMethodField()
+    checkout_certificate_fee = serializers.SerializerMethodField()
 
     class Meta:
         model = Plan
@@ -94,6 +96,10 @@ class PlanSerializer(serializers.ModelSerializer):
                 "validation_status": assignment.capability.validation_status,
             },
         } for assignment in obj.plan_capabilities.select_related("capability").all()]
+
+    @extend_schema_field(serializers.DecimalField(max_digits=12, decimal_places=2))
+    def get_checkout_certificate_fee(self, obj):
+        return f"{compute_online_certificate_fee(obj.monthly_certificate_fee):.2f}"
 
     def validate_features(self, value):
         if not isinstance(value, list):
@@ -216,11 +222,22 @@ class PlanBundleSerializer(serializers.ModelSerializer):
     payroll_plan_details = PlanSerializer(source="payroll_plan", read_only=True)
     monthly_price = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True, allow_null=True)
     yearly_price = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True, allow_null=True)
+    certificate_included_annual = serializers.BooleanField(source="billing_plan.certificate_included_annual", read_only=True)
+    checkout_certificate_fee = serializers.SerializerMethodField()
 
     class Meta:
         model = PlanBundle
-        fields = ["id", "slug", "name", "short_description", "billing_plan", "payroll_plan", "billing_plan_details", "payroll_plan_details", "monthly_price", "yearly_price", "discount_percent", "display_order", "commercial_status", "is_active", "quote_only", "features"]
+        fields = [
+            "id", "slug", "name", "short_description", "billing_plan", "payroll_plan",
+            "billing_plan_details", "payroll_plan_details", "monthly_price", "yearly_price",
+            "certificate_included_annual", "checkout_certificate_fee",
+            "discount_percent", "display_order", "commercial_status", "is_active", "quote_only", "features",
+        ]
         read_only_fields = ["id", "commercial_status", "is_active"]
+
+    @extend_schema_field(serializers.DecimalField(max_digits=12, decimal_places=2))
+    def get_checkout_certificate_fee(self, obj):
+        return f"{compute_online_certificate_fee(obj.billing_plan.monthly_certificate_fee):.2f}"
 
     def validate(self, attrs):
         billing_plan = attrs.get("billing_plan", getattr(self.instance, "billing_plan", None))
@@ -240,6 +257,10 @@ class PlanBundleSerializer(serializers.ModelSerializer):
             if not quote and (plan.quote_only or plan.monthly_price is None or plan.yearly_price is None):
                 raise serializers.ValidationError({field: "El componente debe tener precios definidos para ambos períodos."})
         return attrs
+
+    @extend_schema_field(serializers.DecimalField(max_digits=12, decimal_places=2))
+    def get_checkout_certificate_fee(self, obj):
+        return f"{compute_online_certificate_fee(obj.monthly_certificate_fee):.2f}"
 
     def validate_features(self, value):
         if value is None:

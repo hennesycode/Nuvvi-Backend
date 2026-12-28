@@ -12,7 +12,10 @@ Reglas arquitectónicas clave:
 from __future__ import annotations
 
 from decimal import Decimal
+import logging
 import uuid
+
+logger = logging.getLogger(__name__)
 
 from django.conf import settings
 from django.db import transaction
@@ -529,7 +532,19 @@ def _auto_emit_platform_invoice(invoice: SalesInvoice, *, platform_company: Comp
         if emission_enabled_for(platform_company):
             res_data = fetch_resolutions(platform_company, sync=False)
             active_res = next((r for r in (res_data.get("resolutions") or []) if r.get("active")), None)
-            if active_res and customer_snapshot.get("identity_document_id"):
+            if not active_res:
+                logger.warning(
+                    "Platform invoice auto-emit skipped ref=%s reason=no_active_resolution env=%s",
+                    reference,
+                    platform_company.environment,
+                )
+            elif not customer_snapshot.get("identity_document_id"):
+                logger.warning(
+                    "Platform invoice auto-emit skipped ref=%s reason=missing_identity_document_id doc_code=%s",
+                    reference,
+                    customer_snapshot.get("identity_document_code"),
+                )
+            else:
                 prep = prepare_invoice(
                     invoice,
                     resolution_id=active_res["id"],
@@ -541,6 +556,12 @@ def _auto_emit_platform_invoice(invoice: SalesInvoice, *, platform_company: Comp
                     attempt = start_emission(invoice, actor=actor)
                     process_attempt(attempt.id)
                     invoice.refresh_from_db()
+        else:
+            logger.warning(
+                "Platform invoice auto-emit skipped ref=%s reason=emission_disabled env=%s",
+                reference,
+                platform_company.environment,
+            )
     except Exception as exc:  # noqa: BLE001 - fail-closed: factura queda lista en borrador
         write_audit_log(
             actor=actor,
@@ -596,6 +617,16 @@ def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, acto
     if amount_cop <= 0:
         return None
 
+    snapshot = order.wompi_response_snapshot if isinstance(order.wompi_response_snapshot, dict) else {}
+    pricing = snapshot.get("pricing") if isinstance(snapshot.get("pricing"), dict) else {}
+    plan_cents = int(pricing.get("plan_amount_in_cents") or order.amount_in_cents or 0)
+    cert_cents = int(pricing.get("certificate_amount_in_cents") or 0)
+    if plan_cents + cert_cents != int(order.amount_in_cents or 0) or plan_cents <= 0:
+        plan_cents = int(order.amount_in_cents or 0)
+        cert_cents = 0
+    plan_amount_cop = (Decimal(plan_cents) / Decimal("100")).quantize(Decimal("0.01"))
+    cert_amount_cop = (Decimal(cert_cents) / Decimal("100")).quantize(Decimal("0.01"))
+
     charge_iva = is_platform_issuer_iva_responsible(company)
     taxes = (
         [{"tax_id": "1", "code": "01", "name": "IVA", "rate": Decimal("19.00"), "fixed_amount": Decimal("0")}]
@@ -603,25 +634,60 @@ def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, acto
         else []
     )
     cycle_label = "Anual" if order.billing_cycle == "yearly" else "Mensual"
-    service_name = f"Suscripción {order.offer_name} ({cycle_label})"
-    service_desc = f"Servicio SaaS NUVVI · {order.offer_name} · Ciclo {cycle_label} · Ref. {order.reference}"
 
-    line_input = {
-        "quantity": Decimal("1.00"),
-        "unit_price": amount_cop,
-        "price_includes_tax": charge_iva,
-        "taxes": taxes,
-        "discount_type": "",
-        "discount_value": Decimal("0"),
-        "tax_behavior": "taxed" if charge_iva else "excluded",
-    }
-    computed = compute_document([line_input], {})
-    calc_line = computed["lines"][0]
+    line_specs = [
+        {
+            "name": f"Suscripción {order.offer_name} ({cycle_label})",
+            "sku": "SAAS-NUVVI",
+            "desc": f"Servicio SaaS NUVVI · {order.offer_name} · Ciclo {cycle_label} · Ref. {order.reference}",
+            "amount": plan_amount_cop,
+        }
+    ]
+    if cert_amount_cop > 0:
+        line_specs.append(
+            {
+                "name": "Certificado digital anual",
+                "sku": "CERT-DIAN-12M",
+                "desc": f"Certificado digital de firma electrónica DIAN (vigencia 12 meses) · Ref. {order.reference}",
+                "amount": cert_amount_cop,
+            }
+        )
+
+    line_inputs = [
+        {
+            "quantity": Decimal("1.00"),
+            "unit_price": spec["amount"],
+            "price_includes_tax": charge_iva,
+            "taxes": taxes,
+            "discount_type": "",
+            "discount_value": Decimal("0"),
+            "tax_behavior": "taxed" if charge_iva else "excluded",
+        }
+        for spec in line_specs
+    ]
+    computed = compute_document(line_inputs, {})
+
+    identity_document_id = ""
+    try:
+        from apps.companies.serializers import fetch_catalogs
+
+        catalogs = fetch_catalogs(env)
+        doc_code_map = {"NIT": "31", "CC": "13", "CE": "22", "TI": "12", "PP": "41", "DIE": "47"}
+        expected_code = doc_code_map.get(doc_type, "")
+        for row in catalogs.get("identity_documents") or []:
+            abbr = str(row.get("abbreviation") or "").strip().upper()
+            code = str(row.get("code") or "").strip()
+            if (abbr and abbr == doc_type) or (expected_code and code == expected_code):
+                identity_document_id = str(row.get("id") or "")
+                break
+    except Exception:
+        identity_document_id = ""
 
     customer_snapshot = {
         "company_name": legal_name,
         "dni": doc_num,
         "email": email,
+        "identity_document_id": identity_document_id,
         "identity_document_code": doc_type,
         "verification_digit": str(billing.get("verification_digit") or ""),
         "type_organization_id": 1 if person_type == "juridica" else 2,
@@ -661,41 +727,42 @@ def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, acto
             created_by=actor,
             version=1,
         )
-        line = SalesInvoiceLine.objects.create(
-            invoice=invoice,
-            product=None,
-            variant=None,
-            product_name=service_name[:200],
-            variant_sku="SAAS-NUVVI",
-            variant_label="",
-            description=service_desc[:500],
-            unit_code="94",
-            unit_name="Unidad",
-            tax_behavior="taxed" if charge_iva else "excluded",
-            quantity=Decimal("1.00"),
-            unit_price=amount_cop,
-            net_unit_price=calc_line["net_unit_price"],
-            price_includes_tax=charge_iva,
-            gross_amount=calc_line["gross_amount"],
-            discount_percent=Decimal("0"),
-            discount_amount=calc_line["discount_amount"],
-            global_discount_amount=calc_line["global_discount_amount"],
-            net_amount=calc_line["net_amount"],
-            tax_amount=calc_line["tax_amount"],
-            total=calc_line["total"],
-            position=0,
-        )
-        for tax in calc_line["taxes"]:
-            SalesInvoiceLineTax.objects.create(
-                line=line,
-                tax_id=tax["tax_id"],
-                code=tax["code"],
-                name=tax["name"],
-                rate=tax["rate"],
-                kind=tax["kind"],
-                taxable_base=tax["taxable_base"],
-                amount=tax["amount"],
+        for pos, (spec, calc_line) in enumerate(zip(line_specs, computed["lines"])):
+            line = SalesInvoiceLine.objects.create(
+                invoice=invoice,
+                product=None,
+                variant=None,
+                product_name=spec["name"][:200],
+                variant_sku=spec["sku"],
+                variant_label="",
+                description=spec["desc"][:500],
+                unit_code="94",
+                unit_name="Unidad",
+                tax_behavior="taxed" if charge_iva else "excluded",
+                quantity=Decimal("1.00"),
+                unit_price=spec["amount"],
+                net_unit_price=calc_line["net_unit_price"],
+                price_includes_tax=charge_iva,
+                gross_amount=calc_line["gross_amount"],
+                discount_percent=Decimal("0"),
+                discount_amount=calc_line["discount_amount"],
+                global_discount_amount=calc_line["global_discount_amount"],
+                net_amount=calc_line["net_amount"],
+                tax_amount=calc_line["tax_amount"],
+                total=calc_line["total"],
+                position=pos,
             )
+            for tax in calc_line["taxes"]:
+                SalesInvoiceLineTax.objects.create(
+                    line=line,
+                    tax_id=tax["tax_id"],
+                    code=tax["code"],
+                    name=tax["name"],
+                    rate=tax["rate"],
+                    kind=tax["kind"],
+                    taxable_base=tax["taxable_base"],
+                    amount=tax["amount"],
+                )
         SalesInvoicePayment.objects.create(
             invoice=invoice,
             payment_method_id=1,
