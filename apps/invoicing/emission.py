@@ -761,8 +761,13 @@ def reconcile_attempt(attempt_id, actor=None):
     return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
 
 
-def _response_confirms_not_found(response: dict | None) -> bool:
-    """Devuelve True solo cuando MATIAS confirma explícitamente que el documento no existe."""
+def _response_confirms_not_found(response: dict | None, *, used_uuid_lookup: bool = True) -> bool:
+    """Devuelve True solo cuando MATIAS confirma explícitamente que el documento no existe.
+
+    Según la documentación oficial de MATIAS (GET /documents/{uuid}):
+    un UUID inexistente responde HTTP 200 con {"dataRecord": null, "success": true}.
+    Cualquier otra respuesta HTTP 200 ambigua permanece fail-closed (False).
+    """
     if not isinstance(response, dict):
         return False
     status_code = response.get("status_code")
@@ -771,6 +776,16 @@ def _response_confirms_not_found(response: dict | None) -> bool:
     if status_code in (0, None) or (isinstance(status_code, int) and (status_code >= 500 or status_code in (401, 403))):
         return False
     data = response.get("data") if isinstance(response.get("data"), dict) else {}
+    if (
+        used_uuid_lookup
+        and status_code == 200
+        and data.get("success") is True
+        and "dataRecord" in data
+        and data.get("dataRecord") is None
+        and not data.get("data")
+        and not data.get("response")
+    ):
+        return True
     msg = str(data.get("message") or response.get("error") or "").lower()
     not_found_markers = ("not found", "no encontrado", "no existe", "does not exist")
     if data.get("success") is False and any(m in msg for m in not_found_markers):
@@ -858,7 +873,8 @@ def resolve_uncertain_invoice_for_retry(invoice, *, actor=None, document_number:
         return {"action": "reconciled_rejected", "invoice": invoice}
 
     # Confirmar ausencia explícita en todos los UUIDs distintos asociados a la factura
-    if not _response_confirms_not_found(raw_resp):
+    used_uuid_lookup = not zip_key and not track_id
+    if not _response_confirms_not_found(raw_resp, used_uuid_lookup=used_uuid_lookup):
         return {
             "action": "still_uncertain",
             "invoice": invoice,
@@ -880,7 +896,7 @@ def resolve_uncertain_invoice_for_retry(invoice, *, actor=None, document_number:
             SalesInvoice.objects.filter(pk=invoice.pk).update(status=SalesInvoice.STATUS_REJECTED, updated_at=timezone.now())
             invoice.refresh_from_db()
             return {"action": "reconciled_rejected", "invoice": invoice}
-        if not _response_confirms_not_found(extra_res.get("response")):
+        if not _response_confirms_not_found(extra_res.get("response"), used_uuid_lookup=True):
             return {
                 "action": "still_uncertain",
                 "invoice": invoice,

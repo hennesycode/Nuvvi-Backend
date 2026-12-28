@@ -758,3 +758,25 @@ class WompiCheckoutTests(APITestCase):
                 invoice.emission_attempts.first().status,
                 InvoiceEmissionAttempt.STATUS_FAILED,
             )
+
+    def test_matias_200_datarecord_null_confirms_not_found_strictly(self):
+        from apps.invoicing.emission import _response_confirms_not_found
+
+        # Documented MATIAS contract for missing UUID on GET /documents/{uuid}
+        self.assertTrue(
+            _response_confirms_not_found(
+                {"ok": True, "status_code": 200, "data": {"dataRecord": None, "success": True}}
+            )
+        )
+        # Must NOT match when used on /status/zip or /status/document
+        self.assertFalse(
+            _response_confirms_not_found(
+                {"ok": True, "status_code": 200, "data": {"dataRecord": None, "success": True}},
+                used_uuid_lookup=False,
+            )
+        )
+        # Ambiguous 200 responses remain fail-closed
+        self.assertFalse(_response_confirms_not_found({"ok": True, "status_code": 200, "data": {"success": True}}))
+        self.assertFalse(_response_confirms_not_found({"ok": True, "status_code": 200, "data": {"dataRecord": {}, "success": True}}))
+        self.assertFalse(_response_confirms_not_found({"ok": True, "status_code": 200, "data": {"dataRecord": None, "success": False}}))
+        self.assertFalse(_response_confirms_not_found({"ok": True, "status_code": 200, "data": {"dataRecord": None, "data": {"id": 1}, "success": True}}))
