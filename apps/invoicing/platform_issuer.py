@@ -655,7 +655,7 @@ def _auto_emit_platform_invoice(
             prepare_invoice,
             resolve_next_free_document_number,
         )
-        from .models import InvoiceFiscalPreparation
+        from .models import InvoiceEmissionAttempt, InvoiceFiscalPreparation
 
         if not emission_enabled_for(platform_company):
             logger.warning(
@@ -715,89 +715,133 @@ def _auto_emit_platform_invoice(
             )
             return invoice
 
-        # Siempre resuelve el próximo consecutivo libre real (local + MATIAS GET /documents)
-        # para no colisionar con documentos ya validados (ej. FEV1/FEV2/FEV3) cuando /auto-increment
-        # quedó desfasado respecto a envíos previos con POST /invoice.
-        effective_doc_number = document_number
-        if effective_doc_number is None:
-            next_info = resolve_next_free_document_number(
-                platform_company,
-                active_res,
-                exclude_invoice_id=invoice.pk,
+        # Serializa reserva de consecutivo + preparación + creación del intento en una sola
+        # transacción atómica (bloqueando emisor y factura). Así webhook y polling nunca pueden
+        # invalidar la preparación de otro proceso ni reservar el mismo consecutivo.
+        attempt_to_process = None
+        with transaction.atomic():
+            locked_company = Company.objects.select_for_update().get(pk=platform_company.pk)
+            locked_inv = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
+
+            if locked_inv.status == SalesInvoice.STATUS_VALIDATED:
+                return locked_inv
+
+            active_attempt = (
+                locked_inv.emission_attempts.filter(
+                    status__in=(InvoiceEmissionAttempt.STATUS_QUEUED, InvoiceEmissionAttempt.STATUS_SENDING)
+                )
+                .order_by("-attempt_number")
+                .first()
             )
-            if not next_info.get("ok"):
-                logger.warning(
-                    "Platform invoice auto-emit deferred ref=%s reason=%s error=%s",
+            if active_attempt is not None:
+                logger.info(
+                    "Platform invoice already has active attempt ref=%s invoice=%s attempt=%s status=%s",
                     reference,
-                    next_info.get("reason"),
-                    next_info.get("error"),
+                    locked_inv.id,
+                    active_attempt.id,
+                    active_attempt.status,
                 )
-                write_audit_log(
-                    actor=actor,
-                    action="platform_subscription_invoice_auto_emit_deferred",
-                    entity="invoicing.SalesInvoice",
-                    entity_id=None,
-                    status=AuditLog.STATUS_WARNING,
-                    message=f"Factura {reference} quedó en borrador: no se pudo confirmar el próximo consecutivo libre ({next_info.get('reason')}).",
-                    error_message=str(next_info.get("error") or "")[:300],
-                    metadata={"invoice_id": str(invoice.id), "reference": reference, "reason": next_info.get("reason")},
+                return locked_inv
+
+            if locked_inv.status == SalesInvoice.STATUS_UNCERTAIN:
+                return locked_inv
+
+            # Reuse a valid existing PREPARED snapshot directly when no explicit new document_number is forced
+            if locked_inv.status == SalesInvoice.STATUS_PREPARED and document_number is None:
+                existing_prep = latest_preparation(locked_inv)
+                existing_doc_num = (existing_prep.payload or {}).get("document_number") if existing_prep else None
+                if (
+                    existing_prep is not None
+                    and existing_prep.invoice_version == locked_inv.version
+                    and existing_doc_num is not None
+                ):
+                    attempt_to_process = start_emission(locked_inv, existing_prep, actor=actor)
+                else:
+                    locked_inv.status = SalesInvoice.STATUS_DRAFT
+                    locked_inv.save(update_fields=["status", "updated_at"])
+            elif locked_inv.status == SalesInvoice.STATUS_PREPARED and document_number is not None:
+                existing_prep = latest_preparation(locked_inv)
+                existing_doc_num = (existing_prep.payload or {}).get("document_number") if existing_prep else None
+                if (
+                    existing_prep is not None
+                    and existing_prep.invoice_version == locked_inv.version
+                    and str(existing_doc_num or "") == str(document_number)
+                ):
+                    attempt_to_process = start_emission(locked_inv, existing_prep, actor=actor)
+                else:
+                    locked_inv.status = SalesInvoice.STATUS_DRAFT
+                    locked_inv.save(update_fields=["status", "updated_at"])
+
+            if attempt_to_process is None:
+                effective_doc_number = document_number
+                if effective_doc_number is None:
+                    next_info = resolve_next_free_document_number(
+                        locked_company,
+                        active_res,
+                        exclude_invoice_id=locked_inv.pk,
+                    )
+                    if not next_info.get("ok"):
+                        logger.warning(
+                            "Platform invoice auto-emit deferred ref=%s reason=%s error=%s",
+                            reference,
+                            next_info.get("reason"),
+                            next_info.get("error"),
+                        )
+                        write_audit_log(
+                            actor=actor,
+                            action="platform_subscription_invoice_auto_emit_deferred",
+                            entity="invoicing.SalesInvoice",
+                            entity_id=None,
+                            status=AuditLog.STATUS_WARNING,
+                            message=f"Factura {reference} quedó en borrador: no se pudo confirmar el próximo consecutivo libre ({next_info.get('reason')}).",
+                            error_message=str(next_info.get("error") or "")[:300],
+                            metadata={"invoice_id": str(locked_inv.id), "reference": reference, "reason": next_info.get("reason")},
+                        )
+                        return locked_inv
+                    effective_doc_number = int(next_info["document_number"])
+                    logger.info(
+                        "Platform invoice selected next free consecutive ref=%s prefix=%s number=%s max_local=%s max_remote=%s",
+                        reference,
+                        next_info.get("prefix") or "",
+                        effective_doc_number,
+                        next_info.get("max_local"),
+                        next_info.get("max_remote"),
+                    )
+
+                prep = prepare_invoice(
+                    locked_inv,
+                    resolution_id=active_res["id"],
+                    user=actor,
+                    send_email=bool(email),
+                    graphic_representation=True,
+                    document_number=effective_doc_number,
                 )
-                return invoice
-            effective_doc_number = int(next_info["document_number"])
-            logger.info(
-                "Platform invoice selected next free consecutive ref=%s prefix=%s number=%s max_local=%s max_remote=%s",
-                reference,
-                next_info.get("prefix") or "",
-                effective_doc_number,
-                next_info.get("max_local"),
-                next_info.get("max_remote"),
-            )
+                if prep.get("prepared"):
+                    preparation = InvoiceFiscalPreparation.objects.get(pk=prep["preparation_id"])
+                    attempt_to_process = start_emission(locked_inv, preparation, actor=actor)
+                else:
+                    blocking = prep.get("blocking") or []
+                    logger.warning(
+                        "Platform invoice prep blocked ref=%s invoice=%s blocking=%s",
+                        reference,
+                        locked_inv.id,
+                        blocking,
+                    )
+                    write_audit_log(
+                        actor=actor,
+                        action="platform_subscription_invoice_prep_blocked",
+                        entity="invoicing.SalesInvoice",
+                        entity_id=None,
+                        status=AuditLog.STATUS_WARNING,
+                        message=f"Factura {reference} bloqueada en preparación fiscal: {' | '.join(str(b) for b in blocking[:3])}",
+                        metadata={"invoice_id": str(locked_inv.id), "reference": reference, "blocking": blocking},
+                    )
+                    return locked_inv
 
-        if invoice.status == SalesInvoice.STATUS_PREPARED:
-            preparation = latest_preparation(invoice)
-            prep_doc_num = (preparation.payload or {}).get("document_number") if preparation else None
-            if (
-                preparation is not None
-                and preparation.invoice_version == invoice.version
-                and str(prep_doc_num or "") == str(effective_doc_number)
-            ):
-                attempt = start_emission(invoice, preparation, actor=actor)
-                process_attempt(attempt.id, actor=actor)
-                invoice.refresh_from_db()
-                return invoice
-            invoice.status = SalesInvoice.STATUS_DRAFT
-            invoice.save(update_fields=["status", "updated_at"])
-
-        prep = prepare_invoice(
-            invoice,
-            resolution_id=active_res["id"],
-            user=actor,
-            send_email=bool(email),
-            graphic_representation=True,
-            document_number=effective_doc_number,
-        )
-        if prep.get("prepared"):
-            preparation = InvoiceFiscalPreparation.objects.get(pk=prep["preparation_id"])
-            attempt = start_emission(invoice, preparation, actor=actor)
-            process_attempt(attempt.id, actor=actor)
+        # Transmisión HTTP hacia MATIAS FUERA del bloqueo de base de datos
+        if attempt_to_process is not None:
+            process_attempt(attempt_to_process.id, actor=actor)
             invoice.refresh_from_db()
-        else:
-            blocking = prep.get("blocking") or []
-            logger.warning(
-                "Platform invoice prep blocked ref=%s invoice=%s blocking=%s",
-                reference,
-                invoice.id,
-                blocking,
-            )
-            write_audit_log(
-                actor=actor,
-                action="platform_subscription_invoice_prep_blocked",
-                entity="invoicing.SalesInvoice",
-                entity_id=None,
-                status=AuditLog.STATUS_WARNING,
-                message=f"Factura {reference} bloqueada en preparación fiscal: {' | '.join(str(b) for b in blocking[:3])}",
-                metadata={"invoice_id": str(invoice.id), "reference": reference, "blocking": blocking},
-            )
     except Exception as exc:  # noqa: BLE001 - fail-closed: factura queda lista en borrador
         write_audit_log(
             actor=actor,
@@ -863,7 +907,7 @@ def create_subscription_invoice_for_order(
         company=company,
         customer_snapshot__checkout_order_reference=order.reference,
     ).first()
-    if existing:
+    if existing is not None:
         if existing.status == SalesInvoice.STATUS_UNCERTAIN and auto_emit:
             from .emission import resolve_uncertain_invoice_for_retry
 
@@ -1004,90 +1048,105 @@ def create_subscription_invoice_for_order(
         "requires_electronic_invoice": True,
     }
 
+    created_new = False
     with transaction.atomic():
-        invoice = SalesInvoice.objects.create(
-            company=company,
-            customer=None,
-            customer_name=legal_name,
-            customer_dni=doc_num,
-            customer_snapshot=customer_snapshot,
-            environment=company.environment,
-            status=SalesInvoice.STATUS_DRAFT,
-            notes=f"Factura generada automáticamente por pago Wompi {order.reference}.",
-            payment_terms=SalesInvoice.PAYMENT_CASH,
-            subtotal_gross=computed["subtotal_gross"],
-            line_discount_total=computed["line_discount_total"],
-            global_discount_total=computed["global_discount_total"],
-            subtotal_net=computed["subtotal_net"],
-            tax_total=computed["tax_total"],
-            total=computed["total"],
-            currency=order.currency or "COP",
-            client_uuid=uuid.uuid4(),
-            quota_state="platform_unlimited",
-            inventory_state="skipped",
-            created_by=actor,
-            version=1,
-        )
-        for pos, (spec, calc_line) in enumerate(zip(line_specs, computed["lines"])):
-            line = SalesInvoiceLine.objects.create(
-                invoice=invoice,
-                product=None,
-                variant=None,
-                product_name=spec["name"][:200],
-                variant_sku=spec["sku"],
-                variant_label="",
-                description=spec["desc"][:500],
-                unit_code="94",
-                unit_name="Unidad",
-                tax_behavior="taxed" if charge_iva else "excluded",
-                quantity=Decimal("1.00"),
-                unit_price=spec["amount"],
-                net_unit_price=calc_line["net_unit_price"],
-                price_includes_tax=charge_iva,
-                gross_amount=calc_line["gross_amount"],
-                discount_percent=Decimal("0"),
-                discount_amount=calc_line["discount_amount"],
-                global_discount_amount=calc_line["global_discount_amount"],
-                net_amount=calc_line["net_amount"],
-                tax_amount=calc_line["tax_amount"],
-                total=calc_line["total"],
-                position=pos,
-            )
-            for tax in calc_line["taxes"]:
-                SalesInvoiceLineTax.objects.create(
-                    line=line,
-                    tax_id=tax["tax_id"],
-                    code=tax["code"],
-                    name=tax["name"],
-                    rate=tax["rate"],
-                    kind=tax["kind"],
-                    taxable_base=tax["taxable_base"],
-                    amount=tax["amount"],
-                )
-        SalesInvoicePayment.objects.create(
-            invoice=invoice,
-            payment_method_id=1,
-            means_payment_id=_wompi_method_to_dian_means(order.selected_method_key),
-            means_payment_name=f"Wompi ({order.selected_method_key or 'online'})",
-            value_paid=computed["total"],
-            reference=order.reference,
-            position=0,
-        )
+        from apps.billing.models import CheckoutOrder
 
-    write_audit_log(
-        actor=actor,
-        action="platform_subscription_invoice_created",
-        entity="invoicing.SalesInvoice",
-        entity_id=None,
-        status=AuditLog.STATUS_SUCCESS,
-        message=f"Factura propia NUVVI creada en borrador para orden Wompi {order.reference}.",
-        metadata={
-            "invoice_id": str(invoice.id),
-            "order_reference": order.reference,
-            "total": str(invoice.total),
-            "charge_iva": charge_iva,
-        },
-    )
+        # Serializa la creación de la factura por orden para que webhook y polling
+        # nunca creen dos SalesInvoice para el mismo CheckoutOrder.
+        CheckoutOrder.objects.select_for_update().get(pk=order.pk)
+        already_created = SalesInvoice.objects.select_for_update().filter(
+            company=company,
+            customer_snapshot__checkout_order_reference=order.reference,
+        ).first()
+        if already_created is not None:
+            invoice = already_created
+        else:
+            created_new = True
+            invoice = SalesInvoice.objects.create(
+                company=company,
+                customer=None,
+                customer_name=legal_name,
+                customer_dni=doc_num,
+                customer_snapshot=customer_snapshot,
+                environment=company.environment,
+                status=SalesInvoice.STATUS_DRAFT,
+                notes=f"Factura generada automáticamente por pago Wompi {order.reference}.",
+                payment_terms=SalesInvoice.PAYMENT_CASH,
+                subtotal_gross=computed["subtotal_gross"],
+                line_discount_total=computed["line_discount_total"],
+                global_discount_total=computed["global_discount_total"],
+                subtotal_net=computed["subtotal_net"],
+                tax_total=computed["tax_total"],
+                total=computed["total"],
+                currency=order.currency or "COP",
+                client_uuid=uuid.uuid4(),
+                quota_state="platform_unlimited",
+                inventory_state="skipped",
+                created_by=actor,
+                version=1,
+            )
+            for pos, (spec, calc_line) in enumerate(zip(line_specs, computed["lines"])):
+                line = SalesInvoiceLine.objects.create(
+                    invoice=invoice,
+                    product=None,
+                    variant=None,
+                    product_name=spec["name"][:200],
+                    variant_sku=spec["sku"],
+                    variant_label="",
+                    description=spec["desc"][:500],
+                    unit_code="94",
+                    unit_name="Unidad",
+                    tax_behavior="taxed" if charge_iva else "excluded",
+                    quantity=Decimal("1.00"),
+                    unit_price=spec["amount"],
+                    net_unit_price=calc_line["net_unit_price"],
+                    price_includes_tax=charge_iva,
+                    gross_amount=calc_line["gross_amount"],
+                    discount_percent=Decimal("0"),
+                    discount_amount=calc_line["discount_amount"],
+                    global_discount_amount=calc_line["global_discount_amount"],
+                    net_amount=calc_line["net_amount"],
+                    tax_amount=calc_line["tax_amount"],
+                    total=calc_line["total"],
+                    position=pos,
+                )
+                for tax in calc_line["taxes"]:
+                    SalesInvoiceLineTax.objects.create(
+                        line=line,
+                        tax_id=tax["tax_id"],
+                        code=tax["code"],
+                        name=tax["name"],
+                        rate=tax["rate"],
+                        kind=tax["kind"],
+                        taxable_base=tax["taxable_base"],
+                        amount=tax["amount"],
+                    )
+            SalesInvoicePayment.objects.create(
+                invoice=invoice,
+                payment_method_id=1,
+                means_payment_id=_wompi_method_to_dian_means(order.selected_method_key),
+                means_payment_name=f"Wompi ({order.selected_method_key or 'online'})",
+                value_paid=computed["total"],
+                reference=order.reference,
+                position=0,
+            )
+
+    if created_new:
+        write_audit_log(
+            actor=actor,
+            action="platform_subscription_invoice_created",
+            entity="invoicing.SalesInvoice",
+            entity_id=None,
+            status=AuditLog.STATUS_SUCCESS,
+            message=f"Factura propia NUVVI creada en borrador para orden Wompi {order.reference}.",
+            metadata={
+                "invoice_id": str(invoice.id),
+                "order_reference": order.reference,
+                "total": str(invoice.total),
+                "charge_iva": charge_iva,
+            },
+        )
 
     if auto_emit:
         invoice = _auto_emit_platform_invoice(

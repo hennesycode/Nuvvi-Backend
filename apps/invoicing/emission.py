@@ -446,14 +446,37 @@ def process_attempt(attempt_id, actor=None):
         release_resources(invoice)
         return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
     preparation = attempt.preparation
-    if not preparation or preparation.status != InvoiceFiscalPreparation.STATUS_PREPARED or preparation.invoice_version != invoice.version:
-        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
-            status=InvoiceEmissionAttempt.STATUS_FAILED,
-            message="La preparación fiscal no corresponde a la versión vigente.",
-            updated_at=timezone.now(),
+    with transaction.atomic():
+        locked_inv = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
+        if locked_inv.status == SalesInvoice.STATUS_VALIDATED:
+            InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+                status=InvoiceEmissionAttempt.STATUS_FAILED,
+                message="La factura ya fue validada por otro intento; no se reenvía.",
+                updated_at=timezone.now(),
+            )
+            return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
+        locked_prep = (
+            InvoiceFiscalPreparation.objects.select_for_update().filter(pk=attempt.preparation_id).first()
+            if attempt.preparation_id
+            else None
         )
-        release_resources(invoice)
-        return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
+        if (
+            not locked_prep
+            or locked_prep.status != InvoiceFiscalPreparation.STATUS_PREPARED
+            or locked_prep.invoice_version != locked_inv.version
+        ):
+            InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+                status=InvoiceEmissionAttempt.STATUS_FAILED,
+                message="La preparación fiscal no corresponde a la versión vigente.",
+                updated_at=timezone.now(),
+            )
+            has_other_active = locked_inv.emission_attempts.exclude(pk=attempt.pk).filter(
+                status__in=(InvoiceEmissionAttempt.STATUS_QUEUED, InvoiceEmissionAttempt.STATUS_SENDING, InvoiceEmissionAttempt.STATUS_VALIDATED)
+            ).exists()
+            if not has_other_active:
+                release_resources(locked_inv)
+            return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
+        preparation = locked_prep
     if attempt.simulated:
         response = _simulated_response(attempt)
     else:
@@ -653,41 +676,11 @@ def start_emission(invoice, preparation, *, actor=None, simulate=False, simulati
                 code="production_not_authorized",
                 status_code=403,
             )
-    if invoice.status not in (SalesInvoice.STATUS_DRAFT, SalesInvoice.STATUS_PREPARED, SalesInvoice.STATUS_REJECTED):
-        raise EmissionError("La factura no está en un estado emisible.", code="invalid_state")
-    if preparation.status != InvoiceFiscalPreparation.STATUS_PREPARED or preparation.invoice_version != invoice.version:
-        raise EmissionError("La preparación fiscal está desactualizada.", code="stale_preparation")
-    if not preparation.payload:
-        raise EmissionError("El payload fiscal está vacío.", code="invalid_payload")
-    if preparation.payload.get("document_number"):
-        try:
-            explicit_num = int(preparation.payload["document_number"])
-        except (TypeError, ValueError):
-            raise EmissionError("El consecutivo explícito no es un entero válido.", code="invalid_payload")
-        if explicit_num <= 0:
-            raise EmissionError("El consecutivo explícito debe ser mayor que cero.", code="invalid_payload")
-        from .fiscal import has_local_invoice_number_collision
-
-        if has_local_invoice_number_collision(
-            invoice.company,
-            environment=invoice.company.environment,
-            prefix=preparation.prefix,
-            document_number=explicit_num,
-            resolution_number=preparation.resolution_number,
-            exclude_invoice_id=invoice.pk,
-        ):
-            raise EmissionError(
-                f"El consecutivo {preparation.prefix}{explicit_num} ya está usado por otra factura local.",
-                code="duplicate_document_number",
-                status_code=409,
-            )
-    reserve_resources(invoice)
     with transaction.atomic():
-        # Serializa la creación del intento sobre la factura para que dos solicitudes
-        # simultáneas de emisión no generen dos transmisiones fiscales del mismo documento.
+        # Serializa la verificación de estado/preparación y la creación del intento sobre la factura
+        # para que dos solicitudes simultáneas (ej. webhook + polling) reutilicen el mismo intento
+        # sin invalidar la preparación vigente ni duplicar transmisiones fiscales.
         locked = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
-        if locked.status not in (SalesInvoice.STATUS_DRAFT, SalesInvoice.STATUS_PREPARED, SalesInvoice.STATUS_REJECTED):
-            raise EmissionError("La factura ya no está en un estado emisible.", code="invalid_state")
         active = (
             locked.emission_attempts.filter(
                 status__in=[InvoiceEmissionAttempt.STATUS_QUEUED, InvoiceEmissionAttempt.STATUS_SENDING]
@@ -697,13 +690,43 @@ def start_emission(invoice, preparation, *, actor=None, simulate=False, simulati
         )
         if active:
             return active
+        if locked.status not in (SalesInvoice.STATUS_DRAFT, SalesInvoice.STATUS_PREPARED, SalesInvoice.STATUS_REJECTED):
+            raise EmissionError("La factura no está en un estado emisible.", code="invalid_state")
+        locked_prep = InvoiceFiscalPreparation.objects.select_for_update().get(pk=preparation.pk)
+        if locked_prep.status != InvoiceFiscalPreparation.STATUS_PREPARED or locked_prep.invoice_version != locked.version:
+            raise EmissionError("La preparación fiscal está desactualizada.", code="stale_preparation")
+        if not locked_prep.payload:
+            raise EmissionError("El payload fiscal está vacío.", code="invalid_payload")
+        if locked_prep.payload.get("document_number"):
+            try:
+                explicit_num = int(locked_prep.payload["document_number"])
+            except (TypeError, ValueError):
+                raise EmissionError("El consecutivo explícito no es un entero válido.", code="invalid_payload")
+            if explicit_num <= 0:
+                raise EmissionError("El consecutivo explícito debe ser mayor que cero.", code="invalid_payload")
+            from .fiscal import has_local_invoice_number_collision
+
+            if has_local_invoice_number_collision(
+                locked.company,
+                environment=locked.company.environment,
+                prefix=locked_prep.prefix,
+                document_number=explicit_num,
+                resolution_number=locked_prep.resolution_number,
+                exclude_invoice_id=locked.pk,
+            ):
+                raise EmissionError(
+                    f"El consecutivo {locked_prep.prefix}{explicit_num} ya está usado por otra factura local.",
+                    code="duplicate_document_number",
+                    status_code=409,
+                )
+        reserve_resources(locked)
         last = locked.emission_attempts.aggregate(value=Max("attempt_number"))["value"] or 0
         attempt = InvoiceEmissionAttempt.objects.create(
             invoice=locked,
             company=locked.company,
             environment=locked.company.environment,
-            preparation=preparation,
-            document_uuid=preparation.document_uuid,
+            preparation=locked_prep,
+            document_uuid=locked_prep.document_uuid,
             attempt_number=last + 1,
             simulated=simulate,
             simulation_scenario=simulation_scenario if simulate else "",

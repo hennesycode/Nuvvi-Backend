@@ -391,33 +391,28 @@ def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[st
 
         catalog_fields = resolve_company_matias_catalog_fields(env, billing)
         if company is None:
-            # Release email on any ARCHIVED company with a different NIT so unique_company_email_per_environment
-            # is respected without touching the archived company's NIT, client_uuid, or history.
+            # NEVER reassign another document's email automatically in checkout/production.
             if billing_email:
                 email_conflict = Company.objects.filter(environment=env, email__iexact=billing_email).first()
                 if email_conflict is not None:
-                    if email_conflict.archived_at is not None and not email_conflict.is_platform_issuer:
-                        freed_email = f"archived-{email_conflict.pk.hex[:8]}-{billing_email}"[:254]
-                        email_conflict.email = freed_email
-                        email_conflict.save(update_fields=["email", "updated_at"])
-                        write_audit_log(
-                            action="checkout_archived_email_released",
-                            entity="companies.Company",
-                            entity_id=None,
-                            status=AuditLog.STATUS_WARNING,
-                            message="Se liberó correo de ficha archivada con otro documento al registrar cliente nuevo por pago Wompi.",
-                            metadata={
-                                "reference": order.reference,
-                                "archived_company_id": str(email_conflict.pk),
-                                "archived_nit": email_conflict.nit,
-                                "new_nit": nit or holder["document_number"],
-                                "new_email_for_archived": freed_email,
-                            },
-                        )
-                    else:
-                        raise ValidationError(
-                            f"El correo {billing_email} ya está asignado a la empresa activa {email_conflict.legal_name} ({email_conflict.nit})."
-                        )
+                    write_audit_log(
+                        action="checkout_email_document_conflict",
+                        entity="companies.Company",
+                        entity_id=None,
+                        status=AuditLog.STATUS_ERROR,
+                        message="Conflicto de correo con otro documento al aprovisionar cliente tras pago Wompi.",
+                        metadata={
+                            "reference": order.reference,
+                            "conflicting_company_id": str(email_conflict.pk),
+                            "conflicting_nit": email_conflict.nit,
+                            "conflicting_archived": bool(email_conflict.archived_at),
+                            "new_nit": nit or holder["document_number"],
+                        },
+                    )
+                    raise ValidationError(
+                        f"El correo {billing_email} ya está registrado con otro número de documento ({email_conflict.nit}). "
+                        "No se reasignó automáticamente; usa otro correo o solicita soporte."
+                    )
             company = Company.objects.create(
                 tenant=tenant,
                 environment=env,
@@ -1199,12 +1194,6 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
         order = CheckoutOrder.objects.select_for_update().filter(pk=order_id).first()
         if not order or order.status != CheckoutOrder.Status.APPROVED:
             return order
-        if (
-            order.provisioned_user_id
-            and order.provisioned_subscription_id
-            and order.welcome_email_sent_at
-        ):
-            return order
 
         holder = resolve_account_holder(order)
         email = holder["email"]
@@ -1218,7 +1207,7 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
         was_user_inactive = False
         if user is None:
             # Match by document number (identification_number) FIRST so a reused email never hijacks
-            # another person's/archived client's account or overwrites their document number.
+            # another person's account or overwrites their document number.
             existing_user = None
             if doc_num:
                 existing_user = User.objects.filter(
@@ -1232,28 +1221,24 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
                     same_doc = not doc_num or not email_user.identification_number or email_user.identification_number == doc_num
                     if same_doc or email_user.is_staff or email_user.is_superuser:
                         existing_user = email_user
-                    elif not email_user.is_active:
-                        # Inactive archived user with a DIFFERENT document: release its email so the
-                        # new client gets a clean account with their own document number.
-                        freed_user_email = f"archived-{email_user.pk}-{email}"[:254]
-                        email_user.email = freed_user_email
-                        email_user.save(update_fields=["email", "updated_at"])
+                    else:
                         write_audit_log(
-                            action="checkout_archived_user_email_released",
+                            action="checkout_user_email_document_conflict",
                             entity="accounts.User",
                             entity_id=email_user.pk,
-                            status=AuditLog.STATUS_WARNING,
-                            message="Se liberó correo de usuario archivado con otro documento al crear cuenta nueva por pago Wompi.",
+                            status=AuditLog.STATUS_ERROR,
+                            message="Conflicto de correo con usuario de otro documento al aprovisionar cuenta tras pago Wompi.",
                             metadata={
                                 "reference": order.reference,
-                                "archived_user_id": email_user.pk,
-                                "archived_document": email_user.identification_number,
+                                "conflicting_user_id": email_user.pk,
+                                "conflicting_document": email_user.identification_number,
+                                "conflicting_active": bool(email_user.is_active),
                                 "new_document": doc_num,
                             },
                         )
-                    else:
                         raise ValidationError(
-                            f"El correo {email} ya pertenece a otro usuario activo con documento {email_user.identification_number}."
+                            f"El correo {email} ya pertenece a otra cuenta con documento {email_user.identification_number}. "
+                            "No se reasignó automáticamente; usa otro correo o solicita soporte."
                         )
             if existing_user:
                 user = existing_user
@@ -1410,30 +1395,64 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
             exc,
         )
 
-    # External side-effects outside DB lock (fail-safe)
+    # External side-effects outside DB lock (each stage checked independently so an already-sent
+    # welcome email NEVER blocks recovery of pending MATIAS sync, quota assignment, or invoice emission).
     if company is not None and subscription is not None:
-        _sync_company_and_quota_with_matias(
-            company,
-            subscription,
-            order,
-            matias_password=token_to_send or None,
+        link = company.provider_links.filter(
+            provider=CompanyProviderLink.PROVIDER_MATIAS,
+            environment=company.environment,
+        ).first()
+        needs_matias_sync = (
+            not link
+            or not link.matias_client_uuid
+            or not link.enabled_in_provider
+            or subscription.matias_sync_status != "synced"
         )
+        if needs_matias_sync:
+            _sync_company_and_quota_with_matias(
+                company,
+                subscription,
+                order,
+                matias_password=token_to_send or None,
+            )
 
-    # Create Nuvvi's own Casa de Software electronic invoice (fail-closed if MATIAS emission disabled)
-    try:
-        from apps.invoicing.platform_issuer import create_subscription_invoice_for_order
+    # Create/emit Nuvvi's own Casa de Software electronic invoice (skip only when already VALIDATED
+    # or when an emission attempt is actively in flight).
+    should_run_invoice = bool(subscription is None or subscription.requires_electronic_invoice)
+    if should_run_invoice:
+        try:
+            from apps.invoicing.models import InvoiceEmissionAttempt, SalesInvoice
+            from apps.invoicing.platform_issuer import (
+                create_subscription_invoice_for_order,
+                get_or_init_platform_issuer,
+                resolve_platform_environment,
+            )
 
-        create_subscription_invoice_for_order(order, auto_emit=True, actor=None)
-    except Exception as exc:
-        write_audit_log(
-            action="checkout_platform_invoice_failed",
-            entity="billing.CheckoutOrder",
-            entity_id=None,
-            status=AuditLog.STATUS_WARNING,
-            message=f"No se pudo crear automáticamente la factura propia para {order.reference}.",
-            error_message=str(exc)[:300],
-            metadata={"reference": order.reference},
-        )
+            plat_env = resolve_platform_environment(order.environment)
+            plat_company, _ = get_or_init_platform_issuer(plat_env, actor=None)
+            inv_existing = SalesInvoice.objects.filter(
+                company=plat_company,
+                customer_snapshot__checkout_order_reference=order.reference,
+            ).first()
+            already_validated = bool(inv_existing and inv_existing.status == SalesInvoice.STATUS_VALIDATED)
+            has_active_attempt = bool(
+                inv_existing
+                and inv_existing.emission_attempts.filter(
+                    status__in=(InvoiceEmissionAttempt.STATUS_QUEUED, InvoiceEmissionAttempt.STATUS_SENDING)
+                ).exists()
+            )
+            if not already_validated and not has_active_attempt:
+                create_subscription_invoice_for_order(order, auto_emit=True, actor=None)
+        except Exception as exc:
+            write_audit_log(
+                action="checkout_platform_invoice_failed",
+                entity="billing.CheckoutOrder",
+                entity_id=None,
+                status=AuditLog.STATUS_WARNING,
+                message=f"No se pudo crear automáticamente la factura propia para {order.reference}.",
+                error_message=str(exc)[:300],
+                metadata={"reference": order.reference},
+            )
 
     # Send exactly ONE unified welcome email (purchase confirmation + access credentials) using an
     # atomic conditional claim so concurrent webhook/polling calls never send duplicate emails.

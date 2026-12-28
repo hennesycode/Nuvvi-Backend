@@ -944,9 +944,22 @@ class CompanyApplicationService:
             detail = self.client.get_company(client_uuid=link.matias_client_uuid)
             if detail.get("ok") and response_success(detail.get("data")):
                 candidate = extract_remote_company(detail.get("data"), default_enabled=link.enabled_in_provider)
-                if candidate.get("client_uuid"):
+                candidate_nit = normalize_nit(candidate.get("nit") or "")
+                company_nit = normalize_nit(company.nit or "")
+                if candidate.get("client_uuid") and (not company_nit or not candidate_nit or candidate_nit == company_nit):
                     remote = candidate
                     list_response = detail
+                elif candidate.get("client_uuid") and company_nit and candidate_nit and candidate_nit != company_nit:
+                    # Link points to a DIFFERENT document in MATIAS: fail closed, never hijack it!
+                    msg = (
+                        f"El vínculo MATIAS {link.matias_client_uuid} pertenece al documento {candidate_nit}, "
+                        f"no a {company_nit}."
+                    )
+                    link.provider_status = CompanyProviderLink.STATUS_SYNC_ERROR
+                    link.last_error_code = "REMOTE_NIT_MISMATCH"
+                    link.last_error_message = msg
+                    link.save(update_fields=["provider_status", "last_error_code", "last_error_message", "updated_at"])
+                    return {"company": company, "link": link, "action": "remote_nit_mismatch", "ok": False, "error": msg}
 
         if remote is None:
             remote, list_response = self.find_remote_match(
@@ -1159,6 +1172,127 @@ class CompanyApplicationService:
             "action": "create_unconfirmed",
             "ok": False,
             "error": link.last_error_message,
+        }
+
+    def release_archived_matias_customer_email(self, *, nit, new_email):
+        """SANDBOX-ONLY explicit helper to free a reused email held by an archived customer.
+
+        Preserves the archived customer's document (NIT/CC), client_uuid, consumptions, and history.
+        Temporarily enables the relationship (required by MATIAS PUT), updates the email,
+        verifies the updated email via GET, and disables the relationship again.
+        NEVER allowed in production and NEVER invoked automatically by checkout.
+        """
+        self.ensure_ready()
+        if self.connection.environment != MatiasConnection.ENVIRONMENT_SANDBOX:
+            raise CompanyValidationError(
+                "Esta utilidad de liberación de correo archivado solo está permitida en ambiente Sandbox."
+            )
+        clean_nit = normalize_nit(nit)
+        clean_new_email = normalize_email(new_email)
+        if not clean_nit or not clean_new_email:
+            raise CompanyValidationError("Debes indicar NIT/documento y el nuevo correo alias.")
+
+        remote, list_res = self.find_remote_match(nit=clean_nit, email="", strict_nit=True)
+        if not list_res.get("ok"):
+            raise CompanyValidationError(list_res.get("error") or "No se pudo consultar el listado de clientes en MATIAS.")
+        if not remote or not remote.get("client_uuid"):
+            raise CompanyValidationError(f"No se encontró cliente remoto en MATIAS Sandbox con documento {clean_nit}.")
+
+        client_uuid = remote["client_uuid"]
+        old_email = remote.get("email") or ""
+        was_disabled = not remote.get("enabled")
+        local_company = Company.objects.filter(environment=self.connection.environment, nit=clean_nit).first()
+
+        if was_disabled:
+            enable_res = self.client.enable_company(client_uuid=client_uuid)
+            enable_ok = bool(enable_res.get("ok") and response_success(enable_res.get("data")))
+            if local_company:
+                self.record_attempt(company=local_company, operation="ENABLE", response=enable_res, method="POST", successful=enable_ok)
+            if not enable_ok:
+                raise CompanyValidationError(enable_res.get("error") or "MATIAS no permitió habilitar temporalmente la ficha archivada.")
+
+        update_ok = False
+        update_error = ""
+        verified_email = ""
+        try:
+            if local_company:
+                records = _build_customer_update_records(local_company, {"email": clean_new_email})
+            else:
+                raw = remote.get("raw") if isinstance(remote.get("raw"), dict) else {}
+                records = {
+                    "country_id": int(raw.get("country_id") or 45),
+                    "dni": clean_nit,
+                    "company_name": str(remote.get("name") or clean_nit).strip(),
+                    "email": clean_new_email,
+                    "address": str(raw.get("address") or "Sin dirección").strip(),
+                    "mobile": _normalize_matias_create_mobile(raw.get("mobile") or "3000000000"),
+                }
+            records["email"] = clean_new_email
+            update_res = self.client.update_company(
+                client_uuid=client_uuid,
+                payload={"records": json.dumps(records, separators=(",", ":"))},
+            )
+            update_ok = bool(update_res.get("ok") and response_success(update_res.get("data")))
+            update_error = "" if update_ok else str(update_res.get("error") or "MATIAS rechazó la actualización del correo.")
+            if local_company:
+                self.record_attempt(company=local_company, operation="UPDATE", response=update_res, method="PUT", successful=update_ok)
+
+            detail = self.client.get_company(client_uuid=client_uuid)
+            if detail.get("ok") and response_success(detail.get("data")):
+                refreshed = extract_remote_company(detail.get("data"), default_enabled=True)
+                verified_email = normalize_email(refreshed.get("email") or "")
+        finally:
+            if was_disabled:
+                disable_res = self.client.disable_company(client_uuid=client_uuid)
+                disable_ok = bool(disable_res.get("ok") and response_success(disable_res.get("data")))
+                if local_company:
+                    self.record_attempt(company=local_company, operation="DISABLE", response=disable_res, method="DELETE", successful=disable_ok)
+
+        # Also check whether the OLD email still appears anywhere in MATIAS customer list
+        still_present_match, _ = self.find_remote_match(nit="", email=old_email, strict_nit=False) if old_email else (None, {})
+        old_email_freed_in_listing = not bool(still_present_match and still_present_match.get("client_uuid") == client_uuid)
+
+        if local_company and update_ok and verified_email == clean_new_email:
+            local_company.email = clean_new_email
+            local_company.save(update_fields=["email", "updated_at"])
+            link = local_company.provider_links.filter(
+                provider=CompanyProviderLink.PROVIDER_MATIAS,
+                environment=self.connection.environment,
+            ).first()
+            if link:
+                link.remote_email = clean_new_email
+                link.enabled_in_provider = not was_disabled
+                link.provider_status = CompanyProviderLink.STATUS_REMOTE_DISABLED if was_disabled else CompanyProviderLink.STATUS_REGISTERED
+                link.last_sync_at = timezone.now()
+                link.save(update_fields=["remote_email", "enabled_in_provider", "provider_status", "last_sync_at", "updated_at"])
+
+        write_audit_log(
+            request=self.request,
+            action="sandbox_archived_matias_email_released",
+            entity="companies.Company",
+            entity_id=local_company.id if local_company else None,
+            status=AuditLog.STATUS_SUCCESS if (update_ok and verified_email == clean_new_email) else AuditLog.STATUS_WARNING,
+            message=f"Liberación explícita de correo archivado en MATIAS Sandbox ({clean_nit}).",
+            error_message=update_error[:300],
+            metadata={
+                "nit": clean_nit,
+                "client_uuid": client_uuid,
+                "old_email": old_email,
+                "new_email": clean_new_email,
+                "verified_email": verified_email,
+                "old_email_freed_in_listing": old_email_freed_in_listing,
+                "was_disabled": was_disabled,
+            },
+        )
+        return {
+            "ok": bool(update_ok and verified_email == clean_new_email),
+            "client_uuid": client_uuid,
+            "nit": clean_nit,
+            "old_email": old_email,
+            "new_email": clean_new_email,
+            "verified_email": verified_email,
+            "old_email_freed_in_listing": old_email_freed_in_listing,
+            "error": update_error,
         }
 
     def recover_remote_company(self, *, nit, email, strict_nit=False):

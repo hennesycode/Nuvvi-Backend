@@ -1113,15 +1113,18 @@ class WompiCheckoutTests(APITestCase):
             self.assertFalse(res_err["ok"])
             self.assertEqual(res_err["reason"], "remote_lookup_failed")
 
-    def test_checkout_reused_email_different_nit_creates_new_company_without_hijacking_archived(self):
+    def test_checkout_reused_email_different_nit_blocks_before_charge_and_never_reassigns(self):
         from unittest.mock import MagicMock, patch
-        from django.core import mail
+        from django.core.exceptions import ValidationError
         from django.utils import timezone
         from apps.accounts.models import User
         from apps.billing.models import CheckoutOrder
+        from apps.billing.wompi_checkout import validate_checkout_identity_conflicts
         from apps.billing.wompi_provisioning import provision_customer_account_for_order
         from apps.companies.models import Company
-        from apps.companies.services import CompanyApplicationService
+        from apps.companies.services import CompanyApplicationService, CompanyValidationError
+        from apps.dian.matias_service import encrypt_secret
+        from apps.dian.models import MatiasConnection
         from apps.tenants.models import Tenant
 
         old_user = User.objects.create_user(
@@ -1157,7 +1160,16 @@ class WompiCheckoutTests(APITestCase):
             archived_at=timezone.now(),
         )
 
-        # Remote strict_nit lookup must NOT match archived 1006858289 by email alone
+        # 1. Pre-checkout validation blocks BEFORE creating order/charging
+        conflict = validate_checkout_identity_conflicts(
+            {"document_number": "9999999902", "email": "shared@nuvvi.co"},
+            {"same_as_billing": True},
+            environment="sandbox",
+        )
+        self.assertIsNotNone(conflict)
+        self.assertEqual(conflict[0], "email_conflict_local")
+
+        # 2. Remote strict_nit lookup must NOT match archived 1006858289 by email alone
         svc = CompanyApplicationService(environment="sandbox", user=None, request=None)
         svc.client = MagicMock()
         svc.client.list_companies.return_value = {
@@ -1183,6 +1195,7 @@ class WompiCheckoutTests(APITestCase):
             match, _ = svc.find_remote_match(nit="9999999902", email="shared@nuvvi.co", strict_nit=True)
             self.assertIsNone(match)
 
+        # 3. Provisioning MUST NOT automatically reassign the archived user's or company's email
         order = CheckoutOrder.objects.create(
             reference="NVV-NEW-DOC-02",
             environment="sandbox",
@@ -1209,35 +1222,101 @@ class WompiCheckoutTests(APITestCase):
             },
             account_data={"same_as_billing": True},
         )
-        mail.outbox.clear()
-        with patch("apps.billing.wompi_provisioning._sync_company_and_quota_with_matias"), \
-             patch("apps.invoicing.platform_issuer.create_subscription_invoice_for_order"):
-            updated = provision_customer_account_for_order(order.id)
+        with self.assertRaises(ValidationError):
+            provision_customer_account_for_order(order.id)
 
         old_company.refresh_from_db()
         old_user.refresh_from_db()
+        self.assertEqual(old_company.email, "shared@nuvvi.co")
         self.assertEqual(old_company.nit, "1006858289")
-        self.assertIsNotNone(old_company.archived_at)
-        self.assertTrue(old_company.email.startswith("archived-"))
-        self.assertFalse(old_user.is_active)
+        self.assertEqual(old_user.email, "shared@nuvvi.co")
         self.assertEqual(old_user.identification_number, "1006858289")
 
-        new_company = updated.provisioned_company
-        new_user = updated.provisioned_user
-        self.assertNotEqual(new_company.pk, old_company.pk)
-        self.assertEqual(new_company.nit, "9999999902")
-        self.assertEqual(new_company.email, "shared@nuvvi.co")
-        self.assertNotEqual(new_user.pk, old_user.pk)
-        self.assertEqual(new_user.identification_number, "9999999902")
-        self.assertEqual(new_user.username, "9999999902")
-        self.assertEqual(len(mail.outbox), 1)
-        self.assertIn("acceso", mail.outbox[0].subject.lower())
+        # 4. Sandbox-only helper refuses production strictly
+        prod_conn, _ = MatiasConnection.objects.update_or_create(
+            environment="production",
+            defaults={
+                "enabled": True,
+                "base_url": "https://api-v2.matias-api.com/api/ubl2.1",
+                "parent_company_uuid": "prod-parent-001",
+                "encrypted_access_token": encrypt_secret("prod-tok"),
+            },
+        )
+        prod_svc = CompanyApplicationService(environment="production", user=None, request=None)
+        with patch.object(prod_svc, "ensure_ready", return_value=prod_conn):
+            with self.assertRaises(CompanyValidationError):
+                prod_svc.release_archived_matias_customer_email(
+                    nit="1006858289",
+                    new_email="archived-1006858289@nuvvi.cloud",
+                )
 
-        # Re-running provisioning must NOT send a second welcome email
-        with patch("apps.billing.wompi_provisioning._sync_company_and_quota_with_matias"), \
-             patch("apps.invoicing.platform_issuer.create_subscription_invoice_for_order"):
-            provision_customer_account_for_order(order.id)
-        self.assertEqual(len(mail.outbox), 1)
+    def test_start_emission_reuses_active_attempt_and_prepare_blocks_in_progress(self):
+        import uuid as uuid_mod
+        from decimal import Decimal
+        from unittest.mock import patch
+        from apps.companies.models import Company
+        from apps.invoicing.emission import start_emission
+        from apps.invoicing.fiscal import FiscalError, prepare_invoice
+        from apps.invoicing.models import InvoiceEmissionAttempt, InvoiceFiscalPreparation, SalesInvoice
+
+        issuer = Company.objects.create(
+            tenant=None,
+            environment="sandbox",
+            is_platform_issuer=True,
+            legal_name="Nuvvi Concurrency Test",
+            nit="1006116883",
+            email="casa.conc@nuvvi.cloud",
+            owner_first_name="Maria",
+            owner_last_name="Ramirez",
+            country_id="45",
+            city_id="1",
+            address="Carrera 6",
+            mobile="3001112222",
+            local_status=Company.LOCAL_ACTIVE,
+            onboarding_status=Company.ONBOARDING_READY_TO_INVOICE,
+        )
+        invoice = SalesInvoice.objects.create(
+            company=issuer,
+            environment="sandbox",
+            customer_name="Cliente Concurrencia",
+            customer_dni="9999999902",
+            status=SalesInvoice.STATUS_PREPARED,
+            document_uuid=uuid_mod.uuid4(),
+            total=Decimal("176040.00"),
+            subtotal_net=Decimal("176040.00"),
+            subtotal_gross=Decimal("176040.00"),
+            quota_state="platform_unlimited",
+            version=1,
+        )
+        prep = InvoiceFiscalPreparation.objects.create(
+            invoice=invoice,
+            company=issuer,
+            environment="sandbox",
+            invoice_version=1,
+            document_uuid=invoice.document_uuid,
+            resolution_id="1",
+            resolution_number="18760000001",
+            prefix="FEV",
+            payload_hash="b" * 64,
+            payload={"document_number": 1001, "uuid": str(invoice.document_uuid)},
+        )
+        with patch("apps.invoicing.emission.reserve_resources"):
+            att1 = start_emission(invoice, prep)
+            att2 = start_emission(invoice, prep)
+            self.assertEqual(att1.pk, att2.pk)
+            self.assertEqual(InvoiceEmissionAttempt.objects.filter(invoice=invoice).count(), 1)
+
+        # prepare_invoice must refuse to invalidate a preparation while an attempt is active
+        SalesInvoice.objects.filter(pk=invoice.pk).update(status=SalesInvoice.STATUS_DRAFT)
+        invoice.refresh_from_db()
+        with patch("apps.invoicing.fiscal._connection_context", return_value=(object(), None, "tok")), \
+             patch("apps.invoicing.fiscal.validate_resolution", return_value=({"id": "1", "resolution_number": "18760000001", "prefix": "FEV", "range_from": 1, "range_up": 5000, "active": True}, None)), \
+             patch("apps.invoicing.fiscal._evaluate_platform_issuer_readiness", return_value=(True, [])), \
+             patch("apps.invoicing.fiscal._validate_totals", return_value=(True, None)), \
+             patch("apps.invoicing.fiscal.build_payload", return_value={"document_number": 1001, "uuid": str(invoice.document_uuid)}):
+            with self.assertRaises(FiscalError) as ctx:
+                prepare_invoice(invoice, resolution_id="1", document_number=1001)
+            self.assertEqual(ctx.exception.code, "emission_in_progress")
 
     def test_welcome_email_failure_releases_atomic_claim(self):
         from unittest.mock import patch

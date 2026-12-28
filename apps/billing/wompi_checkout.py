@@ -662,6 +662,93 @@ class PublicWompiPseBanksView(APIView):
         return Response({"banks": []}, status=status.HTTP_200_OK)
 
 
+def validate_checkout_identity_conflicts(
+    billing_data: dict[str, Any],
+    account_data: dict[str, Any],
+    *,
+    environment: str,
+) -> tuple[str, str] | None:
+    """Valida conflictos de correo/documento ANTES de crear la orden o cobrar en Wompi.
+
+    - Nunca reasigna correos de terceros automáticamente ni vincula clientes por correo.
+    - Retorna ``(code, message)`` si hay conflicto (HTTP 409), o ``None`` si puede continuar.
+    """
+    from apps.accounts.models import User
+    from apps.companies.models import Company
+    from apps.companies.services import (
+        CompanyApplicationService,
+        is_parent_company,
+        normalize_email,
+        normalize_nit,
+    )
+
+    billing_nit = normalize_nit(billing_data.get("document_number") or "")
+    billing_email = normalize_email(billing_data.get("email") or "")
+    same_as_billing = bool(account_data.get("same_as_billing", True))
+    account_nit = billing_nit if same_as_billing else normalize_nit(account_data.get("document_number") or billing_nit)
+    account_email = billing_email if same_as_billing else normalize_email(account_data.get("email") or billing_email)
+
+    env = "production" if environment == "production" else "sandbox"
+
+    # 1. Local Company email conflict with a DIFFERENT document (active or archived)
+    if billing_email:
+        local_company = (
+            Company.objects.filter(environment=env, is_platform_issuer=False, email__iexact=billing_email)
+            .first()
+        )
+        if local_company is not None and (not billing_nit or normalize_nit(local_company.nit) != billing_nit):
+            return (
+                "email_conflict_local",
+                f"El correo {billing_email} ya está registrado con otro número de documento. "
+                "Por seguridad, ingresa un correo diferente o contacta a soporte antes de pagar.",
+            )
+
+    # 2. Local User email conflict with a DIFFERENT document
+    for check_email, check_nit in ((billing_email, billing_nit), (account_email, account_nit)):
+        if not check_email:
+            continue
+        existing_user = User.objects.filter(email__iexact=check_email).first()
+        if existing_user is not None and not existing_user.is_staff and not existing_user.is_superuser:
+            user_doc = normalize_nit(existing_user.identification_number or "")
+            if user_doc and check_nit and user_doc != check_nit:
+                return (
+                    "user_email_conflict",
+                    f"El correo {check_email} ya pertenece a otra cuenta con diferente documento. "
+                    "Por favor usa un correo distinto o contacta a soporte antes de pagar.",
+                )
+
+    # 3. Remote MATIAS email conflict (active AND disabled/archived customers)
+    try:
+        svc = CompanyApplicationService(environment=env, user=None, request=None)
+        if svc.connection and svc.connection.enabled:
+            items, resp = svc.list_all_remote_companies()
+            if resp.get("ok"):
+                from apps.companies.services import extract_remote_company
+
+                for raw in items:
+                    remote = extract_remote_company(raw)
+                    if is_parent_company(remote, svc.connection):
+                        continue
+                    remote_email = normalize_email(remote.get("email") or "")
+                    remote_nit = normalize_nit(remote.get("nit") or "")
+                    if billing_email and remote_email == billing_email and billing_nit and remote_nit != billing_nit:
+                        state_label = "archivada" if not remote.get("enabled") else "activa"
+                        return (
+                            "email_conflict_matias",
+                            f"El correo {billing_email} ya está registrado en el proveedor de facturación "
+                            f"con otro documento (ficha {state_label}). "
+                            "Usa un correo diferente antes de realizar el pago o contacta a soporte.",
+                        )
+    except Exception as exc:
+        logger.warning(
+            "Pre-checkout MATIAS email conflict check skipped env=%s error=%s",
+            env,
+            exc,
+        )
+
+    return None
+
+
 class PublicCheckoutOrderCreateView(APIView):
     permission_classes = [permissions.AllowAny]
     authentication_classes = []
@@ -691,8 +778,24 @@ class PublicCheckoutOrderCreateView(APIView):
         if account_err or not account_data:
             return Response({"detail": account_err}, status=status.HTTP_400_BAD_REQUEST)
 
-        method_key = str(request.data.get("payment_method_key") or "").strip()
         cfg = WompiGatewayConfig.objects.filter(singleton_key="wompi").first()
+        checkout_env = str(getattr(settings, "DIAN_ENVIRONMENT", "") or (cfg.environment if cfg else "sandbox") or "sandbox")
+        if checkout_env not in ("sandbox", "production"):
+            checkout_env = "sandbox"
+
+        conflict = validate_checkout_identity_conflicts(
+            billing_data,
+            account_data,
+            environment=checkout_env,
+        )
+        if conflict is not None:
+            conflict_code, conflict_msg = conflict
+            return Response(
+                {"detail": conflict_msg, "code": conflict_code},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        method_key = str(request.data.get("payment_method_key") or "").strip()
 
         method_meta = next((m for m in WOMPI_METHODS_CATALOG if m["key"] == method_key), None)
         wompi_code = method_meta["wompi_code"] if method_meta else ""

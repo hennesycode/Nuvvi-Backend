@@ -1006,9 +1006,21 @@ def prepare_invoice(
     payload_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     with transaction.atomic():
+        from .models import InvoiceEmissionAttempt
+
         locked = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
         if locked.version != invoice.version:
             raise FiscalError("La factura cambió durante la preparación. Recarga e intenta de nuevo.", code="version_conflict", status_code=409)
+        if locked.status not in (SalesInvoice.STATUS_DRAFT, SalesInvoice.STATUS_REJECTED):
+            raise FiscalError("La factura ya no está en borrador o rechazada; no se puede re-preparar.", code="invalid_state", status_code=409)
+        if locked.emission_attempts.filter(
+            status__in=(InvoiceEmissionAttempt.STATUS_QUEUED, InvoiceEmissionAttempt.STATUS_SENDING)
+        ).exists():
+            raise FiscalError(
+                "Hay un envío fiscal en curso para esta factura; espera a que finalice antes de re-preparar.",
+                code="emission_in_progress",
+                status_code=409,
+            )
         locked.preparations.filter(status=InvoiceFiscalPreparation.STATUS_PREPARED).update(
             status=InvoiceFiscalPreparation.STATUS_INVALIDATED, invalidated_at=timezone.now()
         )

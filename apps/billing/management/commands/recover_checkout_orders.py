@@ -30,12 +30,50 @@ class Command(BaseCommand):
             action="store_true",
             help="Resuelve IDs reales de catálogos MATIAS (CC/NIT, persona natural/jurídica, ciudad) y actualiza el cliente en MATIAS.",
         )
+        parser.add_argument(
+            "--release-archived-email-nit",
+            type=str,
+            default="",
+            help="SOLO SANDBOX: libera explícitamente el correo retenido por una ficha archivada en MATIAS (por su NIT/CC) usando un alias, preservando documento, UUID e historial.",
+        )
+        parser.add_argument(
+            "--archived-email-alias",
+            type=str,
+            default="",
+            help="Correo alias opcional para --release-archived-email-nit (ej. archived-1006858289@nuvvi.cloud).",
+        )
 
     def handle(self, *args, **options):
         ref = (options.get("reference") or "").strip()
         retry_invoices = bool(options.get("retry_invoices"))
         doc_number = options.get("document_number")
         sync_client = bool(options.get("sync_client"))
+        release_nit = (options.get("release_archived_email_nit") or "").strip()
+        release_alias = (options.get("archived_email_alias") or "").strip()
+
+        if release_nit:
+            from django.core.management.base import CommandError
+            from apps.companies.services import CompanyApplicationService
+
+            alias = release_alias or f"archived-{release_nit}@nuvvi.cloud"
+            try:
+                svc = CompanyApplicationService(environment="sandbox", user=None, request=None)
+                rel = svc.release_archived_matias_customer_email(nit=release_nit, new_email=alias)
+                self.stdout.write(
+                    self.style.SUCCESS(
+                        f"RELEASE_EMAIL nit={rel['nit']} uuid={rel['client_uuid']} "
+                        f"old={rel['old_email']} new={rel['new_email']} "
+                        f"verified={rel['verified_email']} "
+                        f"freed_in_listing={rel['old_email_freed_in_listing']} "
+                        f"ok={rel['ok']}"
+                    )
+                )
+                if not rel["ok"]:
+                    self.stderr.write(self.style.WARNING(f"ERROR_DETAIL: {rel.get('error')}"))
+            except Exception as exc:
+                raise CommandError(f"No se pudo liberar el correo en MATIAS Sandbox: {exc}") from exc
+            if not ref:
+                return
         qs = CheckoutOrder.objects.filter(status=CheckoutOrder.Status.APPROVED).order_by("created_at")
         if ref:
             qs = qs.filter(reference=ref)
