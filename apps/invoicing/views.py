@@ -695,11 +695,36 @@ class InvoiceMembershipView(InvoicePortalMixin, APIView):
             provider=CompanyProviderLink.PROVIDER_MATIAS,
             environment=company.environment,
         ).exclude(matias_client_uuid="").first()
+        # Aislamiento estricto por empresa: nunca consultar la membresía global de la Casa de Software
+        # cuando una empresa cliente no tiene client_uuid propio.
+        is_platform = bool(getattr(company, "is_platform_issuer", False))
+        if not is_platform and not link:
+            return Response({
+                "environment": company.environment,
+                "company_id": str(company.id),
+                "company_name": company.legal_name,
+                "available": False,
+                "summary": {},
+                "error": "La empresa aún no tiene vínculo activo con el proveedor de facturación.",
+                "code": "matias_link_missing",
+            })
         try:
             data = membership_summary(company.environment, link.matias_client_uuid if link else "")
         except DocumentError as exc:
-            return Response({"available": False, "summary": {}, "error": str(exc), "code": exc.code}, status=exc.status_code)
-        return Response({"environment": company.environment, **data})
+            return Response({
+                "available": False,
+                "summary": {},
+                "company_id": str(company.id),
+                "company_name": company.legal_name,
+                "error": str(exc),
+                "code": exc.code,
+            }, status=exc.status_code)
+        return Response({
+            "environment": company.environment,
+            "company_id": str(company.id),
+            "company_name": company.legal_name,
+            **data,
+        })
 
 
 class EmailBrandingView(APIView):

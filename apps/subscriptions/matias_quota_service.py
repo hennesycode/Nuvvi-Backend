@@ -615,11 +615,16 @@ def get_subscription_consumption_breakdown(subscription: Subscription) -> dict:
         entry["total"] += float(row["total"] or 0)
 
     nuvvi_total = fev_count + notes_count + pos_count + pos_ret_count + ds_count + na_count
+    ds_nas_total = ds_count + na_count
     matias_consumed = int(subscription.matias_consumed_documents or 0)
+    delta_vs_provider = matias_consumed - nuvvi_total
     return {
         "by_module": [m for m in by_module if m["count"] > 0] or by_module,
         "by_location": sorted(loc_map.values(), key=lambda x: x["count"], reverse=True),
         "nuvvi_validated_total": nuvvi_total,
+        "ds_nas_total": ds_nas_total,
         "in_flight_committed": _count_real_reserved_documents(company_ids),
-        "external_or_unlinked": max(0, matias_consumed - nuvvi_total),
+        "external_or_unlinked": max(0, delta_vs_provider),
+        "delta_vs_provider": delta_vs_provider,
+        "reconciled": delta_vs_provider == 0,
     }

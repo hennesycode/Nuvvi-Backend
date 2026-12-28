@@ -339,6 +339,24 @@ def _resolve_numbering_snapshot(company: Company, environment: str, type_documen
     return "", ""
 
 
+def resolve_active_pos_resolution(
+    company: Company,
+    register: PosRegister | None,
+    pos_config: PosConfig,
+    document_mode: str,
+) -> tuple[str, str]:
+    """Resuelve centralmente la resolución y prefijo activos para POS (20) o FEV (7)."""
+    if document_mode == PosConfig.DOC_MODE_FEV:
+        snap_res, snap_pref = _resolve_numbering_snapshot(company, company.environment, 7)
+        res_num = (pos_config.fev_resolution_number or (register.resolution_number if register else "") or snap_res or "").strip()
+        pref = (pos_config.fev_prefix or (register.prefix if register else "") or snap_pref or "").strip()
+        return res_num, pref
+    snap_res, snap_pref = _resolve_numbering_snapshot(company, company.environment, 20)
+    res_num = ((register.resolution_number if register else "") or pos_config.pos_resolution_number or snap_res or "").strip()
+    pref = ((register.prefix if register else "") or pos_config.pos_prefix or snap_pref or "").strip()
+    return res_num, pref
+
+
 def build_pos_document_payload(sale: PosSale, *, pos_config: PosConfig) -> dict[str, Any]:
     """Construye payload oficial MATIAS `type_document_id: 20` (P.O.S Electrónico)."""
     lines, tax_totals = _build_pos_lines_and_taxes(sale)
@@ -365,9 +383,12 @@ def build_pos_document_payload(sale: PosSale, *, pos_config: PosConfig) -> dict[
     if snap.get("mobile"):
         customer["mobile"] = snap["mobile"]
 
-    snap_res, snap_pref = _resolve_numbering_snapshot(sale.company, sale.environment, 20)
-    prefix = (sale.register.prefix or pos_config.pos_prefix or snap_pref or "").strip()
-    resolution_number = (sale.register.resolution_number or pos_config.pos_resolution_number or snap_res or "").strip()
+    resolution_number, prefix = resolve_active_pos_resolution(
+        sale.company,
+        sale.register,
+        pos_config,
+        PosConfig.DOC_MODE_POS_EQUIVALENT,
+    )
 
     payload: dict[str, Any] = {
         "uuid": str(sale.document_uuid),
@@ -742,6 +763,18 @@ def confirm_pos_checkout(
             raise PosError("Agrega al menos un producto antes de confirmar el cobro.", code="empty_cart")
         if sale.total <= Decimal("0.00"):
             raise PosError("El total de la venta debe ser mayor a cero.", code="invalid_total")
+
+        # Verificar resolución fiscal activa ANTES de confirmar cobro o reservar inventario
+        if not simulate:
+            res_num_check, _ = resolve_active_pos_resolution(company, sale.register, pos_config, chosen_mode)
+            if not res_num_check:
+                mode_label = "DPOS (documento equivalente POS)" if chosen_mode == PosConfig.DOC_MODE_POS_EQUIVALENT else "FEV (factura electrónica de venta)"
+                raise PosError(
+                    f"No hay una resolución fiscal activa de {mode_label} configurada para esta caja o empresa. "
+                    "Configúrala en POS → Cajas y turnos antes de cobrar.",
+                    code="resolution_missing",
+                    status_code=409,
+                )
 
         register = (
             PosRegister.objects.select_related("establishment")
@@ -1276,7 +1309,21 @@ def retry_or_reconcile_pos_fiscal(
                 PosSale.objects.filter(id=sale.id).update(fiscal_status=PosSale.FISCAL_REJECTED, last_fiscal_error=msg)
         return PosSale.objects.prefetch_related("lines__taxes", "payments", "fiscal_attempts").get(id=sale.id)
 
-    # Si fue rechazado, crear un nuevo intento usando el mismo document_uuid (PATCH cuando hay matias_uuid).
+    # Si fue rechazado, reconstruir payload con la resolución vigente antes de reintentar
+    # (corrige ventas históricas como POS-000001 creadas antes de configurar DPOS) usando el mismo document_uuid.
+    pos_config = get_or_create_pos_config(company)
+    rebuilt_payload = last_att.payload or {}
+    if sale.document_mode == PosConfig.DOC_MODE_POS_EQUIVALENT:
+        res_num_retry, _ = resolve_active_pos_resolution(company, sale.register, pos_config, sale.document_mode)
+        if not simulate and not res_num_retry:
+            raise PosError(
+                "No hay una resolución fiscal activa de DPOS configurada para reintentar esta venta. "
+                "Configúrala en POS → Cajas y turnos y vuelve a intentarlo.",
+                code="resolution_missing",
+                status_code=409,
+            )
+        rebuilt_payload = build_pos_document_payload(sale, pos_config=pos_config)
+
     next_num = last_att.attempt_number + 1
     new_att = PosFiscalEmissionAttempt.objects.create(
         company=company,
@@ -1286,7 +1333,7 @@ def retry_or_reconcile_pos_fiscal(
         attempt_number=next_num,
         document_uuid=sale.document_uuid,
         status=PosFiscalEmissionAttempt.STATUS_QUEUED,
-        payload=last_att.payload,
+        payload=rebuilt_payload,
         simulated=simulate,
         simulation_scenario=simulation_scenario,
         created_by=user,

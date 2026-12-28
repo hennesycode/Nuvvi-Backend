@@ -208,7 +208,16 @@ def build_pos_note_payload(pos_return: PosReturn) -> dict[str, Any]:
             }
             for b in tax_groups.values()
         ]
-    res_num = (pos_return.register.resolution_number or pos_config.pos_resolution_number or "").strip()
+    from .checkout_services import _resolve_numbering_snapshot
+
+    note_res, note_pref = _resolve_numbering_snapshot(pos_return.company, pos_return.environment, type_doc_id)
+    if not note_res:
+        note_res, note_pref = _resolve_numbering_snapshot(pos_return.company, pos_return.environment, 20)
+    res_num = (note_res or pos_return.register.resolution_number or pos_config.pos_resolution_number or "").strip()
+    if note_pref:
+        payload["prefix"] = note_pref
+    elif pos_return.register.prefix or pos_config.pos_prefix:
+        payload["prefix"] = (pos_return.register.prefix or pos_config.pos_prefix).strip()
     if res_num:
         payload["resolution_number"] = res_num
     if pos_return.notes:

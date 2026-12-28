@@ -58,6 +58,22 @@ class NoteError(Exception):
         self.details = details or {}
 
 
+def _dedupe_note_reasons(rows: list[dict]) -> list[dict]:
+    seen: set[tuple[str, str]] = set()
+    unique: list[dict] = []
+    for row in rows:
+        code = str(row.get("code") or "").strip()
+        name = str(row.get("name") or "").strip()
+        if not code and not name:
+            continue
+        key = (code, name.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append({"id": str(row.get("id") or code), "code": code, "name": name})
+    return unique
+
+
 def get_note_catalogs(company) -> dict:
     """Consulta catálogos oficiales de MATIAS (/correction-notes y /operation-type) con respaldo DIAN."""
     credit_reasons = list(CREDIT_CORRECTION_FALLBACK)
@@ -93,15 +109,15 @@ def get_note_catalogs(company) -> dict:
                         if str(r.get("type_document_id") or r.get("document_type") or "") in ("4", "92", "debit")
                     ]
                     if parsed_credit:
-                        credit_reasons = parsed_credit
+                        credit_reasons = _dedupe_note_reasons(parsed_credit)
                     if parsed_debit:
-                        debit_reasons = parsed_debit
+                        debit_reasons = _dedupe_note_reasons(parsed_debit)
     except Exception:  # noqa: BLE001 - el fallback DIAN oficial mantiene operativa la UI
         pass
 
     return {
-        "credit_reasons": credit_reasons,
-        "debit_reasons": debit_reasons,
+        "credit_reasons": _dedupe_note_reasons(credit_reasons),
+        "debit_reasons": _dedupe_note_reasons(debit_reasons),
         "operation_types": operation_types,
     }
 
