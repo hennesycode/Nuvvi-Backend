@@ -888,3 +888,227 @@ class WompiCheckoutTests(APITestCase):
                 resolution_number="18760000001",
             )
         )
+
+    def test_ensure_remote_company_creates_new_client_idempotently(self):
+        from unittest.mock import MagicMock, patch
+        from apps.companies.models import Company, CompanyProviderLink
+        from apps.companies.services import CompanyApplicationService
+        from apps.dian.matias_service import encrypt_secret
+        from apps.dian.models import MatiasConnection
+
+        conn, _ = MatiasConnection.objects.update_or_create(
+            environment="sandbox",
+            defaults={
+                "enabled": True,
+                "base_url": "https://api-v2.matias-api.com/api/ubl2.1",
+                "parent_company_uuid": "parent-uuid-001",
+                "encrypted_access_token": encrypt_secret("fake-token"),
+            },
+        )
+        company = Company.objects.create(
+            tenant=None,
+            environment="sandbox",
+            legal_name="Nuevo Cliente Ficticio",
+            nit="900555666",
+            email="nuevo@ficticio.co",
+            owner_first_name="Nuevo",
+            owner_last_name="Cliente",
+            identity_document_id="7",
+            identity_document_code="CC",
+            organization_type_id="2",
+            accounting_regime_id="2",
+            fiscal_regime_id="5",
+            country_id="45",
+            department_id="50",
+            city_id="829",
+            address="Calle 10 # 20-30",
+            mobile="+573001112233",
+            local_status=Company.LOCAL_ACTIVE,
+        )
+
+        service = CompanyApplicationService(environment="sandbox", user=None, request=None)
+        service.client = MagicMock()
+        service.client.list_companies.return_value = {
+            "ok": True,
+            "status_code": 200,
+            "endpoint": "/company/customers",
+            "data": {"success": True, "dataRecords": {"data": [], "last_page": 1}},
+        }
+        service.client.create_company.return_value = {
+            "ok": True,
+            "status_code": 201,
+            "endpoint": "/company/parent-uuid-001/customer",
+            "data": {
+                "success": True,
+                "dataRecord": {
+                    "client_uuid": "remote-new-uuid-999",
+                    "company_name": "Nuevo Cliente Ficticio",
+                    "dni": "900555666",
+                    "email": "nuevo@ficticio.co",
+                    "active": 1,
+                },
+            },
+        }
+        service.client.get_company.return_value = {
+            "ok": True,
+            "status_code": 200,
+            "endpoint": "/company?client_uuid=remote-new-uuid-999",
+            "data": {
+                "success": True,
+                "dataRecord": {
+                    "client_uuid": "remote-new-uuid-999",
+                    "company_name": "Nuevo Cliente Ficticio",
+                    "dni": "900555666",
+                    "email": "nuevo@ficticio.co",
+                    "identity_document_id": 7,
+                    "type_organization_id": 2,
+                    "tax_regime_id": 2,
+                    "tax_level_id": 5,
+                    "city_id": 829,
+                    "address": "Calle 10 # 20-30",
+                    "active": 1,
+                },
+            },
+        }
+
+        with patch.object(service, "ensure_ready", return_value=conn):
+            res = service.ensure_remote_company(company, password="TempPassword123!")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["action"], "created")
+            service.client.create_company.assert_called_once()
+            sent_payload = service.client.create_company.call_args.kwargs["payload"]
+            self.assertEqual(sent_payload["mobile"], "3001112233")
+            self.assertEqual(sent_payload["identity_document_id"], 7)
+            self.assertEqual(sent_payload["type_organization_id"], 2)
+            self.assertEqual(sent_payload["tax_regime_id"], 2)
+            self.assertEqual(sent_payload["tax_level_id"], 5)
+
+            link = CompanyProviderLink.objects.get(company=company, environment="sandbox")
+            self.assertEqual(link.matias_client_uuid, "remote-new-uuid-999")
+            self.assertEqual(link.provider_status, CompanyProviderLink.STATUS_REGISTERED)
+            self.assertTrue(link.enabled_in_provider)
+
+            # Second run must NOT POST again (idempotent)
+            res2 = service.ensure_remote_company(company, password="TempPassword123!")
+            self.assertTrue(res2["ok"], res2)
+            self.assertEqual(service.client.create_company.call_count, 1)
+
+    def test_ensure_remote_company_fails_closed_when_catalog_ids_missing(self):
+        from unittest.mock import MagicMock, patch
+        from apps.companies.models import Company, CompanyProviderLink
+        from apps.companies.services import CompanyApplicationService
+        from apps.dian.matias_service import encrypt_secret
+        from apps.dian.models import MatiasConnection
+
+        conn, _ = MatiasConnection.objects.update_or_create(
+            environment="sandbox",
+            defaults={
+                "enabled": True,
+                "base_url": "https://api-v2.matias-api.com/api/ubl2.1",
+                "parent_company_uuid": "parent-uuid-001",
+                "encrypted_access_token": encrypt_secret("fake-token"),
+            },
+        )
+        company = Company.objects.create(
+            tenant=None,
+            environment="sandbox",
+            legal_name="Sin Catalogos",
+            nit="900777888",
+            email="sincatalogos@ficticio.co",
+            owner_first_name="Sin",
+            owner_last_name="Catalogos",
+            local_status=Company.LOCAL_ACTIVE,
+        )
+        service = CompanyApplicationService(environment="sandbox", user=None, request=None)
+        service.client = MagicMock()
+        service.client.list_companies.return_value = {
+            "ok": True,
+            "status_code": 200,
+            "data": {"success": True, "dataRecords": {"data": [], "last_page": 1}},
+        }
+        with patch.object(service, "ensure_ready", return_value=conn):
+            res = service.ensure_remote_company(company)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["action"], "missing_catalog_ids")
+        service.client.create_company.assert_not_called()
+        link = CompanyProviderLink.objects.get(company=company, environment="sandbox")
+        self.assertEqual(link.last_error_code, "MISSING_CATALOG_IDS")
+
+    def test_resolve_next_free_document_number_skips_fev3_and_fails_closed(self):
+        from decimal import Decimal
+        from unittest.mock import patch
+        from apps.companies.models import Company
+        from apps.invoicing.fiscal import resolve_next_free_document_number
+        from apps.invoicing.models import SalesInvoice
+
+        issuer = Company.objects.create(
+            tenant=None,
+            environment="sandbox",
+            is_platform_issuer=True,
+            legal_name="Nuvvi Casa Test",
+            nit="1006116883",
+            email="casa.next@nuvvi.cloud",
+            owner_first_name="Maria",
+            owner_last_name="Ramirez",
+            country_id="45",
+            city_id="1",
+            address="Carrera 6",
+            mobile="3001112222",
+            local_status=Company.LOCAL_ACTIVE,
+            onboarding_status=Company.ONBOARDING_READY_TO_INVOICE,
+        )
+        SalesInvoice.objects.create(
+            company=issuer,
+            environment="sandbox",
+            customer_name="Cliente Prev",
+            customer_dni="900000001",
+            status=SalesInvoice.STATUS_VALIDATED,
+            prefix="FEV",
+            number="3",
+            fiscal_number="FEV3",
+            total=Decimal("100.00"),
+            subtotal_net=Decimal("100.00"),
+            subtotal_gross=Decimal("100.00"),
+        )
+        resolution = {
+            "id": "1",
+            "prefix": "FEV",
+            "resolution_number": "18760000001",
+            "range_from": 1,
+            "range_up": 5000,
+            "initial_number": 1,
+        }
+
+        with patch("apps.invoicing.fiscal._connection_context", return_value=(object(), None, "tok")), \
+             patch("apps.dian.matias_service.matias_request", return_value={
+                 "ok": True,
+                 "status_code": 200,
+                 "data": {
+                     "success": True,
+                     "dataRecords": {
+                         "data": [
+                             {"prefix": "FEV", "document_number": 1, "resolution_number": "18760000001"},
+                             {"prefix": "FEV", "document_number": 2, "resolution_number": "18760000001"},
+                             {"prefix": "FEV", "fiscal_number": "FEV3", "resolution_number": "18760000001"},
+                         ],
+                         "last_page": 1,
+                     },
+                 },
+             }):
+            res = resolve_next_free_document_number(issuer, resolution)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["document_number"], 4)
+            self.assertEqual(res["max_remote"], 3)
+            self.assertEqual(res["max_local"], 3)
+
+        # Fail-closed when GET /documents errors
+        with patch("apps.invoicing.fiscal._connection_context", return_value=(object(), None, "tok")), \
+             patch("apps.dian.matias_service.matias_request", return_value={
+                 "ok": False,
+                 "status_code": 502,
+                 "data": {},
+                 "error": "Bad gateway",
+             }):
+            res_err = resolve_next_free_document_number(issuer, resolution)
+            self.assertFalse(res_err["ok"])
+            self.assertEqual(res_err["reason"], "remote_lookup_failed")

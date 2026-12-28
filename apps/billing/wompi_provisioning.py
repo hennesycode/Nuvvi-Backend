@@ -145,6 +145,12 @@ def resolve_company_matias_catalog_fields(env: str, billing: dict) -> dict[str, 
         "organization_type_name": (
             "Persona jurídica" if person_type == "juridica" else ("Persona natural" if person_type == "natural" else "")
         ),
+        "accounting_regime_id": "",
+        "accounting_regime_code": "",
+        "accounting_regime_name": "",
+        "fiscal_regime_id": "",
+        "fiscal_regime_code": "",
+        "fiscal_regime_name": "",
         "country_id": "",
         "department_id": "",
         "city_id": "",
@@ -221,6 +227,93 @@ def resolve_company_matias_catalog_fields(env: str, billing: dict) -> dict[str, 
             resolved["city_id"] = str(chosen.get("id") or "").strip()
             if not resolved["department_id"] and chosen.get("department_id"):
                 resolved["department_id"] = str(chosen.get("department_id")).strip()
+
+    # Régimen contable / tributario (tax_regime_id -> accounting_regimes: 48=IVA, 49=No responsable de IVA)
+    tax_regime = _norm_lookup(billing.get("tax_regime") or "")
+    fiscal_code_hint = str(billing.get("fiscal_responsibilities") or "").strip().upper()
+    accounting_rows = catalogs.get("accounting_regimes") or []
+    if accounting_rows:
+        target_acc_codes: tuple[str, ...] = ()
+        if tax_regime == "no_responsable_iva" or fiscal_code_hint == "R-99-PN":
+            target_acc_codes = ("49",)
+            acc_keywords = ("no responsable",)
+        elif tax_regime == "regimen_simple" or fiscal_code_hint == "O-47":
+            target_acc_codes = ("47", "48")
+            acc_keywords = ("simple", "no responsable")
+        elif tax_regime in ("responsable_iva", "gran_contribuyente") or fiscal_code_hint in ("48", "O-13", "O-48"):
+            target_acc_codes = ("48",)
+            acc_keywords = ("iva", "responsable")
+        else:
+            target_acc_codes = ("49", "48")
+            acc_keywords = ("no responsable", "iva")
+
+        chosen_acc = None
+        for code_opt in target_acc_codes:
+            for row in accounting_rows:
+                rcode = str(row.get("code") or "").strip()
+                if rcode == code_opt:
+                    chosen_acc = row
+                    break
+            if chosen_acc:
+                break
+        if chosen_acc is None:
+            for kw in acc_keywords:
+                for row in accounting_rows:
+                    label = _norm_lookup(row.get("name") or row.get("regime_name") or row.get("description") or "")
+                    if kw in label and (kw != "iva" or "no responsable" not in label):
+                        chosen_acc = row
+                        break
+                if chosen_acc:
+                    break
+        if chosen_acc is None and tax_regime == "no_responsable_iva":
+            for row in accounting_rows:
+                label = _norm_lookup(row.get("name") or row.get("regime_name") or row.get("description") or "")
+                if "no " in label:
+                    chosen_acc = row
+                    break
+        if chosen_acc:
+            resolved["accounting_regime_id"] = str(chosen_acc.get("id") or "").strip()
+            resolved["accounting_regime_code"] = str(chosen_acc.get("code") or "").strip()
+            resolved["accounting_regime_name"] = str(
+                chosen_acc.get("name") or chosen_acc.get("regime_name") or chosen_acc.get("description") or ""
+            ).strip()
+
+    # Nivel / responsabilidad fiscal (tax_level_id -> fiscal_regimes: R-99-PN, O-47, O-13, O-15, O-23)
+    fiscal_rows = catalogs.get("fiscal_regimes") or []
+    if fiscal_rows:
+        target_fiscal_codes: list[str] = []
+        if fiscal_code_hint:
+            target_fiscal_codes.append(fiscal_code_hint)
+        if tax_regime == "gran_contribuyente":
+            target_fiscal_codes.extend(["O-13", "R-99-PN"])
+        elif tax_regime == "regimen_simple":
+            target_fiscal_codes.extend(["O-47", "R-99-PN"])
+        elif tax_regime == "responsable_iva":
+            target_fiscal_codes.extend(["O-48", "O-13", "R-99-PN"])
+        else:
+            target_fiscal_codes.extend(["R-99-PN"])
+
+        chosen_fiscal = None
+        for fcode in target_fiscal_codes:
+            for row in fiscal_rows:
+                rcode = str(row.get("code") or "").strip().upper()
+                if rcode == fcode:
+                    chosen_fiscal = row
+                    break
+            if chosen_fiscal:
+                break
+        if chosen_fiscal is None and target_fiscal_codes:
+            for row in fiscal_rows:
+                label = _norm_lookup(row.get("name") or row.get("regime_name") or row.get("description") or "")
+                if "no aplica" in label or "otros" in label:
+                    chosen_fiscal = row
+                    break
+        if chosen_fiscal:
+            resolved["fiscal_regime_id"] = str(chosen_fiscal.get("id") or "").strip()
+            resolved["fiscal_regime_code"] = str(chosen_fiscal.get("code") or "").strip()
+            resolved["fiscal_regime_name"] = str(
+                chosen_fiscal.get("name") or chosen_fiscal.get("regime_name") or chosen_fiscal.get("description") or ""
+            ).strip()
 
     return resolved
 
@@ -314,7 +407,12 @@ def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[st
                 organization_type_code=catalog_fields["organization_type_code"],
                 organization_type_name=catalog_fields["organization_type_name"]
                 or ("Persona jurídica" if billing.get("person_type") == "juridica" else "Persona natural"),
-                fiscal_regime_name=str(billing.get("tax_regime") or ""),
+                accounting_regime_id=catalog_fields["accounting_regime_id"],
+                accounting_regime_code=catalog_fields["accounting_regime_code"],
+                accounting_regime_name=catalog_fields["accounting_regime_name"],
+                fiscal_regime_id=catalog_fields["fiscal_regime_id"],
+                fiscal_regime_code=catalog_fields["fiscal_regime_code"],
+                fiscal_regime_name=catalog_fields["fiscal_regime_name"] or str(billing.get("tax_regime") or ""),
                 country_id=catalog_fields["country_id"],
                 department_id=catalog_fields["department_id"],
                 city_id=catalog_fields["city_id"],
@@ -395,7 +493,19 @@ def _ensure_tenant_and_company(order: CheckoutOrder, user: User, holder: dict[st
                 company.department_id = catalog_fields["department_id"]
             if catalog_fields["city_id"]:
                 company.city_id = catalog_fields["city_id"]
-            if billing.get("tax_regime"):
+            if catalog_fields["accounting_regime_id"]:
+                company.accounting_regime_id = catalog_fields["accounting_regime_id"]
+            if catalog_fields["accounting_regime_code"]:
+                company.accounting_regime_code = catalog_fields["accounting_regime_code"]
+            if catalog_fields["accounting_regime_name"]:
+                company.accounting_regime_name = catalog_fields["accounting_regime_name"]
+            if catalog_fields["fiscal_regime_id"]:
+                company.fiscal_regime_id = catalog_fields["fiscal_regime_id"]
+            if catalog_fields["fiscal_regime_code"]:
+                company.fiscal_regime_code = catalog_fields["fiscal_regime_code"]
+            if catalog_fields["fiscal_regime_name"]:
+                company.fiscal_regime_name = catalog_fields["fiscal_regime_name"]
+            elif billing.get("tax_regime"):
                 company.fiscal_regime_name = str(billing.get("tax_regime") or "")[:160]
             if billing.get("address"):
                 company.address = str(billing.get("address") or "")[:255]
@@ -614,10 +724,20 @@ def _ensure_active_subscription(
     return subscription
 
 
-def _sync_company_and_quota_with_matias(company: Company, subscription: Subscription, order: CheckoutOrder) -> None:
+def _sync_company_and_quota_with_matias(
+    company: Company,
+    subscription: Subscription,
+    order: CheckoutOrder,
+    *,
+    matias_password: str | None = None,
+) -> None:
     """
-    Fail-safe MATIAS sync reusing Nuvvi's official CompanyService and matias_quota_service.
-    Never invents MATIAS/DIAN catalog IDs; never rolls back an already-paid subscription.
+    Fail-safe MATIAS provisioning reusing CompanyApplicationService.ensure_remote_company
+    and matias_quota_service.
+    - For brand-new customers: executes idempotent POST /company/{parent_uuid}/customer,
+      verifies client_uuid via GET, and only then assigns the document quota.
+    - For existing/archived customers: reactivates, updates fiscal fields, and syncs quota.
+    - Never invents MATIAS/DIAN catalog IDs; never rolls back an already-paid subscription.
     """
     try:
         connection = get_connection(company.environment)
@@ -629,92 +749,119 @@ def _sync_company_and_quota_with_matias(company: Company, subscription: Subscrip
             subscription.save(update_fields=["matias_sync_status", "matias_sync_error", "updated_at"])
             return
 
-        # 1. Try idempotent lookup/sync by NIT or email in MATIAS
+        # 0. Backfill any missing real MATIAS catalog IDs from synced catalogs before remote create/update
+        missing_catalog = any(
+            not str(getattr(company, field, "") or "").strip().isdigit()
+            for field in (
+                "identity_document_id",
+                "organization_type_id",
+                "accounting_regime_id",
+                "fiscal_regime_id",
+                "country_id",
+                "city_id",
+            )
+        )
+        if missing_catalog:
+            cat = resolve_company_matias_catalog_fields(company.environment, order.billing_data or {})
+            changed_fields: list[str] = []
+            for field in (
+                "identity_document_id",
+                "identity_document_code",
+                "identity_document_name",
+                "organization_type_id",
+                "organization_type_code",
+                "organization_type_name",
+                "accounting_regime_id",
+                "accounting_regime_code",
+                "accounting_regime_name",
+                "fiscal_regime_id",
+                "fiscal_regime_code",
+                "fiscal_regime_name",
+                "country_id",
+                "department_id",
+                "city_id",
+            ):
+                val = cat.get(field) or ""
+                if val and not str(getattr(company, field, "") or "").strip():
+                    setattr(company, field, val)
+                    changed_fields.append(field)
+            if changed_fields:
+                changed_fields.append("updated_at")
+                company.save(update_fields=changed_fields)
+
+        # 1. Idempotently link, reactivate, update, or CREATE the remote customer in MATIAS
+        link = None
+        remote_result = {"ok": False, "action": "not_run", "error": ""}
         service = CompanyApplicationService(environment=company.environment, user=None, request=None)
         try:
-            service.sync_company(company)
-            link = company.provider_links.filter(
-                provider=CompanyProviderLink.PROVIDER_MATIAS,
-                environment=company.environment,
-            ).first()
-            if link and link.matias_client_uuid:
-                import json as _json
-                from apps.companies.services import _build_customer_update_records, response_success
-
-                if not link.enabled_in_provider:
-                    enable_res = service.client.enable_company(client_uuid=link.matias_client_uuid)
-                    enable_ok = bool(enable_res.get("ok") and response_success(enable_res.get("data")))
-                    service.record_attempt(
-                        company=company,
-                        operation="ENABLE",
-                        response=enable_res,
-                        method="POST",
-                        successful=enable_ok,
-                    )
-                    if not enable_ok:
-                        write_audit_log(
-                            action="checkout_matias_enable_warning",
-                            entity="companies.Company",
-                            entity_id=None,
-                            status=AuditLog.STATUS_WARNING,
-                            message="MATIAS no permitió habilitar el cliente archivado.",
-                            error_message=str(enable_res.get("error") or "")[:300],
-                            metadata={"reference": order.reference, "company_id": str(company.id)},
-                        )
-
-                # Push updated fiscal/contact fields (identity_document_id, type_organization_id, city_id, etc.)
-                # and verify response from MATIAS.
-                records = _build_customer_update_records(company, {})
-                snapshot = link.last_remote_snapshot if isinstance(link.last_remote_snapshot, dict) else {}
-                remote_mismatch = any(
-                    str(snapshot.get(k) or "") != str(records.get(k) or "")
-                    for k in ("identity_document_id", "type_organization_id", "company_name", "email", "address")
-                    if k in records and records.get(k) not in (None, "")
-                )
-                if not link.enabled_in_provider or remote_mismatch:
-                    update_res = service.client.update_company(
-                        client_uuid=link.matias_client_uuid,
-                        payload={"records": _json.dumps(records, separators=(",", ":"))},
-                    )
-                    update_ok = bool(update_res.get("ok") and response_success(update_res.get("data")))
-                    service.record_attempt(
-                        company=company,
-                        operation="UPDATE",
-                        response=update_res,
-                        method="PUT",
-                        successful=update_ok,
-                    )
-                    write_audit_log(
-                        action="checkout_matias_company_updated" if update_ok else "checkout_matias_company_update_warning",
-                        entity="companies.Company",
-                        entity_id=None,
-                        status=AuditLog.STATUS_SUCCESS if update_ok else AuditLog.STATUS_WARNING,
-                        message=(
-                            "Datos fiscales del cliente actualizados y verificados en MATIAS."
-                            if update_ok
-                            else "MATIAS rechazó la actualización fiscal del cliente tras el pago."
-                        ),
-                        error_message="" if update_ok else str(update_res.get("error") or "")[:300],
-                        metadata={
-                            "reference": order.reference,
-                            "company_id": str(company.id),
-                            "identity_document_id": records.get("identity_document_id"),
-                            "type_organization_id": records.get("type_organization_id"),
-                        },
-                    )
-                    service.sync_company(company)
+            remote_result = service.ensure_remote_company(
+                company,
+                password=matias_password,
+                request_id=f"checkout-{order.reference}"[:80],
+            )
+            link = remote_result.get("link")
+            action = str(remote_result.get("action") or "")
+            audit_action_map = {
+                "created": "checkout_matias_company_created",
+                "reactivated": "checkout_matias_company_reactivated",
+                "updated": "checkout_matias_company_updated",
+                "linked_existing": "checkout_matias_company_linked",
+            }
+            audit_action = audit_action_map.get(action, "checkout_matias_company_sync_warning")
+            write_audit_log(
+                action=audit_action,
+                entity="companies.Company",
+                entity_id=None,
+                status=AuditLog.STATUS_SUCCESS if remote_result.get("ok") else AuditLog.STATUS_WARNING,
+                message=(
+                    f"Cliente sincronizado en MATIAS ({action})."
+                    if remote_result.get("ok")
+                    else f"No se pudo completar el alta/sincronización en MATIAS ({action})."
+                ),
+                error_message=str(remote_result.get("error") or "")[:300],
+                metadata={
+                    "reference": order.reference,
+                    "company_id": str(company.id),
+                    "environment": company.environment,
+                    "action": action,
+                    "client_uuid": getattr(link, "matias_client_uuid", "") if link else "",
+                    "missing": remote_result.get("missing") or [],
+                },
+            )
         except Exception as exc:
             write_audit_log(
                 action="checkout_matias_company_sync_warning",
                 entity="companies.Company",
                 entity_id=None,
                 status=AuditLog.STATUS_WARNING,
-                message="No se pudo sincronizar automáticamente la empresa con MATIAS tras el pago.",
+                message="No se pudo sincronizar/crear automáticamente la empresa en MATIAS tras el pago.",
                 error_message=str(exc),
                 metadata={"reference": order.reference, "company_id": str(company.id), "environment": company.environment},
             )
 
-        # 2. If the company is linked & registered in MATIAS, assign document quota immediately
+        if link is None:
+            link = company.provider_links.filter(
+                provider=CompanyProviderLink.PROVIDER_MATIAS,
+                environment=company.environment,
+            ).first()
+
+        # 2. Only assign document quota once the company has a verified active client_uuid in MATIAS
+        if not link or not link.matias_client_uuid or not link.enabled_in_provider:
+            reason = str(remote_result.get("error") or getattr(link, "last_error_message", "") or "Empresa pendiente de alta en MATIAS (sin client_uuid).")
+            subscription.matias_sync_status = "error" if remote_result.get("action") in ("missing_catalog_ids", "create_rejected", "enable_failed", "lookup_failed") else "not_synced"
+            subscription.matias_sync_error = reason[:500]
+            subscription.save(update_fields=["matias_sync_status", "matias_sync_error", "updated_at"])
+            write_audit_log(
+                action="checkout_matias_quota_pending",
+                entity="subscriptions.Subscription",
+                entity_id=subscription.id,
+                status=AuditLog.STATUS_WARNING,
+                message="Cuota MATIAS en espera: el cliente aún no tiene client_uuid activo en el proveedor.",
+                error_message=reason[:300],
+                metadata={"reference": order.reference, "company_id": str(company.id)},
+            )
+            return
+
         sync_result = sync_subscription_quota(subscription, actor=None, strict=False)
         ensure_invoicing_module_balance(subscription, company=company)
         write_audit_log(
@@ -723,7 +870,7 @@ def _sync_company_and_quota_with_matias(company: Company, subscription: Subscrip
             entity_id=subscription.id,
             status=AuditLog.STATUS_SUCCESS if (sync_result or {}).get("synced") else AuditLog.STATUS_WARNING,
             message="Sincronización automática de cuota MATIAS tras pago Wompi.",
-            metadata={"reference": order.reference, "result": sync_result},
+            metadata={"reference": order.reference, "result": sync_result, "client_uuid": link.matias_client_uuid},
         )
     except ValidationError as exc:
         subscription.matias_sync_status = "error"
@@ -1206,7 +1353,12 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
 
     # External side-effects outside DB lock (fail-safe)
     if company is not None and subscription is not None:
-        _sync_company_and_quota_with_matias(company, subscription, order)
+        _sync_company_and_quota_with_matias(
+            company,
+            subscription,
+            order,
+            matias_password=token_to_send or None,
+        )
 
     # Create Nuvvi's own Casa de Software electronic invoice (fail-closed if MATIAS emission disabled)
     try:

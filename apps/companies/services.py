@@ -190,13 +190,61 @@ def extract_remote_company(raw, *, default_enabled=False):
     }
 
 
-def _build_customer_update_records(company, data):
-    country_id = int(data.get("country_id") or company.country_id or 45)
-    raw_mobile = str(data.get("mobile", company.mobile) or "").strip()
+def _normalize_matias_create_mobile(value):
+    raw_mobile = str(value or "").strip()
     mobile_digits = "".join(ch for ch in raw_mobile if ch.isdigit())
     if mobile_digits.startswith("57") and len(mobile_digits) == 12:
         mobile_digits = mobile_digits[2:]
-    clean_mobile = mobile_digits if 7 <= len(mobile_digits) <= 15 else raw_mobile
+    return mobile_digits if 7 <= len(mobile_digits) <= 15 else raw_mobile
+
+
+def _generate_matias_customer_password(length=16):
+    import secrets
+    import string
+
+    alphabet = string.ascii_letters + string.digits + "!@#$%^&*"
+    chars = [
+        secrets.choice(string.ascii_uppercase),
+        secrets.choice(string.ascii_lowercase),
+        secrets.choice(string.digits),
+        secrets.choice("!@#$%^&*"),
+        *[secrets.choice(alphabet) for _ in range(max(length, 12) - 4)],
+    ]
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
+def _build_customer_create_payload(company, *, password, password_confirmation=None, data=None):
+    data = data or {}
+    payload = {
+        "first_name": str(data.get("first_name", company.owner_first_name) or company.legal_name).strip()[:100],
+        "last_name": str(data.get("last_name", company.owner_last_name) or "").strip()[:100],
+        "company_name": str(data.get("company_name", company.legal_name)).strip(),
+        "email": normalize_email(data.get("email", company.email)),
+        "password": password,
+        "password_confirmation": password_confirmation if password_confirmation is not None else password,
+        "dni": company.nit,
+        "country_id": int(data.get("country_id") or company.country_id),
+        "city_id": int(data.get("city_id") or company.city_id),
+        "identity_document_id": int(data.get("identity_document_id") or company.identity_document_id),
+        "type_organization_id": int(data.get("organization_type_id") or company.organization_type_id),
+        "tax_regime_id": int(data.get("accounting_regime_id") or company.accounting_regime_id),
+        "tax_level_id": int(data.get("fiscal_regime_id") or company.fiscal_regime_id),
+        "address": str(data.get("address", company.address) or "").strip(),
+        "mobile": _normalize_matias_create_mobile(data.get("mobile", company.mobile)),
+    }
+    trade_name = str(data.get("trade_name", company.trade_name) or "").strip()
+    if trade_name:
+        payload["trade_name"] = trade_name
+    phone = str(data.get("phone", company.phone) or "").strip()
+    if phone:
+        payload["phone"] = phone
+    return payload
+
+
+def _build_customer_update_records(company, data):
+    country_id = int(data.get("country_id") or company.country_id or 45)
+    clean_mobile = _normalize_matias_create_mobile(data.get("mobile", company.mobile))
     records = {
         "country_id": country_id,
         "dni": company.nit,
@@ -825,27 +873,12 @@ class CompanyApplicationService:
             write_audit_log(request=self.request, action="empresa_sincronizada_proveedor", entity="Company", entity_id=company.id, status=AuditLog.STATUS_SUCCESS, message="Cliente restaurado y actualizado en MATIAS.", metadata={"environment": self.connection.environment, "provider_status": link.provider_status})
             return company
 
-        payload = {
-            "first_name": company.owner_first_name,
-            "last_name": company.owner_last_name,
-            "company_name": company.legal_name,
-            "email": company.email,
-            "password": data["password"],
-            "password_confirmation": data["password_confirmation"],
-            "dni": company.nit,
-            "country_id": int(data["country_id"]),
-            "city_id": int(data["city_id"]),
-            "identity_document_id": int(data["identity_document_id"]),
-            "type_organization_id": int(data["organization_type_id"]),
-            "tax_regime_id": int(data["accounting_regime_id"]),
-            "tax_level_id": int(data["fiscal_regime_id"]),
-            "address": company.address,
-            "mobile": company.mobile,
-        }
-        if company.trade_name:
-            payload["trade_name"] = company.trade_name
-        if company.phone:
-            payload["phone"] = company.phone
+        payload = _build_customer_create_payload(
+            company,
+            password=data["password"],
+            password_confirmation=data["password_confirmation"],
+            data=data,
+        )
         response = self.client.create_company(parent_uuid=self.connection.parent_company_uuid, payload=payload)
         success = response["ok"] and response_success(response.get("data"))
         self.record_attempt(company=company, operation="CREATE", request_id=request_id, response=response, method="POST", successful=success, error_code=str(response.get("status_code") or ""))
@@ -878,6 +911,241 @@ class CompanyApplicationService:
             link.save()
             return company
         return company
+
+    def ensure_remote_company(self, company, *, password=None, request_id=None):
+        """Idempotently link, reactivate, update, or create an existing local Company in MATIAS.
+
+        Never invents MATIAS/DIAN catalog IDs and never creates a duplicate if a matching
+        remote company already exists by NIT or email.
+        """
+        self.ensure_ready()
+        link, _ = CompanyProviderLink.objects.get_or_create(
+            company=company,
+            provider=CompanyProviderLink.PROVIDER_MATIAS,
+            environment=self.connection.environment,
+            defaults={
+                "parent_company_uuid": self.connection.parent_company_uuid,
+                "provider_status": CompanyProviderLink.STATUS_PENDING_CREATION,
+            },
+        )
+        if not link.parent_company_uuid and self.connection.parent_company_uuid:
+            link.parent_company_uuid = self.connection.parent_company_uuid
+            link.save(update_fields=["parent_company_uuid", "updated_at"])
+
+        remote = None
+        list_response = {"ok": True, "status_code": 200, "data": {}}
+        if link.matias_client_uuid:
+            detail = self.client.get_company(client_uuid=link.matias_client_uuid)
+            if detail.get("ok") and response_success(detail.get("data")):
+                candidate = extract_remote_company(detail.get("data"), default_enabled=link.enabled_in_provider)
+                if candidate.get("client_uuid"):
+                    remote = candidate
+                    list_response = detail
+
+        if remote is None:
+            remote, list_response = self.find_remote_match(nit=company.nit, email=company.email)
+            self.record_attempt(
+                company=company,
+                operation="SYNC",
+                response=list_response,
+                method="GET",
+                successful=bool(remote),
+            )
+
+        if remote and remote.get("client_uuid"):
+            was_disabled = not remote.get("enabled")
+            if was_disabled:
+                enable_res = self.client.enable_company(client_uuid=remote["client_uuid"])
+                enable_ok = bool(enable_res.get("ok") and response_success(enable_res.get("data")))
+                self.record_attempt(
+                    company=company,
+                    operation="ENABLE",
+                    response=enable_res,
+                    method="POST",
+                    successful=enable_ok,
+                )
+                if not enable_ok:
+                    link.last_error_code = str(enable_res.get("status_code") or "ENABLE_ERROR")
+                    link.last_error_message = enable_res.get("error") or "No se pudo habilitar el cliente en MATIAS."
+                    link.save(update_fields=["last_error_code", "last_error_message", "updated_at"])
+                    return {"company": company, "link": link, "action": "enable_failed", "ok": False, "error": link.last_error_message}
+                remote["enabled"] = True
+
+            records = _build_customer_update_records(company, {})
+            snapshot = remote.get("raw") if isinstance(remote.get("raw"), dict) else {}
+            if not snapshot and isinstance(link.last_remote_snapshot, dict):
+                snapshot = link.last_remote_snapshot
+            remote_mismatch = any(
+                str(snapshot.get(k) or "") != str(records.get(k) or "")
+                for k in (
+                    "identity_document_id",
+                    "type_organization_id",
+                    "tax_regime_id",
+                    "tax_level_id",
+                    "company_name",
+                    "email",
+                    "address",
+                    "city_id",
+                )
+                if k in records and records.get(k) not in (None, "")
+            )
+            update_ok = True
+            update_error = ""
+            if was_disabled or remote_mismatch:
+                update_res = self.client.update_company(
+                    client_uuid=remote["client_uuid"],
+                    payload={"records": json.dumps(records, separators=(",", ":"))},
+                )
+                update_ok = bool(update_res.get("ok") and response_success(update_res.get("data")))
+                update_error = "" if update_ok else str(update_res.get("error") or "MATIAS rechazó la actualización del cliente.")
+                self.record_attempt(
+                    company=company,
+                    operation="UPDATE",
+                    response=update_res,
+                    method="PUT",
+                    successful=update_ok,
+                )
+                if update_ok:
+                    detail = self.client.get_company(client_uuid=remote["client_uuid"])
+                    if detail.get("ok"):
+                        refreshed = extract_remote_company(detail.get("data"), default_enabled=True)
+                        if refreshed.get("client_uuid"):
+                            remote = refreshed
+
+            self.update_link_from_remote(link, remote)
+            return {
+                "company": company,
+                "link": link,
+                "action": "reactivated" if was_disabled else ("updated" if (remote_mismatch and update_ok) else "linked_existing"),
+                "ok": bool(link.matias_client_uuid and link.enabled_in_provider),
+                "update_ok": update_ok,
+                "error": update_error,
+            }
+
+        if not list_response.get("ok"):
+            link.provider_status = CompanyProviderLink.STATUS_SYNC_ERROR
+            link.last_sync_at = timezone.now()
+            link.last_error_code = str(list_response.get("status_code") or "SYNC_ERROR")
+            link.last_error_message = list_response.get("error") or "No se pudo consultar el proveedor antes de crear el cliente."
+            link.save()
+            return {
+                "company": company,
+                "link": link,
+                "action": "lookup_failed",
+                "ok": False,
+                "error": link.last_error_message,
+            }
+
+        required_catalog_attrs = (
+            ("country_id", company.country_id),
+            ("city_id", company.city_id),
+            ("identity_document_id", company.identity_document_id),
+            ("organization_type_id", company.organization_type_id),
+            ("accounting_regime_id", company.accounting_regime_id),
+            ("fiscal_regime_id", company.fiscal_regime_id),
+        )
+        missing = [name for name, val in required_catalog_attrs if not str(val or "").strip().isdigit()]
+        if missing:
+            msg = f"Faltan IDs de catálogos MATIAS para dar de alta el cliente: {', '.join(missing)}."
+            link.provider_status = CompanyProviderLink.STATUS_SYNC_ERROR
+            link.last_sync_at = timezone.now()
+            link.last_error_code = "MISSING_CATALOG_IDS"
+            link.last_error_message = msg
+            link.save()
+            return {
+                "company": company,
+                "link": link,
+                "action": "missing_catalog_ids",
+                "ok": False,
+                "missing": missing,
+                "error": msg,
+            }
+
+        customer_password = password if (password and len(str(password)) >= 8) else _generate_matias_customer_password()
+        payload = _build_customer_create_payload(
+            company,
+            password=customer_password,
+            password_confirmation=customer_password,
+        )
+        response = self.client.create_company(parent_uuid=self.connection.parent_company_uuid, payload=payload)
+        success = bool(response.get("ok") and response_success(response.get("data")))
+        self.record_attempt(
+            company=company,
+            operation="CREATE",
+            request_id=request_id,
+            response=response,
+            method="POST",
+            successful=success,
+            error_code=str(response.get("status_code") or ""),
+        )
+        created_remote = extract_remote_company(response.get("data"), default_enabled=True) if success else None
+        if not created_remote or not created_remote.get("client_uuid"):
+            created_remote = self.recover_remote_company(nit=company.nit, email=company.email)
+        if created_remote and created_remote.get("client_uuid"):
+            self.update_link_from_remote(link, created_remote)
+            detail = self.client.get_company(client_uuid=link.matias_client_uuid)
+            self.record_attempt(
+                company=company,
+                operation="VERIFY",
+                response=detail,
+                method="GET",
+                successful=bool(detail.get("ok")),
+            )
+            write_audit_log(
+                request=self.request,
+                action="empresa_sincronizada_proveedor",
+                entity="Company",
+                entity_id=company.id,
+                status=AuditLog.STATUS_SUCCESS,
+                message="Empresa creada y verificada en MATIAS desde provisión automática.",
+                metadata={
+                    "environment": self.connection.environment,
+                    "provider_status": link.provider_status,
+                    "client_uuid": link.matias_client_uuid,
+                },
+            )
+            return {
+                "company": company,
+                "link": link,
+                "action": "created",
+                "ok": True,
+                "error": "",
+            }
+
+        if not success and response.get("error_type") != "TIMEOUT" and response.get("status_code") not in (500, 502, 503, 504):
+            link.provider_status = CompanyProviderLink.STATUS_SYNC_ERROR
+            link.last_sync_at = timezone.now()
+            link.last_error_code = str(response.get("status_code") or "PROVIDER_ERROR")
+            link.last_error_message = response.get("error") or "El proveedor rechazó la creación."
+            link.save()
+            return {
+                "company": company,
+                "link": link,
+                "action": "create_rejected",
+                "ok": False,
+                "error": link.last_error_message,
+            }
+
+        link.provider_status = (
+            CompanyProviderLink.STATUS_REMOTE_CREATED_IDENTIFIERS_PENDING
+            if success
+            else CompanyProviderLink.STATUS_PENDING_CREATION
+        )
+        link.last_sync_at = timezone.now()
+        link.last_error_code = "REMOTE_NOT_FOUND_AFTER_CREATE" if success else "REMOTE_CREATION_UNCONFIRMED"
+        link.last_error_message = (
+            "El proveedor aceptó la creación, pero aún no devolvió sus identificadores. Usa sincronizar para reconciliar."
+            if success
+            else "No se pudo confirmar el resultado del alta. Usa sincronizar para reconciliar antes de iniciar otra solicitud."
+        )
+        link.save()
+        return {
+            "company": company,
+            "link": link,
+            "action": "create_unconfirmed",
+            "ok": False,
+            "error": link.last_error_message,
+        }
 
     def recover_remote_company(self, *, nit, email):
         for delay in (0, 0.5, 1):

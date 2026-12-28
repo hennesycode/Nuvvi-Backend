@@ -261,6 +261,188 @@ def _evaluate_platform_issuer_readiness(company, *, active_resolution=None, conn
     return ready, issues
 
 
+def _extract_doc_int(raw_value, *, prefix: str = "") -> int:
+    text = str(raw_value or "").strip()
+    if not text:
+        return 0
+    clean_prefix = str(prefix or "").strip()
+    if clean_prefix and text.upper().startswith(clean_prefix.upper()):
+        text = text[len(clean_prefix):].strip()
+    return int(text) if text.isdigit() else 0
+
+
+def _parse_remote_documents_list(data: dict) -> tuple[list[dict], int]:
+    """Extrae registros y last_page de GET /documents en MATIAS."""
+    if not isinstance(data, dict):
+        return [], 1
+    data_records = data.get("dataRecords")
+    if isinstance(data_records, dict):
+        rows = data_records.get("data")
+        if isinstance(rows, list):
+            try:
+                last_page = int(data_records.get("last_page") or 1)
+            except (TypeError, ValueError):
+                last_page = 1
+            return [r for r in rows if isinstance(r, dict)], max(1, last_page)
+        if data_records:
+            return [data_records], 1
+    if isinstance(data_records, list):
+        return [r for r in data_records if isinstance(r, dict)], 1
+    raw_data = data.get("data")
+    if isinstance(raw_data, list):
+        return [r for r in raw_data if isinstance(r, dict)], 1
+    if isinstance(raw_data, dict):
+        if isinstance(raw_data.get("data"), list):
+            try:
+                last_page = int(raw_data.get("last_page") or 1)
+            except (TypeError, ValueError):
+                last_page = 1
+            return [r for r in raw_data["data"] if isinstance(r, dict)], max(1, last_page)
+    return [], 1
+
+
+def resolve_next_free_document_number(
+    company,
+    resolution: dict,
+    *,
+    exclude_invoice_id=None,
+) -> dict:
+    """Determina el próximo consecutivo libre sin reutilizar ni tocar documentos ya validados.
+
+    Cruza:
+    1) range_from / initial_number de la resolución
+    2) Máximo local en SalesInvoice / InvoiceFiscalPreparation transmitidas
+    3) Máximo remoto real en MATIAS (GET /documents)
+
+    Fail-closed: si GET /documents falla, retorna ok=False para evitar colisiones silenciosas.
+    """
+    from apps.dian.matias_service import matias_request, response_success
+
+    prefix = str(resolution.get("prefix") or "").strip()
+    resolution_number = str(resolution.get("resolution_number") or "").strip()
+    range_from = int(resolution.get("range_from") or 1)
+    range_up = int(resolution.get("range_up") or 0)
+    initial_number = int(resolution.get("initial_number") or 0)
+    base_start = max(range_from, initial_number, 1)
+
+    # 1. Máximo local real
+    max_local = 0
+    local_qs = SalesInvoice.objects.filter(company=company, environment=company.environment)
+    if exclude_invoice_id is not None:
+        local_qs = local_qs.exclude(pk=exclude_invoice_id)
+    for inv_prefix, inv_number, inv_fiscal in local_qs.values_list("prefix", "number", "fiscal_number"):
+        clean_inv_prefix = str(inv_prefix or "").strip()
+        if prefix and clean_inv_prefix and clean_inv_prefix.upper() != prefix.upper():
+            continue
+        for candidate in (inv_fiscal, inv_number):
+            text = str(candidate or "").strip()
+            if not text:
+                continue
+            if prefix and not text.isdigit() and not text.upper().startswith(prefix.upper()):
+                continue
+            num = _extract_doc_int(text, prefix=prefix)
+            if num > max_local:
+                max_local = num
+
+    prep_qs = InvoiceFiscalPreparation.objects.filter(
+        company=company,
+        environment=company.environment,
+        invoice__status__in=(
+            SalesInvoice.STATUS_VALIDATED,
+            SalesInvoice.STATUS_SENDING,
+            SalesInvoice.STATUS_UNCERTAIN,
+            SalesInvoice.STATUS_PREPARED,
+        ),
+    )
+    if exclude_invoice_id is not None:
+        prep_qs = prep_qs.exclude(invoice_id=exclude_invoice_id)
+    if resolution_number:
+        prep_qs = prep_qs.filter(resolution_number=resolution_number)
+    for prep_prefix, prep_payload in prep_qs.values_list("prefix", "payload"):
+        clean_prep_prefix = str(prep_prefix or "").strip()
+        if prefix and clean_prep_prefix and clean_prep_prefix.upper() != prefix.upper():
+            continue
+        if isinstance(prep_payload, dict) and prep_payload.get("document_number") is not None:
+            num = _extract_doc_int(prep_payload.get("document_number"), prefix=prefix)
+            if num > max_local:
+                max_local = num
+
+    # 2. Máximo remoto real en MATIAS (GET /documents)
+    max_remote = 0
+    try:
+        connection, link, token = _connection_context(company)
+    except FiscalError as exc:
+        return {"ok": False, "reason": "connection_unavailable", "error": str(exc)}
+
+    for page in range(1, 21):
+        params: dict[str, object] = {"page": page, "limit": 100}
+        if prefix:
+            params["prefix"] = prefix
+        if resolution_number:
+            params["resolution_number"] = resolution_number
+        if link and link.matias_client_uuid:
+            params["client_uuid"] = link.matias_client_uuid
+        response = matias_request(connection, f"/documents?{urlencode(params)}", token=token, timeout=15)
+        if not response.get("ok") or not response_success(response.get("data")):
+            return {
+                "ok": False,
+                "reason": "remote_lookup_failed",
+                "error": str(response.get("error") or "No se pudo consultar el listado de documentos en MATIAS."),
+            }
+        rows, last_page = _parse_remote_documents_list(response.get("data") or {})
+        for row in rows:
+            row_prefix = str(row.get("prefix") or "").strip()
+            row_res = str(row.get("resolution_number") or "").strip()
+            if resolution_number and row_res and row_res != resolution_number:
+                continue
+            if prefix and row_prefix and row_prefix.upper() != prefix.upper():
+                continue
+            for key in ("document_number", "consecutive", "number", "fiscal_number", "document_number_full"):
+                val = row.get(key)
+                if val in (None, ""):
+                    continue
+                text = str(val).strip()
+                if prefix and not text.isdigit() and not text.upper().startswith(prefix.upper()):
+                    continue
+                num = _extract_doc_int(text, prefix=prefix)
+                if num > max_remote:
+                    max_remote = num
+        if page >= last_page or not rows:
+            break
+
+    candidate = max(base_start, max_local + 1, max_remote + 1)
+    for _ in range(100):
+        if range_up and candidate > range_up:
+            return {
+                "ok": False,
+                "reason": "range_exhausted",
+                "error": f"No hay consecutivos disponibles dentro del rango autorizado ({range_from}–{range_up}).",
+            }
+        if not has_local_invoice_number_collision(
+            company,
+            environment=company.environment,
+            prefix=prefix,
+            document_number=candidate,
+            resolution_number=resolution_number,
+            exclude_invoice_id=exclude_invoice_id,
+        ):
+            return {
+                "ok": True,
+                "document_number": candidate,
+                "prefix": prefix,
+                "resolution_number": resolution_number,
+                "max_local": max_local,
+                "max_remote": max_remote,
+            }
+        candidate += 1
+
+    return {
+        "ok": False,
+        "reason": "collision_loop_exceeded",
+        "error": "No se encontró un consecutivo libre tras revisar 100 posiciones.",
+    }
+
+
 def has_local_invoice_number_collision(
     company,
     *,

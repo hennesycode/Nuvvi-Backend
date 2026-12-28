@@ -649,7 +649,12 @@ def _auto_emit_platform_invoice(
 ) -> SalesInvoice:
     try:
         from .emission import emission_enabled_for, process_attempt, start_emission
-        from .fiscal import fetch_resolutions, latest_preparation, prepare_invoice
+        from .fiscal import (
+            fetch_resolutions,
+            latest_preparation,
+            prepare_invoice,
+            resolve_next_free_document_number,
+        )
         from .models import InvoiceFiscalPreparation
 
         if not emission_enabled_for(platform_company):
@@ -710,15 +715,56 @@ def _auto_emit_platform_invoice(
             )
             return invoice
 
-        if invoice.status == SalesInvoice.STATUS_PREPARED and document_number is None:
+        # Siempre resuelve el próximo consecutivo libre real (local + MATIAS GET /documents)
+        # para no colisionar con documentos ya validados (ej. FEV1/FEV2/FEV3) cuando /auto-increment
+        # quedó desfasado respecto a envíos previos con POST /invoice.
+        effective_doc_number = document_number
+        if effective_doc_number is None:
+            next_info = resolve_next_free_document_number(
+                platform_company,
+                active_res,
+                exclude_invoice_id=invoice.pk,
+            )
+            if not next_info.get("ok"):
+                logger.warning(
+                    "Platform invoice auto-emit deferred ref=%s reason=%s error=%s",
+                    reference,
+                    next_info.get("reason"),
+                    next_info.get("error"),
+                )
+                write_audit_log(
+                    actor=actor,
+                    action="platform_subscription_invoice_auto_emit_deferred",
+                    entity="invoicing.SalesInvoice",
+                    entity_id=None,
+                    status=AuditLog.STATUS_WARNING,
+                    message=f"Factura {reference} quedó en borrador: no se pudo confirmar el próximo consecutivo libre ({next_info.get('reason')}).",
+                    error_message=str(next_info.get("error") or "")[:300],
+                    metadata={"invoice_id": str(invoice.id), "reference": reference, "reason": next_info.get("reason")},
+                )
+                return invoice
+            effective_doc_number = int(next_info["document_number"])
+            logger.info(
+                "Platform invoice selected next free consecutive ref=%s prefix=%s number=%s max_local=%s max_remote=%s",
+                reference,
+                next_info.get("prefix") or "",
+                effective_doc_number,
+                next_info.get("max_local"),
+                next_info.get("max_remote"),
+            )
+
+        if invoice.status == SalesInvoice.STATUS_PREPARED:
             preparation = latest_preparation(invoice)
-            if preparation is not None and preparation.invoice_version == invoice.version:
+            prep_doc_num = (preparation.payload or {}).get("document_number") if preparation else None
+            if (
+                preparation is not None
+                and preparation.invoice_version == invoice.version
+                and str(prep_doc_num or "") == str(effective_doc_number)
+            ):
                 attempt = start_emission(invoice, preparation, actor=actor)
                 process_attempt(attempt.id, actor=actor)
                 invoice.refresh_from_db()
                 return invoice
-
-        if invoice.status == SalesInvoice.STATUS_PREPARED and document_number is not None:
             invoice.status = SalesInvoice.STATUS_DRAFT
             invoice.save(update_fields=["status", "updated_at"])
 
@@ -728,7 +774,7 @@ def _auto_emit_platform_invoice(
             user=actor,
             send_email=bool(email),
             graphic_representation=True,
-            document_number=document_number,
+            document_number=effective_doc_number,
         )
         if prep.get("prepared"):
             preparation = InvoiceFiscalPreparation.objects.get(pk=prep["preparation_id"])

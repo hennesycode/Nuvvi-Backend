@@ -71,6 +71,12 @@ class Command(BaseCommand):
                         "organization_type_id",
                         "organization_type_code",
                         "organization_type_name",
+                        "accounting_regime_id",
+                        "accounting_regime_code",
+                        "accounting_regime_name",
+                        "fiscal_regime_id",
+                        "fiscal_regime_code",
+                        "fiscal_regime_name",
                         "country_id",
                         "department_id",
                         "city_id",
@@ -84,11 +90,16 @@ class Command(BaseCommand):
                         company.save(update_fields=changed_fields)
                     if updated.provisioned_subscription:
                         _sync_company_and_quota_with_matias(company, updated.provisioned_subscription, updated)
+                    link = company.provider_links.filter(environment=company.environment).first()
                     self.stdout.write(
                         f"CLIENT {updated.reference} · company={company.id} "
+                        f"client_uuid={getattr(link, 'matias_client_uuid', '') or 'PENDING'} "
+                        f"provider_status={getattr(link, 'provider_status', '')} "
                         f"doc={company.identity_document_code}({company.identity_document_id}) "
                         f"org={company.organization_type_name}({company.organization_type_id}) "
-                        f"city={company.city_id}"
+                        f"acc={company.accounting_regime_id} fiscal={company.fiscal_regime_id} "
+                        f"city={company.city_id} "
+                        f"quota_sync={getattr(updated.provisioned_subscription, 'matias_sync_status', '')}"
                     )
                 if retry_invoices and updated and updated.provisioned_subscription_id:
                     from apps.invoicing.platform_issuer import create_subscription_invoice_for_order
