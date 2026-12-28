@@ -759,3 +759,193 @@ def reconcile_attempt(attempt_id, actor=None):
             updated_at=timezone.now(),
         )
     return InvoiceEmissionAttempt.objects.get(pk=attempt.pk)
+
+
+def _response_confirms_not_found(response: dict | None) -> bool:
+    """Devuelve True solo cuando MATIAS confirma explícitamente que el documento no existe."""
+    if not isinstance(response, dict):
+        return False
+    status_code = response.get("status_code")
+    if status_code == 404:
+        return True
+    if status_code in (0, None) or (isinstance(status_code, int) and (status_code >= 500 or status_code in (401, 403))):
+        return False
+    data = response.get("data") if isinstance(response.get("data"), dict) else {}
+    msg = str(data.get("message") or response.get("error") or "").lower()
+    not_found_markers = ("not found", "no encontrado", "no existe", "does not exist")
+    if data.get("success") is False and any(m in msg for m in not_found_markers):
+        return True
+    return False
+
+
+def resolve_uncertain_invoice_for_retry(invoice, *, actor=None, document_number: int | None = None) -> dict:
+    """Recuperación segura de una factura UNCERTAIN (Por conciliar).
+
+    1. Consulta MATIAS por UUID (y ZipKey/trackId si aplica).
+    2. Si MATIAS responde 'accepted': la concilia a VALIDATED (nunca re-emite).
+    3. Si MATIAS responde 'rejected': libera recursos y la marca REJECTED (lista para re-preparar).
+    4. Si MATIAS confirma explícitamente que NO existe (404 / not found): libera recursos,
+       marca el intento previo FAILED con trazabilidad, rota un nuevo document_uuid y devuelve
+       la factura a DRAFT para preparar un nuevo envío seguro.
+    5. Ante cualquier timeout, error 5xx o respuesta ambigua: permanece UNCERTAIN (fail-closed).
+    """
+    from apps.audit.models import AuditLog
+    from apps.audit.services import write_audit_log
+    from apps.dian.fiscal_engine import query_matias_status
+
+    if invoice.status != SalesInvoice.STATUS_UNCERTAIN:
+        return {"action": "not_uncertain", "invoice": invoice}
+
+    attempt = (
+        invoice.emission_attempts.order_by("-attempt_number")
+        .select_related("company")
+        .first()
+    )
+    if attempt is None or attempt.simulated:
+        return {"action": "still_uncertain", "invoice": invoice, "reason": "no_real_attempt"}
+
+    connection, link = _connection(attempt.company)
+    token = decrypt_secret(connection.encrypted_access_token)
+    client_uuid = link.matias_client_uuid if link else ""
+    zip_key = str((attempt.response_summary or {}).get("zip_key") or "")
+    track_id = invoice.cufe if attempt.dian_status_code == "98" and invoice.cufe else ""
+
+    lookups: list[str] = []
+    for candidate in (attempt.matias_uuid, str(attempt.document_uuid or ""), str(invoice.document_uuid or "")):
+        c = str(candidate or "").strip()
+        if c and c not in lookups:
+            lookups.append(c)
+
+    if not lookups and not zip_key and not track_id:
+        return {"action": "still_uncertain", "invoice": invoice, "reason": "missing_lookup_uuid"}
+
+    primary_lookup = lookups[0] if lookups else ""
+    q_res = query_matias_status(
+        connection,
+        token=token,
+        client_uuid=client_uuid,
+        lookup_uuid=primary_lookup,
+        track_id=track_id,
+        zip_key=zip_key,
+    )
+    classification = q_res.get("classification")
+    extracted = q_res.get("extracted") or {}
+    data = extracted.get("primary") or {}
+    raw_resp = q_res.get("response") or {}
+
+    if classification == "accepted":
+        _apply_accepted(invoice, attempt, data, actor=actor)
+        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+            status=InvoiceEmissionAttempt.STATUS_VALIDATED,
+            matias_uuid=extracted.get("shipping_history_uuid") or attempt.matias_uuid,
+            updated_at=timezone.now(),
+        )
+        invoice.refresh_from_db()
+        return {"action": "reconciled_accepted", "invoice": invoice}
+
+    if classification == "rejected":
+        release_resources(invoice)
+        SalesInvoice.objects.filter(pk=invoice.pk).update(
+            status=SalesInvoice.STATUS_REJECTED,
+            updated_at=timezone.now(),
+        )
+        InvoiceEmissionAttempt.objects.filter(pk=attempt.pk).update(
+            status=InvoiceEmissionAttempt.STATUS_REJECTED,
+            matias_uuid=extracted.get("shipping_history_uuid") or attempt.matias_uuid,
+            updated_at=timezone.now(),
+        )
+        invoice.refresh_from_db()
+        return {"action": "reconciled_rejected", "invoice": invoice}
+
+    # Confirmar ausencia explícita en todos los UUIDs distintos asociados a la factura
+    if not _response_confirms_not_found(raw_resp):
+        return {
+            "action": "still_uncertain",
+            "invoice": invoice,
+            "reason": f"provider_status_{raw_resp.get('status_code')}",
+        }
+    for extra_uuid in lookups[1:]:
+        extra_res = query_matias_status(
+            connection,
+            token=token,
+            client_uuid=client_uuid,
+            lookup_uuid=extra_uuid,
+        )
+        if extra_res.get("classification") == "accepted":
+            _apply_accepted(invoice, attempt, (extra_res.get("extracted") or {}).get("primary") or {}, actor=actor)
+            invoice.refresh_from_db()
+            return {"action": "reconciled_accepted", "invoice": invoice}
+        if extra_res.get("classification") == "rejected":
+            release_resources(invoice)
+            SalesInvoice.objects.filter(pk=invoice.pk).update(status=SalesInvoice.STATUS_REJECTED, updated_at=timezone.now())
+            invoice.refresh_from_db()
+            return {"action": "reconciled_rejected", "invoice": invoice}
+        if not _response_confirms_not_found(extra_res.get("response")):
+            return {
+                "action": "still_uncertain",
+                "invoice": invoice,
+                "reason": f"extra_uuid_unconfirmed_{extra_uuid}",
+            }
+
+    # Si se especificó un consecutivo explícito, verificar que no colisione localmente
+    if document_number is not None:
+        doc_num_int = int(document_number)
+        local_dup = (
+            SalesInvoice.objects.filter(
+                company=invoice.company,
+                environment=invoice.company.environment,
+                document_number=str(doc_num_int),
+            )
+            .exclude(pk=invoice.pk)
+            .exists()
+        )
+        if local_dup:
+            return {
+                "action": "still_uncertain",
+                "invoice": invoice,
+                "reason": f"local_document_number_collision_{doc_num_int}",
+            }
+
+    old_uuid = str(invoice.document_uuid or "")
+    new_uuid = uuid.uuid4()
+    release_resources(invoice)
+    with transaction.atomic():
+        locked = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
+        if locked.status != SalesInvoice.STATUS_UNCERTAIN:
+            return {"action": "not_uncertain", "invoice": locked}
+        locked.preparations.filter(status=InvoiceFiscalPreparation.STATUS_PREPARED).update(
+            status=InvoiceFiscalPreparation.STATUS_INVALIDATED,
+            invalidated_at=timezone.now(),
+        )
+        locked.emission_attempts.filter(status=InvoiceEmissionAttempt.STATUS_UNCERTAIN).update(
+            status=InvoiceEmissionAttempt.STATUS_FAILED,
+            message=(
+                f"Verificado en MATIAS por UUID ({', '.join(lookups)}): no existe (HTTP {raw_resp.get('status_code')}). "
+                f"Liberada para nueva preparación segura con UUID {new_uuid}."
+            )[:2000],
+            updated_at=timezone.now(),
+        )
+        locked.status = SalesInvoice.STATUS_DRAFT
+        locked.document_uuid = new_uuid
+        locked.last_error = ""
+        locked.save(update_fields=["status", "document_uuid", "last_error", "updated_at"])
+
+    write_audit_log(
+        actor=actor,
+        tenant=invoice.company.tenant,
+        action="invoice_uncertain_safely_released",
+        entity="invoicing.SalesInvoice",
+        entity_id=None,
+        status=AuditLog.STATUS_WARNING,
+        message=f"Factura {invoice.pk} verificada como inexistente en MATIAS y liberada para nueva preparación.",
+        metadata={
+            "invoice_id": str(invoice.pk),
+            "checked_uuids": lookups,
+            "old_document_uuid": old_uuid,
+            "new_document_uuid": str(new_uuid),
+            "requested_document_number": document_number,
+            "http_status": raw_resp.get("status_code"),
+        },
+    )
+    invoice.refresh_from_db()
+    return {"action": "released_for_retry", "invoice": invoice, "new_document_uuid": str(new_uuid)}

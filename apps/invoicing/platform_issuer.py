@@ -818,6 +818,29 @@ def create_subscription_invoice_for_order(
         customer_snapshot__checkout_order_reference=order.reference,
     ).first()
     if existing:
+        if existing.status == SalesInvoice.STATUS_UNCERTAIN and auto_emit:
+            from .emission import resolve_uncertain_invoice_for_retry
+
+            recovery = resolve_uncertain_invoice_for_retry(
+                existing,
+                actor=actor,
+                document_number=document_number,
+            )
+            existing = recovery["invoice"]
+            if recovery["action"] == "reconciled_accepted":
+                return existing
+            if recovery["action"] == "still_uncertain":
+                write_audit_log(
+                    actor=actor,
+                    action="platform_subscription_invoice_uncertain_kept",
+                    entity="invoicing.SalesInvoice",
+                    entity_id=None,
+                    status=AuditLog.STATUS_WARNING,
+                    message=f"Factura {order.reference} permanece Por conciliar ({recovery.get('reason')}). No se reenvió.",
+                    metadata={"invoice_id": str(existing.id), "reason": recovery.get("reason")},
+                )
+                return existing
+
         if existing.status in (
             SalesInvoice.STATUS_DRAFT,
             SalesInvoice.STATUS_PREPARED,

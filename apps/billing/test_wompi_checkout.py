@@ -682,3 +682,79 @@ class WompiCheckoutTests(APITestCase):
         sent_records = json.loads(fake_client.update_company.call_args.kwargs["payload"]["records"])
         self.assertEqual(sent_records["identity_document_id"], 3)
         self.assertEqual(sent_records["type_organization_id"], 2)
+
+    def test_uncertain_invoice_safe_recovery_404_releases_and_500_stays_uncertain(self):
+        import uuid
+        from decimal import Decimal
+        from unittest.mock import patch
+        from apps.companies.models import Company
+        from apps.invoicing.emission import resolve_uncertain_invoice_for_retry
+        from apps.invoicing.models import InvoiceEmissionAttempt, SalesInvoice
+
+        issuer = Company.objects.create(
+            tenant=None,
+            environment="sandbox",
+            is_platform_issuer=True,
+            legal_name="Nuvvi Casa",
+            nit="1006116883",
+            email="casa.unc@nuvvi.cloud",
+            owner_first_name="Maria",
+            owner_last_name="Ramirez",
+            country_id="45",
+            city_id="1",
+            address="Carrera 6",
+            mobile="3001112222",
+            local_status=Company.LOCAL_ACTIVE,
+            onboarding_status=Company.ONBOARDING_READY_TO_INVOICE,
+        )
+        old_uuid = uuid.uuid4()
+        invoice = SalesInvoice.objects.create(
+            company=issuer,
+            environment="sandbox",
+            customer_name="HENNESY",
+            customer_dni="1006858288",
+            status=SalesInvoice.STATUS_UNCERTAIN,
+            document_uuid=old_uuid,
+            total=Decimal("176040.00"),
+            subtotal_net=Decimal("176040.00"),
+            subtotal_gross=Decimal("176040.00"),
+        )
+        InvoiceEmissionAttempt.objects.create(
+            invoice=invoice,
+            company=issuer,
+            environment="sandbox",
+            document_uuid=old_uuid,
+            attempt_number=1,
+            status=InvoiceEmissionAttempt.STATUS_UNCERTAIN,
+        )
+
+        # 500 error MUST remain UNCERTAIN (fail-closed)
+        with patch("apps.invoicing.emission._connection", return_value=(object(), None)), \
+             patch("apps.invoicing.emission.decrypt_secret", return_value="tok"), \
+             patch("apps.dian.fiscal_engine.query_matias_status", return_value={
+                 "classification": "uncertain",
+                 "extracted": {},
+                 "response": {"ok": False, "status_code": 500, "data": {}, "error": "Server error"},
+             }):
+            res_500 = resolve_uncertain_invoice_for_retry(invoice, document_number=3)
+            self.assertEqual(res_500["action"], "still_uncertain")
+            invoice.refresh_from_db()
+            self.assertEqual(invoice.status, SalesInvoice.STATUS_UNCERTAIN)
+
+        # Explicit 404 releases invoice to DRAFT with rotated UUID and FAILED history attempt
+        with patch("apps.invoicing.emission._connection", return_value=(object(), None)), \
+             patch("apps.invoicing.emission.decrypt_secret", return_value="tok"), \
+             patch("apps.dian.fiscal_engine.query_matias_status", return_value={
+                 "classification": "uncertain",
+                 "extracted": {},
+                 "response": {"ok": False, "status_code": 404, "data": {"success": False, "message": "Not found"}, "error": "Not found"},
+             }):
+            res_404 = resolve_uncertain_invoice_for_retry(invoice, document_number=3)
+            self.assertEqual(res_404["action"], "released_for_retry")
+            invoice.refresh_from_db()
+            self.assertEqual(invoice.status, SalesInvoice.STATUS_DRAFT)
+            self.assertNotEqual(invoice.document_uuid, old_uuid)
+            self.assertEqual(
+                invoice.emission_attempts.first().status,
+                InvoiceEmissionAttempt.STATUS_FAILED,
+            )
