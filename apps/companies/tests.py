@@ -188,7 +188,7 @@ class MatiasCompanySyncTests(TestCase):
 
         result = self.service.synchronize_remote_companies()
 
-        self.assertEqual(result, {"remote_count": 1, "imported": 1, "updated": 0, "skipped": 0})
+        self.assertEqual(result, {"remote_count": 1, "imported": 1, "updated": 0, "archived": 0, "skipped": 0})
         company = Company.objects.get(environment="sandbox", nit="900123456")
         link = company.provider_links.get(environment="sandbox")
         self.assertEqual(company.legal_name, "Empresa de prueba")
@@ -218,6 +218,101 @@ class MatiasCompanySyncTests(TestCase):
         self.assertEqual(result["imported"], 0)
         self.assertEqual(result["updated"], 1)
         self.assertEqual(Company.objects.filter(environment="sandbox", nit="900123456").count(), 1)
+
+    @patch("apps.companies.services.write_audit_log")
+    @patch("apps.companies.services.matias_request")
+    def test_reconcile_imports_and_updates_disabled_archived_customers_from_matias(self, request_mock, _audit_mock):
+        from django.utils import timezone
+        from .views import CompanyListCreateView
+
+        owner = User.objects.create_user(email="became-disabled@example.test", full_name="Owner Disabled", is_active=True)
+        existing_active = Company.objects.create(
+            environment="sandbox", legal_name="Se Deshabilitó en MATIAS", nit="900222333",
+            email="became-disabled@example.test", owner_first_name="Owner", owner_last_name="Disabled",
+            owner_user=owner, country_id="1", city_id="1", address="Calle 2", mobile="+573001112233",
+            local_status=Company.LOCAL_ACTIVE,
+        )
+        CompanyProviderLink.objects.create(
+            company=existing_active, environment="sandbox", matias_client_uuid="uuid-became-disabled",
+            provider_status=CompanyProviderLink.STATUS_REGISTERED, enabled_in_provider=True,
+        )
+        existing_archived_no_link = Company.objects.create(
+            environment="sandbox", legal_name="Ya Archivada Sin Link", nit="900444555",
+            email="already-archived@example.test", owner_first_name="Arch", owner_last_name="Local",
+            country_id="1", city_id="1", address="Calle 3", mobile="+573001112244",
+            local_status=Company.LOCAL_ARCHIVED, archived_at=timezone.now(),
+        )
+
+        active_response = {
+            "ok": True,
+            "status_code": 200,
+            "data": {"success": True, "dataRecords": {"last_page": 1, "data": [
+                # Active endpoint WITHOUT explicit active/is_active flag should stay enabled.
+                {"id": 10, "client_uuid": "uuid-active-noflag", "company_name": "Activa Sin Flag", "dni": "900111000", "email": "activa@example.test"},
+            ]}},
+            "response_time_ms": 12,
+            "error": "",
+            "endpoint": "/company/customers?is_active=1",
+        }
+        inactive_response = {
+            "ok": True,
+            "status_code": 200,
+            "data": {"success": True, "dataRecords": {"last_page": 1, "data": [
+                {"id": 20, "client_uuid": "uuid-new-disabled", "company_name": "Nueva Deshabilitada", "dni": "900999888", "email": "disabled@example.test", "active": 0},
+                {"id": 21, "client_uuid": "uuid-became-disabled", "company_name": "Se Deshabilitó en MATIAS", "dni": "900222333", "email": "became-disabled@example.test", "active": 0},
+                {"id": 22, "client_uuid": "uuid-archived-nolink", "company_name": "Ya Archivada Sin Link", "dni": "900444555", "email": "already-archived@example.test", "active": 0},
+            ]}},
+            "response_time_ms": 14,
+            "error": "",
+            "endpoint": "/company/customers?is_active=0",
+        }
+        request_mock.side_effect = lambda _connection, endpoint, **_kwargs: (
+            active_response if "is_active=1" in endpoint else inactive_response
+        )
+
+        result = self.service.synchronize_remote_companies()
+        self.assertEqual(result, {"remote_count": 4, "imported": 2, "updated": 2, "archived": 3, "skipped": 0})
+
+        active_company = Company.objects.get(environment="sandbox", nit="900111000")
+        self.assertEqual(active_company.local_status, Company.LOCAL_ACTIVE)
+        self.assertIsNone(active_company.archived_at)
+        self.assertEqual(active_company.provider_links.get(environment="sandbox").provider_status, CompanyProviderLink.STATUS_REGISTERED)
+
+        new_disabled = Company.objects.get(environment="sandbox", nit="900999888")
+        self.assertEqual(new_disabled.local_status, Company.LOCAL_ARCHIVED)
+        self.assertIsNotNone(new_disabled.archived_at)
+        new_disabled_link = new_disabled.provider_links.get(environment="sandbox")
+        self.assertEqual(new_disabled_link.provider_status, CompanyProviderLink.STATUS_REMOTE_DISABLED)
+        self.assertFalse(new_disabled_link.enabled_in_provider)
+
+        existing_active.refresh_from_db()
+        owner.refresh_from_db()
+        self.assertEqual(existing_active.local_status, Company.LOCAL_ARCHIVED)
+        self.assertIsNotNone(existing_active.archived_at)
+        self.assertFalse(owner.is_active)
+        self.assertEqual(existing_active.provider_links.get(environment="sandbox").provider_status, CompanyProviderLink.STATUS_REMOTE_DISABLED)
+
+        existing_archived_no_link.refresh_from_db()
+        self.assertEqual(existing_archived_no_link.local_status, Company.LOCAL_ARCHIVED)
+        self.assertEqual(existing_archived_no_link.provider_links.get(environment="sandbox").matias_client_uuid, "uuid-archived-nolink")
+
+        # API list hides archived by default, shows them when filtering ARCHIVED or REMOTE_DISABLED.
+        admin = User.objects.create_superuser(email="sync-admin@example.test", password="secure-pass-123")
+        factory = APIRequestFactory()
+        req_default = factory.get("/api/admin/companies/?environment=sandbox")
+        force_authenticate(req_default, user=admin)
+        res_default = CompanyListCreateView.as_view()(req_default)
+        self.assertEqual([row["nit"] for row in res_default.data], ["900111000"])
+
+        req_archived = factory.get("/api/admin/companies/?environment=sandbox&local_status=ARCHIVED")
+        force_authenticate(req_archived, user=admin)
+        res_archived = CompanyListCreateView.as_view()(req_archived)
+        self.assertEqual(set(row["nit"] for row in res_archived.data), {"900999888", "900222333", "900444555"})
+
+        req_disabled = factory.get("/api/admin/companies/?environment=sandbox&provider_status=REMOTE_DISABLED")
+        force_authenticate(req_disabled, user=admin)
+        res_disabled = CompanyListCreateView.as_view()(req_disabled)
+        self.assertEqual(set(row["nit"] for row in res_disabled.data), {"900999888", "900222333", "900444555"})
 
     def test_company_endpoints_follow_published_client_uuid_routes(self):
         client = MatiasCompanyClient(self.connection)

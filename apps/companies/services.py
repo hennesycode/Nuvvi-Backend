@@ -173,7 +173,10 @@ def extract_remote_company(raw, *, default_enabled=False):
     data = records[0] if records else single_data_record or (raw.get("data") if isinstance(raw.get("data"), dict) else raw)
     relation = data.get("company") if isinstance(data.get("company"), dict) else {}
     raw_enabled = relation.get("active", data.get("enabled", data.get("active", data.get("is_active"))))
-    enabled = default_enabled if raw_enabled is None else raw_enabled in (True, 1, "1", "true", "TRUE", "active", "ACTIVE", "enabled", "ENABLED")
+    deleted_at = relation.get("deleted_at") or data.get("deleted_at")
+    enabled = False if deleted_at else (
+        default_enabled if raw_enabled is None else raw_enabled in (True, 1, "1", "true", "TRUE", "active", "ACTIVE", "enabled", "ENABLED")
+    )
     return {
         "id": str(data.get("id") or data.get("company_id") or data.get("matias_company_id") or data.get("external_id") or ""),
         "client_uuid": str(data.get("client_uuid") or data.get("uuid") or data.get("company_uuid") or data.get("customer_uuid") or ""),
@@ -327,9 +330,36 @@ class CompanyApplicationService:
         return None, response
 
     def list_all_remote_companies(self):
-        """Read every documented page so duplicate checks and reconciliation are complete."""
+        """Read active (is_active=1) and disabled/archived (is_active=0) pages from MATIAS."""
         items = []
+        seen_uuids = set()
         response = {}
+
+        def _append_page_items(page_items, default_enabled):
+            for raw in page_items:
+                if isinstance(raw, dict):
+                    relation = raw.get("company") if isinstance(raw.get("company"), dict) else {}
+                    has_flag = (
+                        "active" in relation
+                        or any(key in raw for key in ("enabled", "active", "is_active"))
+                        or bool(relation.get("deleted_at") or raw.get("deleted_at"))
+                    )
+                    normalized = raw if has_flag else {**raw, "is_active": 1 if default_enabled else 0}
+                    uuid = str(
+                        normalized.get("client_uuid")
+                        or normalized.get("uuid")
+                        or normalized.get("company_uuid")
+                        or normalized.get("customer_uuid")
+                        or ""
+                    ).strip()
+                    if uuid:
+                        if uuid in seen_uuids:
+                            continue
+                        seen_uuids.add(uuid)
+                    items.append(normalized)
+                else:
+                    items.append(raw)
+
         for is_active in (1, 0):
             response = self.client.list_companies(is_active=is_active)
             if not response["ok"] or not response_success(response.get("data")) or not has_data_records(response.get("data")):
@@ -344,12 +374,12 @@ class CompanyApplicationService:
             if last_page < 1 or last_page > 1000:
                 return [], {**response, "ok": False, "error": "El proveedor devolvió un número de páginas inválido."}
 
-            items.extend(remote_records(response["data"]))
+            _append_page_items(remote_records(response["data"]), bool(is_active))
             for page in range(2, last_page + 1):
                 response = self.client.list_companies(page=page, is_active=is_active)
                 if not response["ok"] or not response_success(response.get("data")) or not has_data_records(response.get("data")):
                     return [], response
-                items.extend(remote_records(response["data"]))
+                _append_page_items(remote_records(response["data"]), bool(is_active))
         return items, response
 
     def update_linked_companies_count(self, count):
@@ -357,8 +387,31 @@ class CompanyApplicationService:
             self.connection.linked_companies_count = count
             self.connection.save(update_fields=["linked_companies_count", "updated_at"])
 
+    def _apply_remote_archive_state(self, company, remote):
+        """Mirror MATIAS active/disabled state locally without ever hard-deleting."""
+        now = timezone.now()
+        if not remote["enabled"]:
+            changed = []
+            if company.local_status != Company.LOCAL_ARCHIVED:
+                company.local_status = Company.LOCAL_ARCHIVED
+                changed.append("local_status")
+            if company.archived_at is None:
+                company.archived_at = now
+                changed.append("archived_at")
+            if changed:
+                changed.append("updated_at")
+                company.save(update_fields=changed)
+            if company.owner_user_id:
+                User.objects.filter(pk=company.owner_user_id, is_active=True).update(is_active=False)
+            return True
+        if company.local_status == Company.LOCAL_ARCHIVED or company.archived_at is not None:
+            company.local_status = Company.LOCAL_ACTIVE
+            company.archived_at = None
+            company.save(update_fields=["local_status", "archived_at", "updated_at"])
+        return False
+
     def synchronize_remote_companies(self):
-        """Import MATIAS customer accounts without inventing NUVVI login credentials."""
+        """Import and reconcile active and disabled/archived MATIAS customers."""
         remote_items, response = self.list_all_remote_companies()
         self.record_attempt(operation="LIST_CUSTOMERS", response=response, method="GET", successful=response["ok"])
         if not response["ok"] or not response_success(response["data"]) or not has_data_records(response["data"]):
@@ -371,7 +424,8 @@ class CompanyApplicationService:
                 remote_companies.append((item, remote))
         self.update_linked_companies_count(len(remote_companies))
 
-        imported = updated = skipped = 0
+        imported = updated = archived = skipped = 0
+        now = timezone.now()
         for raw, remote in remote_companies:
             name, nit, email = remote["name"].strip(), normalize_nit(remote["nit"]), normalize_email(remote["email"])
             # A local company needs stable identity fields for safe idempotent matching.
@@ -379,14 +433,22 @@ class CompanyApplicationService:
                 skipped += 1
                 continue
 
+            is_remote_enabled = bool(remote["enabled"])
             link = CompanyProviderLink.objects.filter(
                 provider=CompanyProviderLink.PROVIDER_MATIAS,
                 environment=self.connection.environment,
                 matias_client_uuid=remote["client_uuid"],
             ).select_related("company").first() if remote["client_uuid"] else None
-            company = link.company if link else Company.objects.filter(environment=self.connection.environment, nit=nit, archived_at__isnull=True).first()
+            # Match non-archived first, then archived, so unique (environment, nit/email) never collide.
+            company = link.company if link else (
+                Company.objects.filter(environment=self.connection.environment, nit=nit, archived_at__isnull=True).first()
+                or Company.objects.filter(environment=self.connection.environment, nit=nit).first()
+            )
             if company is None:
-                company = Company.objects.filter(environment=self.connection.environment, email=email, archived_at__isnull=True).first()
+                company = (
+                    Company.objects.filter(environment=self.connection.environment, email=email, archived_at__isnull=True).first()
+                    or Company.objects.filter(environment=self.connection.environment, email=email).first()
+                )
 
             created = company is None
             if created:
@@ -409,14 +471,16 @@ class CompanyApplicationService:
                     address=str(raw.get("address") or ""),
                     mobile=str(raw.get("mobile") or ""),
                     phone=str(raw.get("phone") or ""),
-                    local_status=Company.LOCAL_ACTIVE,
+                    local_status=Company.LOCAL_ACTIVE if is_remote_enabled else Company.LOCAL_ARCHIVED,
+                    archived_at=None if is_remote_enabled else now,
                     onboarding_status=Company.ONBOARDING_TAX_INFORMATION_PENDING,
                     created_by=self.user if getattr(self.user, "is_authenticated", False) else None,
                 )
             else:
-                # MATIAS is authoritative for remote identity; preserve local onboarding data.
+                # MATIAS is authoritative for remote identity and active/disabled state.
                 company.legal_name, company.nit, company.email = name, nit, email
                 company.save(update_fields=["legal_name", "nit", "email", "updated_at"])
+                self._apply_remote_archive_state(company, remote)
 
             link, _ = CompanyProviderLink.objects.get_or_create(
                 company=company,
@@ -425,12 +489,35 @@ class CompanyApplicationService:
                 defaults={"parent_company_uuid": self.connection.parent_company_uuid},
             )
             self.update_link_from_remote(link, remote)
+            if not is_remote_enabled:
+                archived += 1
             if created:
                 imported += 1
             else:
                 updated += 1
 
-        return {"remote_count": len(remote_companies), "imported": imported, "updated": updated, "skipped": skipped}
+        write_audit_log(
+            request=self.request,
+            action="sincronizacion_clientes_proveedor",
+            entity="Company",
+            status=AuditLog.STATUS_SUCCESS,
+            message="Sincronización de clientes activos y deshabilitados/archivados desde MATIAS.",
+            metadata={
+                "environment": self.connection.environment,
+                "remote_count": len(remote_companies),
+                "imported": imported,
+                "updated": updated,
+                "archived": archived,
+                "skipped": skipped,
+            },
+        )
+        return {
+            "remote_count": len(remote_companies),
+            "imported": imported,
+            "updated": updated,
+            "archived": archived,
+            "skipped": skipped,
+        }
 
     def update_link_from_remote(self, link, remote, *, status=None):
         status = status or provider_status_for_remote(remote)
@@ -809,6 +896,7 @@ class CompanyApplicationService:
             link.save()
             return company
         self.update_link_from_remote(link, remote)
+        self._apply_remote_archive_state(company, remote)
         refresh_company_onboarding_status(company, link=link)
         return company
 

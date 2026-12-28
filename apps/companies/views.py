@@ -44,7 +44,15 @@ class CompanyListCreateView(APIView):
 
     @extend_schema(operation_id="admin_companies_list", responses=CompanySerializer(many=True))
     def get(self, request):
-        queryset = search_companies(Company.objects.filter(archived_at__isnull=True, is_platform_issuer=False).prefetch_related("provider_links", "sync_attempts"), request.query_params)
+        include_archived = (
+            str(request.query_params.get("include_archived") or "").strip().lower() in ("true", "1", "yes")
+            or request.query_params.get("local_status") == Company.LOCAL_ARCHIVED
+            or request.query_params.get("provider_status") == "REMOTE_DISABLED"
+        )
+        base_qs = Company.objects.filter(is_platform_issuer=False)
+        if not include_archived:
+            base_qs = base_qs.filter(archived_at__isnull=True)
+        queryset = search_companies(base_qs.prefetch_related("provider_links", "sync_attempts"), request.query_params)
         return Response(CompanySerializer(queryset, many=True, context={"environment": environment_from_request(request)}).data)
 
     @extend_schema(request=CompanyCreateSerializer, responses={201: CompanySerializer})
@@ -309,7 +317,8 @@ class CompanyReconcileView(APIView):
     @extend_schema(request={"application/json": {"type": "object", "properties": {"environment": {"type": "string"}}}},
                    responses=inline_serializer(name="CompanyReconcileResult", fields={
                        "remote_count": serializers.IntegerField(), "imported": serializers.IntegerField(),
-                       "updated": serializers.IntegerField(), "skipped": serializers.IntegerField(),
+                       "updated": serializers.IntegerField(), "archived": serializers.IntegerField(),
+                       "skipped": serializers.IntegerField(),
                    }))
     def post(self, request):
         service = CompanyApplicationService(user=request.user, request=request, environment=environment_from_request(request))
