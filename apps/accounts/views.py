@@ -134,7 +134,8 @@ class PasswordChangeView(APIView):
         serializer = PasswordChangeSerializer(data=request.data, context={"request": request})
         serializer.is_valid(raise_exception=True)
         request.user.set_password(serializer.validated_data["password"])
-        request.user.save(update_fields=["password", "updated_at"])
+        request.user.must_change_password = False
+        request.user.save(update_fields=["password", "must_change_password", "updated_at"])
 
         for token in OutstandingToken.objects.filter(user=request.user):
             BlacklistedToken.objects.get_or_create(token=token)

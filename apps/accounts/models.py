@@ -47,6 +47,7 @@ class User(AbstractBaseUser, PermissionsMixin):
     password_setup_expires_at = models.DateTimeField(null=True, blank=True)
     password_setup_used_at = models.DateTimeField(null=True, blank=True)
     invitation_sent_at = models.DateTimeField(null=True, blank=True)
+    must_change_password = models.BooleanField(default=False)
     is_staff = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True)
     is_superuser = models.BooleanField(default=False)

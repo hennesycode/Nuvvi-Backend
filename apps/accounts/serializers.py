@@ -32,10 +32,10 @@ class UserSerializer(serializers.ModelSerializer):
         fields = [
             "id", "email", "username", "full_name", "first_name", "last_name", "admin_role", "admin_role_label",
             "identification_type", "identification_number", "country", "department", "city", "address",
-            "phone_country_code", "phone_number", "last_login", "invitation_sent_at", "is_active",
+            "phone_country_code", "phone_number", "last_login", "invitation_sent_at", "must_change_password", "is_active",
             "is_staff", "is_superuser", "created_at", "updated_at",
         ]
-        read_only_fields = ["id", "created_at", "updated_at"]
+        read_only_fields = ["id", "must_change_password", "created_at", "updated_at"]
 
     def get_admin_role_label(self, obj) -> str:
         if obj.admin_role:

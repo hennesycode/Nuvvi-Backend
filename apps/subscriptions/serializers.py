@@ -74,6 +74,7 @@ class SubscriptionSerializer(serializers.ModelSerializer):
     usage = serializers.SerializerMethodField()
     pricing_breakdown = serializers.SerializerMethodField()
     matias_quota = serializers.SerializerMethodField()
+    certificate_summary = serializers.SerializerMethodField()
     pending_plan_change = serializers.SerializerMethodField()
     history = SubscriptionHistorySerializer(many=True, read_only=True)
     agreed_price = serializers.DecimalField(max_digits=12, decimal_places=2, required=False, write_only=True)
@@ -87,7 +88,7 @@ class SubscriptionSerializer(serializers.ModelSerializer):
                   "current_period_start", "current_period_end", "planned_period_start", "planned_period_end",
                   "price_snapshot", "discount_percent", "auto_renew", "requires_electronic_invoice",
                   "whatsapp_reminders_enabled", "whatsapp_reminder_days",
-                  "matias_quota", "pending_plan_change",
+                  "matias_quota", "certificate_summary", "pending_plan_change",
                   "currency", "addons", "payments", "permissions", "effective_limits",
                   "pricing_breakdown", "usage", "history", "agreed_price", "planned_start", "planned_end",
                   "created_at", "updated_at")
@@ -128,6 +129,42 @@ class SubscriptionSerializer(serializers.ModelSerializer):
                 "price_formula": (obj.plan_snapshot or {}).get("price_formula"),
                 "catalog_discount_percent": (obj.plan_snapshot or {}).get("catalog_discount_percent"),
                 "addons": addons, "amount_due": str(subscription_period_amount(obj)), "currency": obj.currency}
+
+    @extend_schema_field(serializers.DictField(allow_null=True))
+    def get_certificate_summary(self, obj):
+        from apps.billing.models import SubscriptionCertificateCharge
+        from .services import add_billing_period
+
+        charge = (
+            SubscriptionCertificateCharge.objects.filter(
+                tenant_id=obj.tenant_id,
+                status=SubscriptionCertificateCharge.Status.PAID,
+            )
+            .order_by("-period_start", "-created_at")
+            .first()
+        )
+        if charge is not None:
+            valid_until = add_billing_period(charge.period_start, "yearly", anchor_day=charge.period_start.day)
+            return {
+                "status": charge.status,
+                "amount_cop": int(charge.amount_cop),
+                "billing_cycle": charge.billing_cycle,
+                "period_start": charge.period_start.isoformat(),
+                "valid_until": valid_until.isoformat(),
+                "included_with_annual": False,
+            }
+        plan_obj = obj.bundle.billing_plan if obj.bundle_id else obj.plan
+        if obj.billing_cycle == Subscription.BillingCycle.YEARLY and plan_obj and plan_obj.certificate_included_annual:
+            valid_until = add_billing_period(obj.current_period_start, "yearly", anchor_day=obj.current_period_start.day)
+            return {
+                "status": "included",
+                "amount_cop": 0,
+                "billing_cycle": "yearly",
+                "period_start": obj.current_period_start.isoformat(),
+                "valid_until": valid_until.isoformat(),
+                "included_with_annual": True,
+            }
+        return None
 
     @extend_schema_field(serializers.DictField(allow_null=True))
     def get_pending_plan_change(self, obj):

@@ -29,7 +29,7 @@ from apps.subscriptions.models import Subscription, SubscriptionHistory, Subscri
 from apps.subscriptions.services import add_billing_period
 from apps.tenants.models import Tenant, TenantUser
 
-from .models import CheckoutOrder
+from .models import CheckoutOrder, SubscriptionCertificateCharge
 
 User = get_user_model()
 
@@ -271,6 +271,24 @@ def _send_transactional_email(*, to_email: str, subject: str, text_message: str,
     return "django-mail-sent"
 
 
+def _generate_temp_password(length: int = 12) -> str:
+    """Genera una contraseña temporal fuerte sin caracteres ambiguos (0/O/1/l/I)."""
+    uppers = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+    lowers = "abcdefghijkmnpqrstuvwxyz"
+    digits = "23456789"
+    symbols = "*#@!+"
+    alphabet = uppers + lowers + digits
+    chars = [
+        secrets.choice(uppers),
+        secrets.choice(lowers),
+        secrets.choice(digits),
+        secrets.choice(symbols),
+        *[secrets.choice(alphabet) for _ in range(max(4, length - 4))],
+    ]
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
 def _ensure_active_subscription(
     order: CheckoutOrder, tenant: Tenant, company: Company
 ) -> Subscription | None:
@@ -362,6 +380,20 @@ def _ensure_active_subscription(
 
     # Enable local invoicing module balance immediately
     ensure_invoicing_module_balance(subscription, company=company)
+
+    # Record paid annual digital certificate charge separately (1-year validity while monthly plan renews next month)
+    if cert_amount > 0:
+        cert_nit = normalize_nit((order.billing_data or {}).get("document_number") or tenant.nit or company.nit)
+        SubscriptionCertificateCharge.objects.get_or_create(
+            tenant=tenant,
+            period_start=paid_at,
+            defaults={
+                "nit_snapshot": cert_nit or tenant.nit,
+                "amount_cop": int(cert_amount),
+                "billing_cycle": "monthly",
+                "status": SubscriptionCertificateCharge.Status.PAID,
+            },
+        )
     return subscription
 
 
@@ -420,8 +452,8 @@ def _send_plan_activated_email(
     order: CheckoutOrder,
     user: User,
     subscription: Subscription | None,
-    token: str | None,
-) -> None:
+    temp_password: str | None,
+) -> str:
     base_url = str(settings.FRONTEND_BASE_URL or "http://localhost:8002").rstrip("/")
     billing_email = str((order.billing_data or {}).get("email") or user.email)
     username = user.username or user.identification_number or user.email
@@ -431,18 +463,20 @@ def _send_plan_activated_email(
     cert_cents = pricing["certificate_amount_in_cents"]
     cert_label = _format_cop(cert_cents) if cert_cents > 0 else ("Incluido" if pricing["certificate_included"] else "")
     paid_label = _format_cop(order.amount_in_cents)
-    paid_at_label = _format_bogota_datetime(order.paid_at or timezone.now())
+    paid_at_dt = order.paid_at or timezone.now()
+    paid_at_label = _format_bogota_datetime(paid_at_dt)
     next_payment_label = (
         _format_bogota_date(subscription.current_period_end) if subscription else "Por confirmar"
     )
+    cert_valid_until_label = _format_bogota_date(add_billing_period(paid_at_dt, "yearly", anchor_day=paid_at_dt.day))
     cert_text_line = (
-        f"- Certificado digital anual: {cert_label}{' COP' if cert_cents > 0 else ''}\n"
+        f"- Certificado digital anual: {cert_label}{' COP' if cert_cents > 0 else ''} (vigente hasta {cert_valid_until_label})\n"
         if cert_label
         else ""
     )
     cert_html_row = (
         f"""<tr>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Certificado digital anual</td>
+                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Certificado digital anual<br/><span style="font-size:11px;color:#6C8398;">Vigente hasta {cert_valid_until_label}</span></td>
                   <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;font-weight:700;color:{'#102F4B' if cert_cents > 0 else '#178C68'};">{escape(cert_label)}{' COP' if cert_cents > 0 else ''}</td>
                 </tr>"""
         if cert_label
@@ -451,51 +485,61 @@ def _send_plan_activated_email(
     docs_quota = compute_base_quota(subscription) if subscription else 0
     docs_label = f"{docs_quota:,} documentos incluidos".replace(",", ".") if docs_quota > 0 else "Según plan contratado"
 
-    if token:
-        cta_url = f"{base_url}/crear-contrasena/{token}"
-        cta_label = "Crear mi contraseña y entrar"
+    cta_url = f"{base_url}/login"
+    cta_label = "Iniciar sesión en Nuvvi"
+    if temp_password:
+        temp_pwd_text = f"- Contraseña temporal: {temp_password}\n"
+        temp_pwd_html = (
+            f'<p style="margin:0 0 8px;font-size:14px;color:#102F4B;">'
+            f'<strong>Contraseña temporal:</strong> '
+            f'<code style="background:#ffffff;border:1px solid #BFDDFB;border-radius:8px;padding:3px 8px;font-size:14px;font-weight:700;color:#246FC1;">{escape(temp_password)}</code>'
+            f"</p>"
+        )
         access_note = (
-            "Para proteger tu cuenta no enviamos contraseñas por correo. Haz clic en el botón "
-            "para definir tu contraseña en un enlace seguro de un solo uso (vigente por 7 días)."
+            "Al iniciar sesión por primera vez con esta contraseña temporal, Nuvvi te pedirá "
+            "crear tu contraseña personal y luego iniciar sesión nuevamente. "
+            "Tu usuario siempre será tu número de documento."
         )
     else:
-        cta_url = f"{base_url}/login"
-        cta_label = "Ir a iniciar sesión"
+        temp_pwd_text = ""
+        temp_pwd_html = ""
         access_note = (
-            "Tu cuenta ya existe en Nuvvi. Puedes ingresar inmediatamente con tu usuario y contraseña actual."
+            "Tu cuenta ya existe en Nuvvi. Puedes ingresar inmediatamente con tu usuario (número de documento) y tu contraseña actual."
         )
 
     include_einvoice_notice = subscription is None or bool(subscription.requires_electronic_invoice)
     einvoice_text = (
         f"\n\nFACTURA ELECTRÓNICA\n"
-        f"Tu factura electrónica del plan se enviará directamente a {billing_email}.\n"
+        f"Tu factura electrónica del pago se enviará directamente a {billing_email}.\n"
         if include_einvoice_notice
         else "\n"
     )
     einvoice_html = (
         f"""<div style="background:#EBFBF5;border:1px solid #A7E6D1;border-radius:14px;padding:14px 16px;margin:0 0 18px;">
-              <p style="margin:0;font-size:13px;color:#145943;"><strong>Factura electrónica DIAN:</strong> Tu factura del plan se enviará directamente a <strong>{escape(billing_email)}</strong>.</p>
+              <p style="margin:0;font-size:13px;color:#145943;"><strong>Factura electrónica DIAN:</strong> Tu factura del pago se enviará directamente a <strong>{escape(billing_email)}</strong>.</p>
             </div>"""
         if include_einvoice_notice
         else ""
     )
 
-    subject = f"¡Tu plan {order.offer_name} ha sido activado! · Nuvvi"
+    subject = f"¡Gracias por suscribirte a Nuvvi! Tu cuenta {order.offer_name} está activa"
     text_message = (
         f"Hola {user.full_name},\n\n"
-        f"¡Gracias por tu compra! Tu plan {order.offer_name} ({cycle_label}) ha sido activado.\n\n"
-        f"DETALLE DEL PLAN\n"
+        f"¡Gracias por suscribirte a Nuvvi! Confirmamos tu pago y ya activamos tu cuenta y tu plan {order.offer_name} ({cycle_label}).\n\n"
+        f"DETALLE DE TU PAGO Y PLAN\n"
         f"- Plan: {order.offer_name} ({cycle_label}) — {plan_label} COP\n"
         f"{cert_text_line}"
-        f"- Estado: Activo y pagado\n"
+        f"- Estado: Pagado y activo\n"
         f"- Capacidad: {docs_label}\n"
-        f"- Total pagado: {paid_label} COP\n"
+        f"- Total pagado hoy: {paid_label} COP\n"
         f"- Referencia: {order.reference}\n"
         f"- Fecha de activación: {paid_at_label}\n"
-        f"- Próxima fecha de pago: {next_payment_label}\n\n"
-        f"ACCESO A TU CUENTA\n"
-        f"- Usuario: {username}\n"
+        f"- Próxima fecha de pago ({cycle_label}): {next_payment_label} ({plan_label} COP)\n\n"
+        f"DATOS DE ACCESO\n"
+        f"- Usuario (número de documento): {username}\n"
+        f"{temp_pwd_text}"
         f"- Correo: {user.email}\n"
+        f"- {access_note}\n"
         f"- {cta_label}: {cta_url}"
         f"{einvoice_text}"
     )
@@ -503,21 +547,21 @@ def _send_plan_activated_email(
     <div style="margin:0;padding:0;background:#F4F9FF;font-family:Arial,Helvetica,sans-serif;color:#102F4B;">
       <div style="max-width:650px;margin:0 auto;padding:32px 16px;">
         <div style="background:#ffffff;border:1px solid #D9ECFA;border-radius:28px;overflow:hidden;box-shadow:0 20px 50px rgba(36,111,193,.15);">
-          <div style="background:linear-gradient(135deg,#0C1E33,#1D5FA8,#246FC1);padding:32px 30px;text-align:center;color:#fff;">
+          <div style="background:linear-gradient(135deg,#0C1E33,#1D5FA8,#246FC1);padding:34px 30px;text-align:center;color:#fff;">
             <img src="{base_url}/logo-favicon-nuvvi.png" alt="Nuvvi" style="width:66px;height:66px;object-fit:contain;margin-bottom:12px;" />
-            <div style="display:inline-block;background:rgba(23,140,104,.28);border:1px solid rgba(167,230,209,.55);color:#D8F5EB;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:5px 14px;border-radius:999px;margin-bottom:10px;">Pago confirmado · Plan activo</div>
-            <h1 style="margin:0;font-size:25px;letter-spacing:-.01em;">¡Tu plan ha sido activado!</h1>
+            <div style="display:inline-block;background:rgba(23,140,104,.28);border:1px solid rgba(167,230,209,.55);color:#D8F5EB;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:5px 14px;border-radius:999px;margin-bottom:10px;">Pago confirmado · Cuenta activa</div>
+            <h1 style="margin:0;font-size:25px;letter-spacing:-.01em;">¡Gracias por suscribirte a Nuvvi!</h1>
             <p style="margin:8px 0 0;color:#D9ECFA;font-size:14px;">{escape(order.offer_name)} · Facturación {cycle_label}</p>
           </div>
 
           <div style="padding:30px;">
             <p style="font-size:16px;margin:0 0 10px;">Hola <strong>{escape(user.full_name)}</strong>,</p>
             <p style="font-size:14px;line-height:1.65;color:#39566F;margin:0 0 22px;">
-              Wompi confirmó tu pago correctamente. Ya creamos tu cuenta de cliente, activamos tu suscripción y dejamos listo tu acceso a Nuvvi.
+              ¡Qué alegría tenerte con nosotros! Confirmamos tu pago correctamente, creamos tu cuenta de cliente, activamos tu suscripción y ya puedes ingresar a tu panel de Nuvvi.
             </p>
 
             <div style="background:#F8FCFF;border:1px solid #D9ECFA;border-radius:18px;padding:20px;margin:0 0 18px;">
-              <p style="margin:0 0 12px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#246FC1;">Detalle de tu plan activado</p>
+              <p style="margin:0 0 12px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#246FC1;">Detalle de tu pago y suscripción</p>
               <table style="width:100%;border-collapse:collapse;font-size:13px;color:#39566F;">
                 <tr>
                   <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Plan / Combo</td>
@@ -537,8 +581,8 @@ def _send_plan_activated_email(
                 </tr>
                 {cert_html_row}
                 <tr>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Total pagado</td>
-                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;font-weight:700;color:#246FC1;">{escape(paid_label)} COP</td>
+                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Total pagado hoy</td>
+                  <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;font-weight:800;color:#246FC1;">{escape(paid_label)} COP</td>
                 </tr>
                 <tr>
                   <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;">Referencia</td>
@@ -549,15 +593,16 @@ def _send_plan_activated_email(
                   <td style="padding:6px 0;border-bottom:1px solid #EEF6FC;text-align:right;color:#102F4B;">{paid_at_label}</td>
                 </tr>
                 <tr>
-                  <td style="padding:8px 0 0;font-weight:700;color:#102F4B;">Próxima fecha de pago</td>
-                  <td style="padding:8px 0 0;text-align:right;font-weight:800;color:#246FC1;font-size:14px;">{next_payment_label}</td>
+                  <td style="padding:8px 0 0;font-weight:700;color:#102F4B;">Próximo cobro ({cycle_label})</td>
+                  <td style="padding:8px 0 0;text-align:right;font-weight:800;color:#246FC1;font-size:14px;">{next_payment_label} · {escape(plan_label)} COP</td>
                 </tr>
               </table>
             </div>
 
             <div style="background:#EDF8FF;border:1px solid #BFDDFB;border-radius:18px;padding:18px;margin:0 0 18px;">
-              <p style="margin:0 0 8px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#246FC1;">Credenciales de acceso</p>
+              <p style="margin:0 0 8px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#246FC1;">Tus datos de acceso</p>
               <p style="margin:0 0 6px;font-size:14px;color:#102F4B;"><strong>Usuario:</strong> {escape(username)}</p>
+              {temp_pwd_html}
               <p style="margin:0 0 8px;font-size:14px;color:#102F4B;"><strong>Correo:</strong> {escape(user.email)}</p>
               <p style="margin:0;font-size:12px;line-height:1.55;color:#39566F;">{escape(access_note)}</p>
             </div>
@@ -671,28 +716,26 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
             ]
         )
 
-        # Generate one-time setup token only for non-staff users without a password yet
+        # Generate strong temporary password for new non-staff users (forces change on first login)
         if (
             not user.is_staff
             and not user.is_superuser
             and not user.has_usable_password()
             and not order.welcome_email_sent_at
         ):
-            raw_token = secrets.token_urlsafe(48)
-            user.password_setup_token_hash = _hash_token(raw_token)
-            user.password_setup_expires_at = timezone.now() + timedelta(days=7)
-            user.password_setup_used_at = None
+            temp_password = _generate_temp_password()
+            user.set_password(temp_password)
+            user.must_change_password = True
             user.invitation_sent_at = timezone.now()
             user.save(
                 update_fields=[
-                    "password_setup_token_hash",
-                    "password_setup_expires_at",
-                    "password_setup_used_at",
+                    "password",
+                    "must_change_password",
                     "invitation_sent_at",
                     "updated_at",
                 ]
             )
-            token_to_send = raw_token
+            token_to_send = temp_password
 
     # Auto-convert any matching open Lead(s) in /admin/prospectos
     try:
@@ -725,8 +768,12 @@ def provision_customer_account_for_order(order_id) -> CheckoutOrder | None:
                 "subscription_id": subscription.id if subscription else None,
             },
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning(
+            "Could not auto-convert lead for checkout order ref=%s error=%s",
+            order.reference,
+            exc,
+        )
 
     # External side-effects outside DB lock (fail-safe)
     if company is not None and subscription is not None:

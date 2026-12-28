@@ -198,8 +198,14 @@ class LeadAdminViewSet(viewsets.ModelViewSet):
                 | Q(document_number__icontains=search)
             )
         status_filter = (params.get("status") or "").strip()
-        if status_filter:
+        include_converted = str(params.get("include_converted") or "").strip().lower() in ("true", "1", "yes")
+        if status_filter == "open":
+            queryset = queryset.exclude(status=Lead.Status.CONVERTED)
+        elif status_filter:
             queryset = queryset.filter(status=status_filter)
+        elif self.action == "list" and not include_converted:
+            # Los prospectos que ya pagaron y fueron convertidos a clientes salen del listado pendiente.
+            queryset = queryset.exclude(status=Lead.Status.CONVERTED)
 
         stage_filter = (params.get("funnel_stage") or "").strip()
         if stage_filter:

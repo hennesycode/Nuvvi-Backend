@@ -184,32 +184,46 @@ class WompiCheckoutTests(APITestCase):
         self.assertEqual(user.email, "sofia@empresademo.co")
         self.assertEqual(user.username, "1020345678")
         self.assertFalse(user.is_staff)
-        self.assertFalse(user.has_usable_password())
+        self.assertTrue(user.has_usable_password())
+        self.assertTrue(user.must_change_password)
 
-        # Email sent with password setup link (not plain password), next billing date and billing email note
+        # Email sent with username (document number) + temporary password + /login link
         self.assertEqual(len(mail.outbox), 1)
         sent = mail.outbox[0]
         self.assertEqual(sent.to, ["sofia@empresademo.co"])
         self.assertIn("1020345678", sent.body)
         self.assertIn("facturas@empresademo.co", sent.body)
-        self.assertIn("Próxima fecha de pago", sent.body)
-        self.assertIn("/crear-contrasena/", sent.body)
+        self.assertIn("Contraseña temporal:", sent.body)
+        self.assertIn("/login", sent.body)
 
-        # Extract token and verify customer (is_staff=False) can set password
-        token = sent.body.split("/crear-contrasena/")[1].split()[0].strip()
-        info_res = self.client.get(f"/api/auth/set-password/{token}/")
-        self.assertEqual(info_res.status_code, 200)
-        self.assertEqual(info_res.data["username"], "1020345678")
-        self.assertTrue(info_res.data["is_company_account"])
+        temp_password = sent.body.split("Contraseña temporal:")[1].splitlines()[0].strip()
+        self.assertTrue(user.check_password(temp_password))
 
-        pwd_res = self.client.post(
-            f"/api/auth/set-password/{token}/",
-            {"password": "PasswordFuerte2026*", "password_confirm": "PasswordFuerte2026*"},
+        # Login succeeds with document number + temporary password, returning must_change_password=True
+        login_res = self.client.post(
+            "/api/auth/token/",
+            {"email": "1020345678", "password": temp_password},
             format="json",
         )
-        self.assertEqual(pwd_res.status_code, 200)
+        self.assertEqual(login_res.status_code, 200, login_res.data)
+        self.assertTrue(login_res.data["user"]["must_change_password"])
+
+        # Changing password clears must_change_password and forces re-login
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {login_res.data['access']}")
+        pwd_res = self.client.post(
+            "/api/auth/change-password/",
+            {
+                "current_password": temp_password,
+                "password": "PasswordFuerte2026*",
+                "password_confirm": "PasswordFuerte2026*",
+            },
+            format="json",
+        )
+        self.assertEqual(pwd_res.status_code, 200, pwd_res.data)
         user.refresh_from_db()
         self.assertTrue(user.check_password("PasswordFuerte2026*"))
+        self.assertFalse(user.must_change_password)
+        self.client.credentials()
 
         # Idempotency: re-syncing APPROVED must NOT send a duplicate email
         _sync_order_status(order, {"id": "tx-ok-1", "status": "APPROVED", "payment_method_type": "NEQUI"})
@@ -351,6 +365,12 @@ class WompiCheckoutTests(APITestCase):
         payment = sub.payments.get(provider="wompi")
         self.assertEqual(payment.amount, Decimal("176040.00"))
         self.assertEqual(payment.external_evidence["certificate_amount"], "126140.00")
+
+        from apps.billing.models import SubscriptionCertificateCharge
+        cert_charge = SubscriptionCertificateCharge.objects.get(tenant_id=sub.tenant_id)
+        self.assertEqual(cert_charge.status, SubscriptionCertificateCharge.Status.PAID)
+        self.assertEqual(cert_charge.amount_cop, 126140)
+        self.assertEqual(cert_charge.billing_cycle, "monthly")
 
         inv = create_subscription_invoice_for_order(order, auto_emit=False)
         self.assertIsNotNone(inv)
