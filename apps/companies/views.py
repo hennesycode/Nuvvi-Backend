@@ -336,3 +336,143 @@ class CompanyCatalogsView(APIView):
     @extend_schema(responses={200: {"type": "object", "additionalProperties": {"type": "array", "items": {}}}})
     def get(self, request):
         return Response(fetch_catalogs(environment_from_request(request)))
+
+
+class CompanyImpersonateView(APIView):
+    """Permite únicamente al superadministrador abrir una sesión temporal en modo vista del cliente."""
+
+    permission_classes = [IsSuperAdmin]
+
+    def post(self, request, pk):
+        from datetime import timedelta
+
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        from apps.accounts.serializers import UserSerializer
+        from apps.audit.models import AuditLog
+        from apps.audit.services import write_audit_log
+        from apps.tenants.models import TenantUser
+
+        # Prohibir impersonación anidada.
+        auth = getattr(request, "auth", None)
+        if auth and getattr(auth, "get", None) and auth.get("impersonating"):
+            return Response(
+                {
+                    "code": "nested_impersonation_denied",
+                    "detail": "Ya estás dentro del modo vista de un cliente. Vuelve primero a tu cuenta de administrador.",
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        company = get_object_or_404(
+            Company.objects.select_related("tenant", "owner_user").filter(is_platform_issuer=False),
+            pk=pk,
+        )
+        if company.archived_at or company.local_status == Company.LOCAL_ARCHIVED:
+            return Response(
+                {
+                    "code": "company_archived",
+                    "detail": "No puedes acceder a la vista de un cliente archivado. Restáuralo primero.",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+        if not company.tenant_id:
+            return Response(
+                {
+                    "code": "no_tenant",
+                    "detail": "Este cliente aún no tiene una cuenta comercial asociada para abrir el portal.",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        target_user = None
+        if (
+            company.owner_user
+            and company.owner_user.is_active
+            and not company.owner_user.is_superuser
+            and company.owner_user.admin_role != User.ROLE_SUPERADMIN
+        ):
+            target_user = company.owner_user
+        else:
+            role_order = {
+                TenantUser.Role.OWNER: 0,
+                TenantUser.Role.ADMIN: 1,
+            }
+            memberships = list(
+                TenantUser.objects.select_related("user")
+                .filter(tenant_id=company.tenant_id, is_active=True, user__is_active=True)
+                .exclude(user__is_superuser=True)
+                .exclude(user__admin_role=User.ROLE_SUPERADMIN)
+            )
+            memberships.sort(key=lambda m: (role_order.get(m.role, 9), m.id))
+            if memberships:
+                target_user = memberships[0].user
+
+        if target_user is None:
+            return Response(
+                {
+                    "code": "no_client_user",
+                    "detail": "Este cliente aún no tiene un usuario vinculado para ingresar al portal empresarial.",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        lifetime = timedelta(minutes=60)
+        token = AccessToken.for_user(target_user)
+        token.set_exp(lifetime=lifetime)
+        token["impersonating"] = True
+        token["impersonated_by_id"] = request.user.id
+        token["impersonated_by_email"] = request.user.email
+        token["impersonated_by_name"] = request.user.full_name or request.user.email
+        token["impersonated_company_id"] = str(company.id)
+        token["impersonated_company_name"] = company.legal_name
+        token["impersonated_company_nit"] = company.nit
+
+        impersonation_info = {
+            "active": True,
+            "company_id": str(company.id),
+            "company_name": company.legal_name,
+            "company_nit": company.nit,
+            "impersonated_by_id": request.user.id,
+            "impersonated_by_email": request.user.email,
+            "impersonated_by_name": request.user.full_name or request.user.email,
+        }
+
+        write_audit_log(
+            request=request,
+            actor=request.user,
+            tenant=company.tenant,
+            action="impersonacion_cliente_iniciada",
+            entity="companies.Company",
+            entity_id=None,
+            status=AuditLog.STATUS_SUCCESS,
+            message=f"Superadministrador inició modo vista del cliente: {company.legal_name}.",
+            metadata={
+                "company_id": str(company.id),
+                "company_name": company.legal_name,
+                "company_nit": company.nit,
+                "target_user_id": target_user.id,
+                "target_user_email": target_user.email,
+                "expires_in_seconds": int(lifetime.total_seconds()),
+            },
+        )
+
+        user_payload = UserSerializer(target_user).data
+        user_payload["must_change_password"] = False
+        user_payload["impersonation"] = impersonation_info
+
+        return Response(
+            {
+                "access": str(token),
+                "expires_in": int(lifetime.total_seconds()),
+                "company": {
+                    "id": str(company.id),
+                    "legal_name": company.legal_name,
+                    "nit": company.nit,
+                    "email": company.email,
+                },
+                "target_user": user_payload,
+                "impersonation": impersonation_info,
+            },
+            status=status.HTTP_200_OK,
+        )

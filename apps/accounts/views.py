@@ -86,8 +86,53 @@ class MeView(APIView):
 
     @extend_schema(responses=UserSerializer)
     def get(self, request):
-        serializer = UserSerializer(request.user)
-        return Response(serializer.data)
+        data = UserSerializer(request.user).data
+        auth = getattr(request, "auth", None)
+        is_impersonating = bool(auth and getattr(auth, "get", None) and auth.get("impersonating"))
+        if is_impersonating:
+            data["must_change_password"] = False
+            data["impersonation"] = {
+                "active": True,
+                "company_id": auth.get("impersonated_company_id") or "",
+                "company_name": auth.get("impersonated_company_name") or "",
+                "company_nit": auth.get("impersonated_company_nit") or "",
+                "impersonated_by_id": auth.get("impersonated_by_id"),
+                "impersonated_by_email": auth.get("impersonated_by_email") or "",
+                "impersonated_by_name": auth.get("impersonated_by_name") or "",
+            }
+        else:
+            data["impersonation"] = None
+        return Response(data)
+
+
+class ExitImpersonationView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(request=None, responses=DetailResponseSerializer)
+    def post(self, request):
+        auth = getattr(request, "auth", None)
+        is_impersonating = bool(auth and getattr(auth, "get", None) and auth.get("impersonating"))
+        if is_impersonating:
+            admin_id = auth.get("impersonated_by_id")
+            admin_user = User.objects.filter(pk=admin_id).first() if admin_id else None
+            write_audit_log(
+                request=request,
+                actor=admin_user or request.user,
+                action="impersonacion_cliente_finalizada",
+                entity="companies.Company",
+                entity_id=None,
+                status=AuditLog.STATUS_SUCCESS,
+                message=f"Superadministrador salió del modo vista del cliente ({auth.get('impersonated_company_name') or request.user.email}).",
+                metadata={
+                    "company_id": auth.get("impersonated_company_id") or "",
+                    "company_name": auth.get("impersonated_company_name") or "",
+                    "target_user_id": request.user.id,
+                    "target_user_email": request.user.email,
+                    "impersonated_by_id": admin_id,
+                    "impersonated_by_email": auth.get("impersonated_by_email") or "",
+                },
+            )
+        return Response({"detail": "Vista de cliente cerrada correctamente."})
 
 
 class ProfileView(APIView):
@@ -131,6 +176,12 @@ class PasswordChangeView(APIView):
 
     @extend_schema(request=PasswordChangeSerializer, responses=DetailResponseSerializer)
     def post(self, request):
+        auth = getattr(request, "auth", None)
+        if auth and getattr(auth, "get", None) and auth.get("impersonating"):
+            return Response(
+                {"detail": "No puedes cambiar la contraseña del cliente desde el modo vista de cliente."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         serializer = PasswordChangeSerializer(data=request.data, context={"request": request})
         serializer.is_valid(raise_exception=True)
         request.user.set_password(serializer.validated_data["password"])

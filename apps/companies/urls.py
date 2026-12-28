@@ -5,7 +5,7 @@ from .public_registration import (
     PublicClientIdentityCheckView,
     PublicClientRegisterView,
 )
-from .views import CompanyArchiveView, CompanyCatalogsView, CompanyDetailView, CompanyDisableProviderView, CompanyEnableProviderView, CompanyIdentityCheckView, CompanyListCreateView, CompanyProviderSyncStatusView, CompanyReconcileView, CompanySettingsView, CompanyStatsView, CompanySyncView, CompanyDianConfigurationView
+from .views import CompanyArchiveView, CompanyCatalogsView, CompanyDetailView, CompanyDisableProviderView, CompanyEnableProviderView, CompanyIdentityCheckView, CompanyImpersonateView, CompanyListCreateView, CompanyProviderSyncStatusView, CompanyReconcileView, CompanySettingsView, CompanyStatsView, CompanySyncView, CompanyDianConfigurationView
 from .views_dian import (
     AdminDianAuthorizeView,
     AdminDianCompanyReadinessView,
@@ -34,6 +34,7 @@ urlpatterns = [
     path("admin/companies/<uuid:pk>/enable-provider/", CompanyEnableProviderView.as_view(), name="admin-company-enable-provider"),
     path("admin/companies/<uuid:pk>/disable-provider/", CompanyDisableProviderView.as_view(), name="admin-company-disable-provider"),
     path("admin/companies/<uuid:pk>/archive/", CompanyArchiveView.as_view(), name="admin-company-archive"),
+    path("admin/companies/<uuid:pk>/impersonate/", CompanyImpersonateView.as_view(), name="admin-company-impersonate"),
     path("admin/companies/<uuid:pk>/stats/", CompanyStatsView.as_view(), name="admin-company-stats"),
     path("admin/companies/<uuid:pk>/settings/", CompanySettingsView.as_view(), name="admin-company-settings"),
     path("admin/companies/<uuid:pk>/dian/", CompanyDianConfigurationView.as_view(), name="admin-company-dian-configuration"),
