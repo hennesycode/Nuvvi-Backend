@@ -136,10 +136,14 @@ def fetch_resolutions(company, *, sync=False):
                 payload={"resolutions": resolutions},
                 success=True,
             )
-            if any(item.get("active") for item in resolutions) and link is not None:
-                from apps.companies.services import refresh_company_onboarding_status
+            if any(item.get("active") for item in resolutions):
+                if link is not None:
+                    from apps.companies.services import refresh_company_onboarding_status
 
-                refresh_company_onboarding_status(company, link=link, has_resolutions=True)
+                    refresh_company_onboarding_status(company, link=link, has_resolutions=True)
+                elif getattr(company, "is_platform_issuer", False):
+                    first_active = next((item for item in resolutions if item.get("active")), None)
+                    _evaluate_platform_issuer_readiness(company, active_resolution=first_active)
         else:
             source = "cache"
             warnings.append("No se pudieron consultar las resoluciones; se usa la última copia disponible.")
@@ -216,6 +220,45 @@ def _certificate_status(company):
     if not certificate.is_valid_for_transmission:
         return "error", "El certificado registrado no está vigente."
     return "ok", f"Certificado vigente hasta {certificate.expires_at:%Y-%m-%d}." if certificate.expires_at else "Certificado vigente."
+
+
+def _evaluate_platform_issuer_readiness(company, *, active_resolution=None, connection_ok=None, cert_status=None):
+    """Evalúa requisitos fiscales reales del emisor principal (Casa de Software sin client_uuid).
+
+    - No exige CompanyProviderLink porque factura desde la cuenta principal de MATIAS.
+    - Sí exige: empresa activa, conexión/token MATIAS vigentes, resolución activa y
+      (en producción) certificado digital válido.
+    - Si cumple todos los requisitos reales, actualiza onboarding_status a READY_TO_INVOICE.
+    """
+    issues: list[str] = []
+    if company.local_status != Company.LOCAL_ACTIVE or company.archived_at:
+        issues.append("La empresa emisora principal está inactiva o archivada.")
+
+    if connection_ok is None:
+        try:
+            _connection_context(company)
+            connection_ok = True
+        except FiscalError as exc:
+            connection_ok = False
+            issues.append(str(exc))
+    elif not connection_ok:
+        issues.append("La conexión MATIAS principal no está activa o el token venció.")
+
+    if cert_status is None:
+        cert_status, cert_detail = _certificate_status(company)
+    else:
+        cert_detail = ""
+    if cert_status == "error":
+        issues.append(cert_detail or "El certificado digital no está vigente para producción.")
+
+    if not active_resolution or not active_resolution.get("resolution_number"):
+        issues.append("No hay una resolución FEV activa para el emisor principal.")
+
+    ready = not issues
+    if ready and company.onboarding_status != Company.ONBOARDING_READY_TO_INVOICE:
+        company.onboarding_status = Company.ONBOARDING_READY_TO_INVOICE
+        company.save(update_fields=["onboarding_status", "updated_at"])
+    return ready, issues
 
 
 def _quota_status(company):
@@ -466,10 +509,12 @@ def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send
         _check(checks, "company", "Empresa habilitada", "ok", company.legal_name)
     else:
         fail("company", "Empresa habilitada", "La empresa está inactiva o archivada.")
-    if company.onboarding_status == Company.ONBOARDING_READY_TO_INVOICE:
-        _check(checks, "onboarding", "Alistamiento DIAN", "ok", "Empresa lista para facturar.")
-    else:
-        fail("onboarding", "Alistamiento DIAN", "La empresa no ha completado el alistamiento para facturar.")
+    is_platform = bool(getattr(company, "is_platform_issuer", False))
+    if not is_platform:
+        if company.onboarding_status == Company.ONBOARDING_READY_TO_INVOICE:
+            _check(checks, "onboarding", "Alistamiento DIAN", "ok", "Empresa lista para facturar.")
+        else:
+            fail("onboarding", "Alistamiento DIAN", "La empresa no ha completado el alistamiento para facturar.")
     from .emission import emission_enabled_for
 
     if emission_enabled_for(company):
@@ -478,8 +523,10 @@ def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send
         _check(checks, "environment", "Ambiente", "ok", f"{company.environment}. La emisión real está deshabilitada en esta fase.")
 
     # Conexión
+    connection_ok = False
     try:
         _connection_context(company)
+        connection_ok = True
         _check(checks, "connection", "Conexión MATIAS", "ok", "Conexión y token vigentes.")
     except FiscalError as exc:
         fail("connection", "Conexión MATIAS", str(exc))
@@ -515,6 +562,22 @@ def prepare_invoice(invoice, *, resolution_id, graphic_representation=True, send
         )
     else:
         fail("resolution", "Resolución de numeración", resolution_error or "Resolución inválida.")
+
+    if is_platform:
+        platform_ready, platform_issues = _evaluate_platform_issuer_readiness(
+            company,
+            active_resolution=resolution if (resolution and not resolution_error) else None,
+            connection_ok=connection_ok,
+            cert_status=cert_status,
+        )
+        if platform_ready:
+            _check(checks, "onboarding", "Alistamiento DIAN", "ok", "Emisor principal listo (cuenta Casa de Software MATIAS verificada).")
+        else:
+            fail(
+                "onboarding",
+                "Alistamiento DIAN",
+                platform_issues[0] if platform_issues else "El emisor principal no cumple los requisitos fiscales.",
+            )
 
     # Cliente
     snapshot = invoice.customer_snapshot or {}

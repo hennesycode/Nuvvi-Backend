@@ -533,3 +533,53 @@ class WompiCheckoutTests(APITestCase):
                 customer_company=None,
             )
             self.assertEqual(missing["city_id"], "")
+
+    def test_platform_issuer_readiness_validates_real_requirements(self):
+        from apps.companies.models import Company
+        from apps.invoicing.fiscal import _evaluate_platform_issuer_readiness
+
+        issuer = Company.objects.create(
+            tenant=None,
+            environment="sandbox",
+            is_platform_issuer=True,
+            legal_name="Nuvvi Casa de Software",
+            nit="1006116883",
+            email="casa@nuvvi.cloud",
+            owner_first_name="Maria",
+            owner_last_name="Ramirez",
+            country_id="45",
+            city_id="1",
+            address="Carrera 6 33 33",
+            mobile="3001112222",
+            local_status=Company.LOCAL_ACTIVE,
+            onboarding_status=Company.ONBOARDING_TAX_INFORMATION_PENDING,
+        )
+
+        # Fail-closed when connection or active resolution is missing
+        ready, issues = _evaluate_platform_issuer_readiness(
+            issuer, active_resolution=None, connection_ok=True, cert_status="warning"
+        )
+        self.assertFalse(ready)
+        self.assertTrue(issues)
+
+        # Fail-closed in production without valid cert
+        ready, issues = _evaluate_platform_issuer_readiness(
+            issuer,
+            active_resolution={"resolution_number": "18760000001"},
+            connection_ok=True,
+            cert_status="error",
+        )
+        self.assertFalse(ready)
+        self.assertTrue(issues)
+
+        # Ready in sandbox when real connection + active FEV resolution pass (Test Cert warning allowed)
+        ready, issues = _evaluate_platform_issuer_readiness(
+            issuer,
+            active_resolution={"resolution_number": "18760000001"},
+            connection_ok=True,
+            cert_status="warning",
+        )
+        self.assertTrue(ready)
+        self.assertEqual(issues, [])
+        issuer.refresh_from_db()
+        self.assertEqual(issuer.onboarding_status, Company.ONBOARDING_READY_TO_INVOICE)
