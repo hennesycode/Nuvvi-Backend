@@ -467,6 +467,20 @@ class EmailDeliveryTests(DocumentPipelineTests):
         self.assertIn("Total de líneas / ítems", html)
         self.assertIn("Valor en letras", html)
         self.assertIn("catalogo-vpfe-hab.dian.gov.co", html)
+        # Cliente regular sin logo propio muestra iniciales, no el logo principal de NUVVI
+        self.assertNotIn('alt="Logo NUVVI"', html)
+
+    def test_platform_issuer_pdf_shows_nuvvi_logo_as_primary(self):
+        from apps.invoicing.pdf_templates import _nuvvi_logo_data_uri, build_invoice_pdf_html
+
+        self.company.is_platform_issuer = True
+        self.company.save(update_fields=["is_platform_issuer"])
+        html = build_invoice_pdf_html(self.invoice)
+        self.assertIn('alt="Logo NUVVI"', html)
+        self.assertIn("logo-frame-nuvvi", html)
+        expected_logo = _nuvvi_logo_data_uri()
+        self.assertTrue(expected_logo.startswith("data:image/png;base64,"))
+        self.assertIn(expected_logo, html)
 
     def test_dian_zip_packages_nuvvi_pdf_and_attached_xml(self):
         import io

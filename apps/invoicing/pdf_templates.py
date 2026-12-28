@@ -12,7 +12,7 @@ from django.utils.html import escape
 
 from .models import InvoiceFiscalPreparation, InvoiceVisualConfig, NumberingRangeSnapshot
 
-TEMPLATE_VERSION = "nuvvi-carta-v2"
+TEMPLATE_VERSION = "nuvvi-carta-v3"
 LOGO_PATH = Path(__file__).resolve().parent / "assets" / "logo-nuvvi.png"
 
 
@@ -23,6 +23,19 @@ def _nuvvi_logo_data_uri() -> str:
         return f"data:image/png;base64,{base64.b64encode(raw).decode('ascii')}"
     except OSError:
         return ""
+
+
+def _resolve_emitter_logo(company, visual, nuvvi_logo: str) -> tuple[str, str]:
+    """Devuelve (logo_src, alt_text) para la cabecera principal del PDF.
+
+    - Si emite NUVVI (``is_platform_issuer=True``), muestra el logo oficial de NUVVI
+      como logo principal en la parte superior.
+    - Si emite un cliente, respeta su propio logo configurado (o iniciales si no tiene).
+    """
+    company_logo = str(visual.logo_url or "").strip() if visual else ""
+    if getattr(company, "is_platform_issuer", False):
+        return (nuvvi_logo or company_logo, "Logo NUVVI")
+    return (company_logo, "Logo emisor")
 
 
 def _format_cop(value, *, allow_negative: bool = True) -> str:
@@ -317,7 +330,8 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
     primary = escape(str(colors.get("primary") or "#102F4B"))
     accent = escape(str(colors.get("accent") or "#246FC1"))
     nuvvi_logo = _nuvvi_logo_data_uri()
-    company_logo = str(visual.logo_url or "").strip() if visual else ""
+    company_logo, company_logo_alt = _resolve_emitter_logo(company, visual, nuvvi_logo)
+    is_platform_emitter = bool(getattr(company, "is_platform_issuer", False))
 
     summary = (attempt.response_summary if attempt else None) or {}
     cufe = str(invoice.cufe or summary.get("XmlDocumentKey") or "").strip()
@@ -459,10 +473,11 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
     total_words = escape(amount_to_words_cop(invoice.total))
 
     emitter_logo_html = (
-        f'<img src="{escape(company_logo)}" alt="Logo emisor" />'
+        f'<img src="{escape(company_logo)}" alt="{escape(company_logo_alt)}" />'
         if company_logo
         else f'<span class="emitter-initials">{escape(_initials(company.legal_name))}</span>'
     )
+    logo_frame_class = "logo-frame logo-frame-nuvvi" if (is_platform_emitter and company_logo) else "logo-frame"
 
     return f"""<!DOCTYPE html>
 <html lang="es">
@@ -531,6 +546,13 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
       justify-content: center;
       background: #F8FCFF;
       flex-shrink: 0;
+    }}
+    .logo-frame-nuvvi {{
+      width: 68px;
+      height: 68px;
+      border-color: #BDD8F5;
+      background: #F4F9FF;
+      padding: 6px;
     }}
     .logo-frame img {{
       max-width: 100%;
@@ -862,7 +884,7 @@ def build_invoice_pdf_html(invoice, *, attempt=None) -> str:
     <!-- HEADER: EMPRESA EMISORA (CLIENTE QUE FACTURA) + DOCUMENTO -->
     <div class="header">
       <div class="emitter-box">
-        <div class="logo-frame">{emitter_logo_html}</div>
+        <div class="{logo_frame_class}">{emitter_logo_html}</div>
         <div>
           <p class="emitter-role">Emisor / Facturador Electrónico</p>
           <h1 class="emitter-name">{escape(company.legal_name)}</h1>
@@ -1008,7 +1030,8 @@ def build_note_pdf_html(note, *, attempt=None) -> str:
     primary = escape(str(colors.get("primary") or "#102F4B"))
     accent = escape(str(colors.get("accent") or "#246FC1"))
     nuvvi_logo = _nuvvi_logo_data_uri()
-    company_logo = str(visual.logo_url or "").strip() if visual else ""
+    note_logo, note_logo_alt = _resolve_emitter_logo(company, visual, nuvvi_logo)
+    is_platform_note_emitter = bool(getattr(company, "is_platform_issuer", False))
 
     summary = (attempt.response_summary if attempt else None) or {}
     cude = str(note.cude or summary.get("XmlDocumentKey") or "").strip()
@@ -1093,9 +1116,14 @@ def build_note_pdf_html(note, *, attempt=None) -> str:
     inv_date_str = note.source_invoice_date.strftime("%d/%m/%Y") if note.source_invoice_date else "—"
 
     emitter_logo_html = (
-        f'<img src="{escape(company_logo)}" alt="Logo emisor" />'
-        if company_logo
+        f'<img src="{escape(note_logo)}" alt="{escape(note_logo_alt)}" />'
+        if note_logo
         else f'<span style="font-size:18px;font-weight:800;color:{primary};">{escape(_initials(company.legal_name))}</span>'
+    )
+    note_logo_frame_style = (
+        "width:68px;height:68px;border-color:#BDD8F5;background:#F4F9FF;padding:6px;"
+        if (is_platform_note_emitter and note_logo)
+        else ""
     )
 
     return f"""<!DOCTYPE html>
@@ -1117,6 +1145,13 @@ def build_note_pdf_html(note, *, attempt=None) -> str:
     .header {{ display: flex; justify-content: space-between; align-items: stretch; gap: 14px; border-bottom: 2.5px solid {primary}; padding-bottom: 11px; margin-bottom: 11px; }}
     .emitter-box {{ flex: 1.45; display: flex; gap: 11px; align-items: flex-start; }}
     .logo-frame {{ width: 56px; height: 56px; border: 1.5px solid #CBD5E1; border-radius: 10px; padding: 4px; display: flex; align-items: center; justify-content: center; background: #F8FCFF; flex-shrink: 0; }}
+    .logo-frame-nuvvi {{
+      width: 68px;
+      height: 68px;
+      border-color: #BDD8F5;
+      background: #F4F9FF;
+      padding: 6px;
+    }}
     .logo-frame img {{ max-width: 100%; max-height: 100%; object-fit: contain; }}
     .doc-box {{ flex: 0.95; border: 1.5px solid {primary}; border-radius: 10px; padding: 9px 12px; background: #F8FCFF; text-align: right; display: flex; flex-direction: column; justify-content: space-between; }}
     .grid-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 11px; }}
@@ -1149,7 +1184,7 @@ def build_note_pdf_html(note, *, attempt=None) -> str:
   <div class="page">
     <div class="header">
       <div class="emitter-box">
-        <div class="logo-frame">{emitter_logo_html}</div>
+        <div class="logo-frame" style="{note_logo_frame_style}">{emitter_logo_html}</div>
         <div>
           <p style="margin:0 0 2px 0;font-size:9px;font-weight:700;text-transform:uppercase;color:{accent};">Emisor / Facturador Electrónico</p>
           <h1 style="margin:0 0 4px 0;font-size:15px;font-weight:800;color:{primary};">{escape(company.legal_name)}</h1>
