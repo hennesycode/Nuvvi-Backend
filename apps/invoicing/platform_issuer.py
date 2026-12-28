@@ -524,6 +524,16 @@ def _log_subscription_invoice_skipped(*, subscription, reference: str, payment_i
     )
 
 
+def _normalize_matias_mobile(raw_value: str | None) -> str:
+    """Normaliza teléfono para MATIAS: solo dígitos, sin '+', sin duplicar '57' y entre 7 y 15 dígitos."""
+    digits = "".join(ch for ch in str(raw_value or "") if ch.isdigit())
+    if digits.startswith("57") and len(digits) == 12:
+        digits = digits[2:]
+    if 7 <= len(digits) <= 15:
+        return digits
+    return ""
+
+
 def _norm_lookup_text(value: str | None) -> str:
     import unicodedata
 
@@ -788,16 +798,32 @@ def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, acto
         customer_snapshot__checkout_order_reference=order.reference,
     ).first()
     if existing:
-        if existing.status in (SalesInvoice.STATUS_DRAFT, SalesInvoice.STATUS_PREPARED):
+        if existing.status in (
+            SalesInvoice.STATUS_DRAFT,
+            SalesInvoice.STATUS_PREPARED,
+            SalesInvoice.STATUS_REJECTED,
+        ):
             snap = dict(existing.customer_snapshot or {})
             updated_snap = False
             for field in ("identity_document_id", "country_id", "department_id", "city_id", "tax_regime_id", "tax_level_id"):
                 if not snap.get(field) and resolved_ids.get(field):
                     snap[field] = resolved_ids[field]
                     updated_snap = True
+            clean_mobile = _normalize_matias_mobile(snap.get("mobile") or phone)
+            if str(snap.get("mobile") or "") != clean_mobile:
+                snap["mobile"] = clean_mobile
+                updated_snap = True
+            update_fields: list[str] = []
             if updated_snap:
                 existing.customer_snapshot = snap
-                existing.save(update_fields=["customer_snapshot", "updated_at"])
+                update_fields.append("customer_snapshot")
+                # Si el snapshot cambió y estaba preparada, vuelve a borrador para re-preparar.
+                if existing.status == SalesInvoice.STATUS_PREPARED:
+                    existing.status = SalesInvoice.STATUS_DRAFT
+                    update_fields.append("status")
+            if update_fields:
+                update_fields.append("updated_at")
+                existing.save(update_fields=update_fields)
             if auto_emit:
                 existing = _auto_emit_platform_invoice(
                     existing,
@@ -879,7 +905,7 @@ def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, acto
         "address": address,
         "department_name": department_name,
         "city_name": city_name,
-        "mobile": f"+57{phone}" if phone else "",
+        "mobile": _normalize_matias_mobile(phone),
         "skip_inventory_deduction": True,
         "source": "wompi_subscription_checkout",
         "checkout_order_reference": order.reference,

@@ -583,3 +583,13 @@ class WompiCheckoutTests(APITestCase):
         self.assertEqual(issues, [])
         issuer.refresh_from_db()
         self.assertEqual(issuer.onboarding_status, Company.ONBOARDING_READY_TO_INVOICE)
+
+    def test_normalize_matias_mobile_strips_plus_and_country_code(self):
+        from apps.invoicing.platform_issuer import _normalize_matias_mobile
+
+        self.assertEqual(_normalize_matias_mobile("+573003117559"), "3003117559")
+        self.assertEqual(_normalize_matias_mobile("+57 300 311 7559"), "3003117559")
+        self.assertEqual(_normalize_matias_mobile("573003117559"), "3003117559")
+        self.assertEqual(_normalize_matias_mobile("3003117559"), "3003117559")
+        self.assertEqual(_normalize_matias_mobile("12345"), "")
+        self.assertEqual(_normalize_matias_mobile(""), "")

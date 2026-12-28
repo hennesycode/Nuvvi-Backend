@@ -413,6 +413,10 @@ def _stock_check(invoice):
 
 def _build_customer(invoice):
     snapshot = invoice.customer_snapshot or {}
+    raw_mobile_digits = "".join(ch for ch in str(snapshot.get("mobile") or "") if ch.isdigit())
+    if raw_mobile_digits.startswith("57") and len(raw_mobile_digits) == 12:
+        raw_mobile_digits = raw_mobile_digits[2:]
+    clean_mobile = raw_mobile_digits if 7 <= len(raw_mobile_digits) <= 15 else ""
     customer = {
         "company_name": invoice.customer_name,
         "dni": invoice.customer_dni,
@@ -425,7 +429,7 @@ def _build_customer(invoice):
         "city_id": str(snapshot.get("city_id") or ""),
         "address": snapshot.get("address", ""),
         "postal_code": snapshot.get("postal_code") or "000000",
-        "mobile": snapshot.get("mobile", ""),
+        "mobile": clean_mobile,
     }
     return {key: value for key, value in customer.items() if value not in (None, "")}
 
