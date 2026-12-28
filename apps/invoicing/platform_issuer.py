@@ -630,7 +630,8 @@ def _resolve_matias_customer_fiscal_ids(
 def _auto_emit_platform_invoice(invoice: SalesInvoice, *, platform_company: Company, customer_snapshot: dict, email: str, reference: str, actor=None) -> SalesInvoice:
     try:
         from .emission import emission_enabled_for, process_attempt, start_emission
-        from .fiscal import fetch_resolutions, prepare_invoice
+        from .fiscal import fetch_resolutions, latest_preparation, prepare_invoice
+        from .models import InvoiceFiscalPreparation
 
         if not emission_enabled_for(platform_company):
             logger.warning(
@@ -690,6 +691,14 @@ def _auto_emit_platform_invoice(invoice: SalesInvoice, *, platform_company: Comp
             )
             return invoice
 
+        if invoice.status == SalesInvoice.STATUS_PREPARED:
+            preparation = latest_preparation(invoice)
+            if preparation is not None and preparation.invoice_version == invoice.version:
+                attempt = start_emission(invoice, preparation, actor=actor)
+                process_attempt(attempt.id, actor=actor)
+                invoice.refresh_from_db()
+                return invoice
+
         prep = prepare_invoice(
             invoice,
             resolution_id=active_res["id"],
@@ -698,8 +707,9 @@ def _auto_emit_platform_invoice(invoice: SalesInvoice, *, platform_company: Comp
             graphic_representation=True,
         )
         if prep.get("prepared"):
-            attempt = start_emission(invoice, actor=actor)
-            process_attempt(attempt.id)
+            preparation = InvoiceFiscalPreparation.objects.get(pk=prep["preparation_id"])
+            attempt = start_emission(invoice, preparation, actor=actor)
+            process_attempt(attempt.id, actor=actor)
             invoice.refresh_from_db()
         else:
             blocking = prep.get("blocking") or []
@@ -778,7 +788,7 @@ def create_subscription_invoice_for_order(order, *, auto_emit: bool = True, acto
         customer_snapshot__checkout_order_reference=order.reference,
     ).first()
     if existing:
-        if existing.status == SalesInvoice.STATUS_DRAFT:
+        if existing.status in (SalesInvoice.STATUS_DRAFT, SalesInvoice.STATUS_PREPARED):
             snap = dict(existing.customer_snapshot or {})
             updated_snap = False
             for field in ("identity_document_id", "country_id", "department_id", "city_id", "tax_regime_id", "tax_level_id"):
