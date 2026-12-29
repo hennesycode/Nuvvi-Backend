@@ -396,6 +396,8 @@ def build_pos_note_payload(
         Decimal("0.00"),
     )
 
+    from .checkout_services import build_pos_customer_payload
+
     payload: dict[str, Any] = {
         "uuid": str(pos_return.document_uuid),
         "type_document_id": type_doc_id,
@@ -404,11 +406,7 @@ def build_pos_note_payload(
         "send_email": 0,
         "payments": payments,
         "document_signature": {"cashier": cashier_name[:120], "seller": cashier_name[:120]},
-        "customer": {
-            "company_name": sale.customer_name or "Consumidor final",
-            "dni": sale.customer_dni or "222222222222",
-            "points": 0,
-        },
+        "customer": build_pos_customer_payload(sale),
         "discrepancy_response": {
             "reference_id": orig_num,
             "response_id": str(pos_return.reason_code or ("1" if is_credit else "9")),

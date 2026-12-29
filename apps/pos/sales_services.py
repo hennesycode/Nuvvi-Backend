@@ -522,6 +522,7 @@ def save_or_suspend_pos_sale(
         customer = None
         customer_name = "Consumidor final"
         customer_dni = "222222222222"
+        customer_snapshot: dict[str, Any] = {}
         if data.get("customer_id"):
             customer = CommercialContact.objects.filter(
                 id=data["customer_id"], tenant=company.tenant, is_active=True
@@ -530,6 +531,7 @@ def save_or_suspend_pos_sale(
                 raise PosError("Cliente no encontrado.", code="customer_not_found", status_code=404)
             customer_name = customer.company_name
             customer_dni = customer.dni
+            customer_snapshot = customer.to_matias_customer_payload()
 
         g_type = str(data.get("general_discount_type") or "")
         g_val = str(data.get("general_discount_value") or "0")
@@ -548,6 +550,7 @@ def save_or_suspend_pos_sale(
         sale.customer = customer
         sale.customer_name = customer_name
         sale.customer_dni = customer_dni
+        sale.customer_snapshot = customer_snapshot
         sale.document_mode = str(data.get("document_mode") or cfg.default_document_mode)
         sale.commercial_status = PosSale.COMMERCIAL_SUSPENDED if suspend else PosSale.COMMERCIAL_DRAFT
         sale.suspended_at = timezone.now() if suspend else None

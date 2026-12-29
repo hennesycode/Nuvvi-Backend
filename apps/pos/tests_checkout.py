@@ -31,6 +31,7 @@ from apps.pos.checkout_services import (
     retry_or_reconcile_pos_fiscal,
 )
 from apps.pos.models import (
+    PosConfig,
     PosEstablishment,
     PosFiscalEmissionAttempt,
     PosPaymentMethod,
@@ -670,3 +671,71 @@ class PosCheckoutAndFiscalTests(TestCase):
         self.assertEqual(reconciled.fiscal_number, "DPOS6")
         self.assertEqual(reconciled.cude, "cude-reconciled")
         mock_no_post.assert_not_called()
+
+    def test_real_buyer_snapshot_and_pos_customer_catalog_ids(self):
+        from apps.contacts.models import CommercialContact
+        from apps.pos.sales_services import save_or_suspend_pos_sale
+
+        buyer = CommercialContact.objects.create(
+            tenant=self.tenant,
+            contact_type=CommercialContact.TYPE_CUSTOMER,
+            identity_document_id="3",
+            identity_document_code="NIT",
+            dni="9999999811",
+            company_name="QA COMPRADOR UNO",
+            type_organization_id=2,
+            email="comprador.qa@nuvvi.local",
+            mobile="+573001234567",
+            country_id="45",
+            department_id="21",
+            city_id="687",
+            address="Calle 1 # 2-3",
+            postal_code="500001",
+            tax_regime_id="2",
+            tax_level_id="5",
+        )
+        saved = save_or_suspend_pos_sale(
+            company=self.company,
+            register_id=str(self.reg.id),
+            user=self.owner,
+            data={
+                "register_id": str(self.reg.id),
+                "customer_id": str(buyer.id),
+                "document_mode": "pos_equivalent",
+                "lines": [
+                    {
+                        "product_id": self.prod.id,
+                        "variant_id": self.var.id,
+                        "quantity": "1",
+                        "unit_price": "100000.0000",
+                        "price_includes_tax": True,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(saved.customer_snapshot["identity_document_id"], "3")
+        self.assertEqual(saved.customer_snapshot["city_id"], "687")
+        self.assertEqual(saved.customer_snapshot["country_id"], "45")
+        self.assertEqual(saved.customer_snapshot["tax_regime_id"], 2)
+        self.assertEqual(saved.customer_snapshot["tax_level_id"], "5")
+
+        cfg = self.company.pos_configs.first() or PosConfig.objects.create(company=self.company, environment="sandbox")
+        payload = build_pos_document_payload(saved, pos_config=cfg)
+        self.assertEqual(payload["customer"]["dni"], "9999999811")
+        self.assertEqual(payload["customer"]["company_name"], "QA COMPRADOR UNO")
+        self.assertEqual(payload["customer"]["identity_document_id"], "3")
+        self.assertEqual(payload["customer"]["type_organization_id"], 2)
+        self.assertEqual(payload["customer"]["tax_regime_id"], 2)
+        self.assertEqual(payload["customer"]["tax_level_id"], "5")
+        self.assertEqual(payload["customer"]["country_id"], "45")
+        self.assertEqual(payload["customer"]["city_id"], "687")
+        self.assertEqual(payload["customer"]["address"], "Calle 1 # 2-3")
+        self.assertEqual(payload["customer"]["mobile"], "3001234567")
+
+        # Venta histórica con customer_snapshot={} recupera IDs reales desde sale.customer
+        PosSale.objects.filter(id=saved.id).update(customer_snapshot={})
+        saved.refresh_from_db()
+        rebuilt = build_pos_document_payload(saved, pos_config=cfg)
+        self.assertEqual(rebuilt["customer"]["identity_document_id"], "3")
+        self.assertEqual(rebuilt["customer"]["city_id"], "687")
+        self.assertEqual(rebuilt["customer"]["tax_level_id"], "5")

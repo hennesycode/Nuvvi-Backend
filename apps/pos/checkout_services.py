@@ -357,6 +357,64 @@ def resolve_active_pos_resolution(
     return res_num, pref
 
 
+def build_pos_customer_payload(sale: PosSale) -> dict[str, Any]:
+    """Construye el objeto `customer` oficial para documentos/notas POS.
+
+    Cuando existe un comprador real (distinto de Consumidor Final 222222222222),
+    conserva sus IDs reales de catálogo (identity_document_id, type_organization_id,
+    tax_regime_id, tax_level_id, country_id, city_id, address, email, mobile) desde
+    `customer_snapshot` o desde la relación `sale.customer` (recupera ventas previas
+    con `customer_snapshot` vacío).
+    """
+    dni = str(sale.customer_dni or "222222222222").strip() or "222222222222"
+    raw: dict[str, Any] = {}
+    if dni != "222222222222":
+        if sale.customer_id and getattr(sale, "customer", None) is not None:
+            raw.update(sale.customer.to_matias_customer_payload())
+        if isinstance(sale.customer_snapshot, dict) and sale.customer_snapshot:
+            for k, v in sale.customer_snapshot.items():
+                if v not in (None, ""):
+                    raw[k] = v
+    elif isinstance(sale.customer_snapshot, dict):
+        raw.update(sale.customer_snapshot)
+
+    raw_mobile = "".join(ch for ch in str(raw.get("mobile") or "") if ch.isdigit())
+    if raw_mobile.startswith("57") and len(raw_mobile) == 12:
+        raw_mobile = raw_mobile[2:]
+    clean_mobile = raw_mobile if 7 <= len(raw_mobile) <= 15 else ""
+
+    if dni == "222222222222":
+        customer: dict[str, Any] = {
+            "company_name": sale.customer_name or "Consumidor final",
+            "dni": "222222222222",
+            "points": 0,
+        }
+        if raw.get("email"):
+            customer["email"] = str(raw["email"]).strip()
+        if clean_mobile:
+            customer["mobile"] = clean_mobile
+        return customer
+
+    customer = {
+        "company_name": str(raw.get("company_name") or sale.customer_name or "").strip(),
+        "dni": str(raw.get("dni") or dni).strip(),
+        "points": 0,
+        "identity_document_id": str(raw.get("identity_document_id") or "").strip(),
+        "type_organization_id": raw.get("type_organization_id"),
+        "tax_regime_id": raw.get("tax_regime_id"),
+        "tax_level_id": str(raw.get("tax_level_id") or "").strip(),
+        "country_id": str(raw.get("country_id") or "").strip(),
+        "city_id": str(raw.get("city_id") or "").strip(),
+        "address": str(raw.get("address") or "").strip(),
+        "postal_code": str(raw.get("postal_code") or "").strip(),
+        "email": str(raw.get("email") or "").strip(),
+        "mobile": clean_mobile,
+    }
+    if raw.get("merchant_registration"):
+        customer["merchant_registration"] = str(raw["merchant_registration"]).strip()
+    return {k: v for k, v in customer.items() if v not in (None, "")}
+
+
 def build_pos_document_payload(sale: PosSale, *, pos_config: PosConfig) -> dict[str, Any]:
     """Construye payload oficial MATIAS `type_document_id: 20` (P.O.S Electrónico)."""
     lines, tax_totals = _build_pos_lines_and_taxes(sale)
@@ -372,16 +430,7 @@ def build_pos_document_payload(sale: PosSale, *, pos_config: PosConfig) -> dict[
         f"{getattr(sale.cashier, 'first_name', '')} {getattr(sale.cashier, 'last_name', '')}".strip()
         or getattr(sale.cashier, "email", "Cajero POS")
     )
-    snap = sale.customer_snapshot or {}
-    customer = {
-        "company_name": sale.customer_name or "Consumidor final",
-        "dni": sale.customer_dni or "222222222222",
-        "points": 0,
-    }
-    if snap.get("email"):
-        customer["email"] = snap["email"]
-    if snap.get("mobile"):
-        customer["mobile"] = snap["mobile"]
+    customer = build_pos_customer_payload(sale)
 
     resolution_number, prefix = resolve_active_pos_resolution(
         sale.company,
@@ -1248,7 +1297,11 @@ def retry_or_reconcile_pos_fiscal(
     simulate: bool = False,
     simulation_scenario: str = "success",
 ) -> PosSale:
-    sale = PosSale.objects.select_related("sales_invoice").filter(id=sale_id, company=company, environment=company.environment).first()
+    sale = (
+        PosSale.objects.select_related("sales_invoice", "customer", "register", "establishment")
+        .filter(id=sale_id, company=company, environment=company.environment)
+        .first()
+    )
     if not sale:
         raise PosError("Venta POS no encontrada.", code="sale_not_found", status_code=404)
     if sale.payment_status != PosSale.PAYMENT_PAID:
