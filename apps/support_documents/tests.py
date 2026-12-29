@@ -376,34 +376,61 @@ class SupportDocumentsModuleTestCase(TestCase):
         self.assertEqual(sent_payload.to, ["proveedor@example.com"])
         self.assertEqual(sent_payload.attachments[0].filename, "DS_DS77.zip")
 
-    def test_ds_assigns_unique_sequential_folio_when_matias_omits_or_repeats_number(self):
-        from apps.support_documents.services.emission import assign_unique_ds_number
+    def test_simulated_ds_does_not_collide_with_or_renumber_real_folio(self):
+        from apps.support_documents.services.emission import assign_authentic_ds_number
 
         sup = self._create_supplier(dni="70707070", residence="resident")
-        d1 = save_support_document_draft(
+        d_sim = save_support_document_draft(
             company=self.company,
             data={
                 "supplier_id": str(sup.id),
                 "operation_date": "2026-12-15",
-                "lines": [{"description": "Servicio 1", "quantity": 1, "unit_price": 20000}],
+                "lines": [{"description": "Simulado 1", "quantity": 1, "unit_price": 20000}],
             },
         )
-        assign_unique_ds_number(SupportDocument, d1, {}, "DS")
-        d1.status = SupportDocument.STATUS_VALIDATED
-        d1.save()
-        self.assertEqual(d1.fiscal_number, "DS1")
+        self.assertTrue(d_sim.internal_reference.startswith("INT-DS-"))
+        self.assertEqual(d_sim.fiscal_number, "")
+        assign_authentic_ds_number(SupportDocument, d_sim, {}, "DS", simulated=True)
+        d_sim.status = SupportDocument.STATUS_VALIDATED
+        d_sim.save()
+        self.assertTrue(d_sim.is_simulated)
+        self.assertTrue(d_sim.fiscal_number.startswith("SIM-DS-"))
 
-        d2 = save_support_document_draft(
+        # Incluso si un registro simulado legado tuviera fiscal_number="DS1", no bloquea ni renumera el DS1 real.
+        d_legacy_sim = save_support_document_draft(
             company=self.company,
             data={
                 "supplier_id": str(sup.id),
                 "operation_date": "2026-12-15",
-                "lines": [{"description": "Servicio 2", "quantity": 1, "unit_price": 15000}],
+                "lines": [{"description": "Simulado legado", "quantity": 1, "unit_price": 10000}],
             },
         )
-        assign_unique_ds_number(SupportDocument, d2, {"number": 1}, "DS")
-        self.assertEqual(d2.fiscal_number, "DS2")
-        self.assertEqual(d2.document_number, "2")
+        d_legacy_sim.fiscal_number = "DS1"
+        d_legacy_sim.is_simulated = False
+        d_legacy_sim.status = SupportDocument.STATUS_VALIDATED
+        d_legacy_sim.save()
+        from apps.support_documents.models import SupportDocumentEmissionAttempt
+
+        SupportDocumentEmissionAttempt.objects.create(
+            document=d_legacy_sim, attempt_number=1, status="accepted", simulated=True
+        )
+
+        d_real = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-15",
+                "lines": [{"description": "Real 1", "quantity": 1, "unit_price": 19000}],
+            },
+        )
+        d_real.cuds = "cuds-real-ds1"
+        assign_authentic_ds_number(SupportDocument, d_real, {"number": 1}, "DS", simulated=False)
+        d_real.status = SupportDocument.STATUS_VALIDATED
+        d_real.save()
+        self.assertFalse(d_real.is_simulated)
+        self.assertEqual(d_real.fiscal_number, "DS1")
+        self.assertEqual(d_real.document_number, "1")
+        self.assertEqual(d_real.prefix, "DS")
 
     @patch("apps.support_documents.services.emission.emission_enabled_for", return_value=True)
     @patch("apps.support_documents.services.adjustment_notes.emission_enabled_for", return_value=True)
@@ -780,3 +807,368 @@ class SupportDocumentsModuleTestCase(TestCase):
         self.assertEqual(payload["currency_id"], 272)
         self.assertEqual(payload["lines"][0]["invoice_period"]["description_code"], 1)
         self.assertEqual(payload["legal_monetary_totals"]["tax_exclusive_amount"], "10000.00")
+
+    def test_authentic_folio_prefix_xml_priority_missing_and_conflicts(self):
+        import base64
+        from apps.support_documents.services.emission import (
+            SupportFiscalConflictError,
+            assign_authentic_ds_number,
+            extract_authentic_ds_folio,
+        )
+
+        # 1) XML <cbc:ID> tiene prioridad absoluta sobre campos JSON ambiguos
+        xml_doc = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" '
+            b'xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">'
+            b"<cbc:ID>DSE12</cbc:ID></Invoice>"
+        )
+        info_xml = extract_authentic_ds_folio(
+            {"number": "99", "XmlBase64Bytes": base64.b64encode(xml_doc).decode("ascii")},
+            default_prefix="DS",
+        )
+        self.assertEqual(info_xml["fiscal_number"], "DSE12")
+        self.assertEqual(info_xml["prefix"], "DSE")
+        self.assertEqual(info_xml["document_number"], "12")
+        self.assertEqual(info_xml["source"], "xml")
+
+        # 2) Folio con prefijo recibido por JSON se preserva literal (sin duplicar prefijo)
+        info_pref = extract_authentic_ds_folio({"document_number": "NAS3"}, default_prefix="NAS")
+        self.assertEqual(info_pref["fiscal_number"], "NAS3")
+        self.assertEqual(info_pref["prefix"], "NAS")
+        self.assertEqual(info_pref["document_number"], "3")
+
+        # 3) AttachedDocument con XML embebido en CDATA
+        attached_xml = (
+            b'<AttachedDocument xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" '
+            b'xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">'
+            b"<cbc:ID>AD-999</cbc:ID>"
+            b"<cac:Attachment><cac:ExternalReference><cbc:Description><![CDATA["
+            + xml_doc
+            + b"]]></cbc:Description></cac:ExternalReference></cac:Attachment></AttachedDocument>"
+        )
+        info_ad = extract_authentic_ds_folio(
+            {"XmlBase64Bytes": base64.b64encode(attached_xml).decode("ascii")},
+            default_prefix="DS",
+        )
+        self.assertEqual(info_ad["fiscal_number"], "DSE12")
+
+        # 4) StatusMessage con número suelto ("Regla 90") NO inventa folio
+        info_no_folio = extract_authentic_ds_folio(
+            {"response": {"IsValid": "true", "StatusCode": "90", "StatusMessage": "Regla 90 procesada"}},
+            default_prefix="DS",
+        )
+        self.assertEqual(info_no_folio["fiscal_number"], "")
+        self.assertEqual(info_no_folio["source"], "missing")
+
+        sup = self._create_supplier(dni="70707070", residence="resident")
+        d1 = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-29",
+                "lines": [{"description": "Sin folio", "quantity": 1, "unit_price": 18000}],
+            },
+        )
+        # 5) Ausencia de folio en emisión real NO inventa DS1 ni max_n+1
+        d1.cuds = "cuds-ds-a"
+        assign_authentic_ds_number(SupportDocument, d1, {}, "DS", simulated=False)
+        self.assertEqual(d1.fiscal_number, "")
+        self.assertEqual(d1.document_number, "")
+
+        # Asignar folio auténtico DS2 al documento real d1
+        assign_authentic_ds_number(SupportDocument, d1, {"document_number": "DS2"}, "DS", simulated=False)
+        d1.status = SupportDocument.STATUS_VALIDATED
+        d1.save()
+        self.assertEqual(d1.fiscal_number, "DS2")
+
+        # 6) Reconciliar el MISMO registro (idempotente) no genera conflicto
+        assign_authentic_ds_number(SupportDocument, d1, {"document_number": "DS2"}, "DS", simulated=False)
+        self.assertEqual(d1.fiscal_number, "DS2")
+
+        # 7) Segundo documento real con MISMO folio DS2 pero CUDS distinto -> conflicto (NO renumerar)
+        d2 = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-29",
+                "lines": [{"description": "Colisión real", "quantity": 1, "unit_price": 19000}],
+            },
+        )
+        d2.cuds = "cuds-ds-b"
+        with self.assertRaises(SupportFiscalConflictError) as ctx_conflict:
+            assign_authentic_ds_number(SupportDocument, d2, {"document_number": "DS2"}, "DS", simulated=False)
+        self.assertEqual(ctx_conflict.exception.code, "fiscal_number_conflict")
+        self.assertEqual(d2.fiscal_number, "")
+
+        # 8) Duplicidad de CUDS en otro documento real -> conflicto duplicate_cuds
+        d2.cuds = "cuds-ds-a"
+        with self.assertRaises(SupportFiscalConflictError) as ctx_cuds:
+            assign_authentic_ds_number(SupportDocument, d2, {"document_number": "DS99"}, "DS", simulated=False)
+        self.assertEqual(ctx_cuds.exception.code, "duplicate_cuds")
+
+    def test_nas_requires_real_ds_folio_and_references_authentic_folio_and_cuds(self):
+        from apps.support_documents.serializers import SupportAdjustmentNoteSerializer
+        from apps.support_documents.services.documents import render_adjustment_note_html
+
+        sup = self._create_supplier(dni="70707070", residence="resident")
+        # DS simulado -> bloqueado para NAS real
+        ds_sim = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-29",
+                "lines": [{"description": "Simulado", "quantity": 1, "unit_price": 15000}],
+            },
+        )
+        emit_support_document(ds_sim, user=self.user, simulate=True)
+        with self.assertRaises(AdjustmentNoteError) as ctx_sim:
+            create_adjustment_note_draft(
+                company=self.company,
+                source_document_id=ds_sim.id,
+                data={"discrepancy_description": "No debe permitir"},
+                user=self.user,
+            )
+        self.assertEqual(ctx_sim.exception.code, "source_ds_simulated")
+
+        # DS real sin folio -> bloqueado para NAS
+        ds_no_folio = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-29",
+                "lines": [{"description": "Sin folio", "quantity": 1, "unit_price": 18000}],
+            },
+        )
+        ds_no_folio.status = SupportDocument.STATUS_VALIDATED
+        ds_no_folio.cuds = "cuds-valid-no-folio"
+        ds_no_folio.fiscal_number = ""
+        ds_no_folio.save()
+        with self.assertRaises(AdjustmentNoteError) as ctx_nf:
+            create_adjustment_note_draft(
+                company=self.company,
+                source_document_id=ds_no_folio.id,
+                data={"discrepancy_description": "Falta folio origen"},
+                user=self.user,
+            )
+        self.assertEqual(ctx_nf.exception.code, "source_ds_missing_fiscal_number")
+
+        # DS real con folio auténtico DS2 -> NAS referencia DS2 y CUDS real en payload, HTML y serializer
+        ds_ok = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-29",
+                "lines": [{"description": "Real OK", "quantity": 1, "unit_price": 18000}],
+            },
+        )
+        ds_ok.status = SupportDocument.STATUS_VALIDATED
+        ds_ok.prefix = "DS"
+        ds_ok.document_number = "2"
+        ds_ok.fiscal_number = "DS2"
+        ds_ok.cuds = "cuds-authentic-ds2"
+        ds_ok.save()
+
+        na = create_adjustment_note_draft(
+            company=self.company,
+            source_document_id=ds_ok.id,
+            data={"discrepancy_description": "Ajuste real"},
+            user=self.user,
+        )
+        payload = build_adjustment_note_payload(na)
+        self.assertEqual(payload["billing_reference"]["number"], "DS2")
+        self.assertEqual(payload["billing_reference"]["uuid"], "cuds-authentic-ds2")
+        self.assertEqual(payload["discrepancy_response"]["reference_id"], "DS2")
+        self.assertNotEqual(payload["billing_reference"]["number"], na.source_document.internal_reference)
+
+        html_out = render_adjustment_note_html(na)
+        self.assertIn("DS2", html_out)
+        self.assertIn("cuds-authentic-ds2", html_out)
+
+        ser = SupportAdjustmentNoteSerializer(na).data
+        self.assertEqual(ser["source_fiscal_number"], "DS2")
+        self.assertEqual(ser["source_cuds"], "cuds-authentic-ds2")
+        self.assertTrue(ser["internal_reference"].startswith("INT-NAS-"))
+
+    def test_reconcile_ds_fiscal_numbers_dry_run_and_apply_with_backup(self):
+        import io
+        import json
+        import tempfile
+        from pathlib import Path
+        from django.core.management import call_command
+        from apps.support_documents.models import SupportDocumentEmissionAttempt
+
+        sup = self._create_supplier(dni="70707070", residence="resident")
+        # Simula DS $19.000 (local DS2, real XML DS1) y DS $18.000 (local DS3, real XML DS2)
+        ds_19 = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-20",
+                "lines": [{"description": "Servicio 19k", "quantity": 1, "unit_price": 19000}],
+            },
+        )
+        ds_19.status = SupportDocument.STATUS_VALIDATED
+        ds_19.prefix = "DS"
+        ds_19.document_number = "2"
+        ds_19.fiscal_number = "DS2"
+        ds_19.cuds = "cuds-19k-real"
+        ds_19.remote_uuid = "rem-19k"
+        ds_19.save()
+        SupportDocumentEmissionAttempt.objects.create(
+            document=ds_19,
+            attempt_number=1,
+            status="accepted",
+            simulated=False,
+            response_payload={
+                "uuid": "rem-19k",
+                "XmlDocumentKey": "cuds-19k-real",
+                "response": {"IsValid": "true", "StatusCode": "00", "StatusMessage": "El Documento Soporte DS1, ha sido autorizado."},
+            },
+        )
+
+        ds_18 = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-21",
+                "lines": [{"description": "Servicio 18k", "quantity": 1, "unit_price": 18000}],
+            },
+        )
+        ds_18.status = SupportDocument.STATUS_VALIDATED
+        ds_18.prefix = "DS"
+        ds_18.document_number = "3"
+        ds_18.fiscal_number = "DS3"
+        ds_18.cuds = "cuds-18k-real"
+        ds_18.remote_uuid = "rem-18k"
+        ds_18.save()
+        SupportDocumentEmissionAttempt.objects.create(
+            document=ds_18,
+            attempt_number=1,
+            status="accepted",
+            simulated=False,
+            response_payload={
+                "uuid": "rem-18k",
+                "XmlDocumentKey": "cuds-18k-real",
+                "response": {"IsValid": "true", "StatusCode": "00", "StatusMessage": "El Documento Soporte DS2, ha sido autorizado."},
+            },
+        )
+
+        # Nota de ajuste que apuntaba al snapshot viejo DS3
+        na = create_adjustment_note_draft(
+            company=self.company,
+            source_document_id=ds_18.id,
+            data={"discrepancy_description": "Ajuste prueba"},
+            user=self.user,
+        )
+        self.assertEqual(na.source_snapshot["fiscal_number"], "DS3")
+
+        # 1) Dry-run no modifica nada
+        out_dry = io.StringIO()
+        call_command("reconcile_ds_fiscal_numbers", "--company-id", str(self.company.id), "--environment", "sandbox", stdout=out_dry)
+        rep_dry = json.loads(out_dry.getvalue())
+        self.assertEqual(rep_dry["mode"], "dry_run")
+        self.assertEqual(rep_dry["summary"]["to_update"], 2)
+        self.assertEqual(rep_dry["summary"]["conflicts"], 0)
+        ds_19.refresh_from_db()
+        ds_18.refresh_from_db()
+        self.assertEqual(ds_19.fiscal_number, "DS2")
+        self.assertEqual(ds_18.fiscal_number, "DS3")
+
+        # 2) Apply genera respaldo JSON y actualiza únicamente metadatos (CUDS, attempts intactos)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            backup_file = Path(tmpdir) / "backup.json"
+            out_apply = io.StringIO()
+            call_command(
+                "reconcile_ds_fiscal_numbers",
+                "--company-id",
+                str(self.company.id),
+                "--environment",
+                "sandbox",
+                "--apply",
+                "--backup-path",
+                str(backup_file),
+                stdout=out_apply,
+            )
+            rep_apply = json.loads(out_apply.getvalue())
+            self.assertEqual(rep_apply["mode"], "apply")
+            self.assertEqual(rep_apply["summary"]["updated"], 2)
+            self.assertTrue(backup_file.exists())
+            backup_data = json.loads(backup_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(backup_data["rows"]), 2)
+
+        ds_19.refresh_from_db()
+        ds_18.refresh_from_db()
+        self.assertEqual(ds_19.fiscal_number, "DS1")
+        self.assertEqual(ds_19.document_number, "1")
+        self.assertEqual(ds_19.cuds, "cuds-19k-real")
+        self.assertEqual(ds_18.fiscal_number, "DS2")
+        self.assertEqual(ds_18.document_number, "2")
+        self.assertEqual(ds_18.cuds, "cuds-18k-real")
+        self.assertEqual(ds_19.attempts.count(), 1)
+        self.assertEqual(ds_18.attempts.count(), 1)
+
+    @patch("apps.support_documents.services.emission.emission_enabled_for", return_value=True)
+    @patch("apps.support_documents.services.emission.resolve_active_ds_resolution", return_value={"resolution_number": "18760000001", "prefix": "DS"})
+    @patch("apps.support_documents.services.emission.call_matias_radian")
+    def test_concurrent_retry_and_conflict_preserve_audit_without_renumbering(self, mock_call, _mock_res, _mock_en):
+        from apps.support_documents.services.emission import SupportEmissionError, SupportFiscalConflictError
+
+        sup = self._create_supplier(dni="70707070", residence="resident")
+        existing_real = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-29",
+                "lines": [{"description": "Real previo", "quantity": 1, "unit_price": 10000}],
+            },
+        )
+        existing_real.status = SupportDocument.STATUS_VALIDATED
+        existing_real.prefix = "DS"
+        existing_real.document_number = "5"
+        existing_real.fiscal_number = "DS5"
+        existing_real.cuds = "cuds-existing-5"
+        existing_real.save()
+
+        doc = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-29",
+                "lines": [{"description": "Nuevo DS conflicto", "quantity": 1, "unit_price": 25000}],
+            },
+        )
+        mock_call.return_value = {
+            "ok": True,
+            "status_code": 200,
+            "data": {
+                "uuid": "remote-conflict-5",
+                "document_number": "DS5",
+                "XmlDocumentKey": "cuds-other-5",
+                "response": {"IsValid": "true", "StatusCode": "00", "StatusMessage": "Autorizado DS5"},
+            },
+        }
+        with self.assertRaises(SupportFiscalConflictError):
+            emit_support_document(doc, user=self.user)
+        doc.refresh_from_db()
+        self.assertEqual(doc.status, SupportDocument.STATUS_REQUIRES_ATTENTION)
+        self.assertEqual(doc.fiscal_number, "")
+        self.assertEqual(doc.attempts.first().status, "conflict")
+
+        # Reintento cuando ya está PROCESSING (concurrencia) debe bloquearse con 409 sin llamar a MATIAS
+        doc_proc = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-29",
+                "lines": [{"description": "En proceso", "quantity": 1, "unit_price": 12000}],
+            },
+        )
+        doc_proc.status = SupportDocument.STATUS_PROCESSING
+        doc_proc.save(update_fields=["status"])
+        mock_call.reset_mock()
+        with self.assertRaises(SupportEmissionError) as ctx_proc:
+            emit_support_document(doc_proc, user=self.user)
+        self.assertEqual(ctx_proc.exception.code, "ds_already_processed")
+        self.assertEqual(ctx_proc.exception.status_code, 409)
+        mock_call.assert_not_called()

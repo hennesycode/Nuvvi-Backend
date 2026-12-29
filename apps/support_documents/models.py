@@ -115,8 +115,10 @@ class SupportDocument(models.Model):
 
     resolution_number = models.CharField(max_length=60, blank=True, default="")
     prefix = models.CharField(max_length=20, blank=True, default="")
+    internal_reference = models.CharField(max_length=40, blank=True, default="", db_index=True)
     document_number = models.CharField(max_length=40, blank=True, default="")
     fiscal_number = models.CharField(max_length=60, blank=True, default="")
+    is_simulated = models.BooleanField(default=False, db_index=True)
     document_uuid = models.UUIDField(default=uuid.uuid4, editable=False)
     remote_uuid = models.CharField(max_length=80, blank=True, default="", db_index=True)
     cuds = models.CharField(max_length=160, blank=True, default="", db_index=True)
@@ -138,6 +140,7 @@ class SupportDocument(models.Model):
         indexes = [
             models.Index(fields=["company", "environment", "status"], name="ds_comp_env_status_idx"),
             models.Index(fields=["company", "environment", "operation_date"], name="ds_comp_env_opdate_idx"),
+            models.Index(fields=["company", "environment", "is_simulated", "fiscal_number"], name="ds_comp_env_sim_fnum_idx"),
         ]
 
 
@@ -278,8 +281,10 @@ class SupportAdjustmentNote(models.Model):
     operation_type_id = models.PositiveSmallIntegerField(default=1)  # Residente ejemplo=1, No residente=10
 
     prefix = models.CharField(max_length=20, blank=True, default="NAS")
+    internal_reference = models.CharField(max_length=40, blank=True, default="", db_index=True)
     document_number = models.CharField(max_length=40, blank=True, default="")
     fiscal_number = models.CharField(max_length=60, blank=True, default="")
+    is_simulated = models.BooleanField(default=False, db_index=True)
     document_uuid = models.UUIDField(default=uuid.uuid4, editable=False)
     remote_uuid = models.CharField(max_length=80, blank=True, default="", db_index=True)
     cuds = models.CharField(max_length=160, blank=True, default="", db_index=True)
@@ -301,6 +306,7 @@ class SupportAdjustmentNote(models.Model):
         ordering = ["-created_at"]
         indexes = [
             models.Index(fields=["company", "environment", "status"], name="ds_na_comp_env_status_idx"),
+            models.Index(fields=["company", "environment", "is_simulated", "fiscal_number"], name="ds_na_comp_env_sim_fnum_idx"),
         ]
 
 

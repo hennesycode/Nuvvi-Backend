@@ -122,6 +122,7 @@ def save_support_document_draft(
                 net_commercial_total=calc["net_commercial_total"],
                 resolution_number=cfg.ds_resolution_number,
                 prefix=cfg.ds_prefix or "DS",
+                internal_reference=f"INT-DS-{uuid.uuid4().hex[:8].upper()}",
                 notes=str(data.get("notes") or ""),
                 created_by=user,
             )

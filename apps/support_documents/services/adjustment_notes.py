@@ -21,7 +21,12 @@ from apps.support_documents.models import (
 
 from .calculations import q2
 from .configuration import NA_TYPE_DOCUMENT_ID, get_or_create_ds_config, resolve_active_ds_resolution
-from .emission import _is_dian_accepted
+from .emission import (
+    SupportFiscalConflictError,
+    _is_dian_accepted,
+    assign_authentic_ds_number,
+    is_support_record_simulated,
+)
 from .payloads import build_adjustment_note_payload
 
 
@@ -61,6 +66,18 @@ def create_adjustment_note_draft(
             "Solo se pueden crear Notas de Ajuste sobre un Documento Soporte validado ante la DIAN con CUDS.",
             code="source_ds_not_validated",
             status_code=400,
+        )
+    if is_support_record_simulated(source_doc):
+        raise AdjustmentNoteError(
+            "No se pueden crear Notas de Ajuste sobre un Documento Soporte simulado.",
+            code="source_ds_simulated",
+            status_code=400,
+        )
+    if not str(source_doc.fiscal_number or "").strip():
+        raise AdjustmentNoteError(
+            "El Documento Soporte origen no tiene folio fiscal auténtico asignado. Concilia primero su numeración.",
+            code="source_ds_missing_fiscal_number",
+            status_code=409,
         )
     if source_doc.commercial_status == SupportDocument.COMMERCIAL_CANCELLED:
         raise AdjustmentNoteError(
@@ -152,6 +169,7 @@ def create_adjustment_note_draft(
             discrepancy_description=str(data.get("discrepancy_description") or "Ajuste al Documento Soporte").strip(),
             operation_type_id=op_type_id,
             prefix=cfg.na_prefix or "NAS",
+            internal_reference=f"INT-NAS-{uuid.uuid4().hex[:8].upper()}",
             subtotal_amount=q2(subtotal),
             tax_total=q2(tax_total),
             retention_total=q2(ret_total),
@@ -282,6 +300,19 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
         attempt_num = (last_attempt.attempt_number + 1) if last_attempt else 1
         idem_key = uuid.uuid4()
         if not simulate:
+            src = locked.source_document
+            if is_support_record_simulated(src):
+                raise AdjustmentNoteError(
+                    "No se puede emitir una Nota de Ajuste real sobre un Documento Soporte simulado.",
+                    code="source_ds_simulated",
+                    status_code=400,
+                )
+            if not str(src.fiscal_number or "").strip() or not str(src.cuds or "").strip():
+                raise AdjustmentNoteError(
+                    "El Documento Soporte origen no tiene folio fiscal auténtico o CUDS confirmado. Concilia antes de emitir la Nota de Ajuste.",
+                    code="source_ds_missing_fiscal_number",
+                    status_code=409,
+                )
             locked.prefix = str(resolved_res.get("prefix") or locked.prefix or "NAS").strip()
         payload = build_adjustment_note_payload(
             locked,
@@ -303,12 +334,13 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
 
     if simulate:
         sim_cuds = hashlib.sha384(f"SIM-NA-{locked.id}".encode("utf-8")).hexdigest()
-        sim_num = f"{locked.prefix or 'NAS'}{attempt_num}"
         with transaction.atomic():
             n = SupportAdjustmentNote.objects.select_for_update().get(pk=locked.pk)
             src = SupportDocument.objects.select_for_update().get(pk=n.source_document_id)
+            folio_info = assign_authentic_ds_number(SupportAdjustmentNote, n, {}, "NAS", simulated=True)
+            sim_num = folio_info["fiscal_number"]
             n.status = SupportDocument.STATUS_VALIDATED
-            n.fiscal_number = sim_num
+            n.is_simulated = True
             n.cuds = sim_cuds
             n.remote_uuid = str(n.document_uuid)
             n.save()
@@ -322,9 +354,10 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
             src.save(update_fields=["commercial_status", "updated_at"])
             attempt.status = "accepted"
             attempt.http_status = 200
+            attempt.response_payload = {"uuid": str(n.document_uuid), "XmlDocumentKey": sim_cuds, "document_number": sim_num}
             attempt.save()
             from apps.support_documents.services.documents import persist_support_response_files
-            persist_support_response_files(n, {"uuid": str(n.document_uuid), "XmlDocumentKey": sim_cuds})
+            persist_support_response_files(n, {"uuid": str(n.document_uuid), "XmlDocumentKey": sim_cuds, "document_number": sim_num})
             return n
 
     endpoint = (
@@ -338,25 +371,42 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
         data = res.get("data") or {}
         extracted = extract_matias_shipping_record(data)
         accepted, dian_code, dian_msg = _is_dian_accepted(data)
+        conflict_exc: SupportFiscalConflictError | None = None
         with transaction.atomic():
             n = SupportAdjustmentNote.objects.select_for_update().get(pk=locked.pk)
             src = SupportDocument.objects.select_for_update().get(pk=n.source_document_id)
             n.remote_uuid = str(extracted.get("shipping_history_uuid") or data.get("uuid") or n.remote_uuid or "")
             if accepted:
-                n.status = SupportDocument.STATUS_VALIDATED
                 n.cuds = str(extracted.get("cufe") or data.get("XmlDocumentKey") or n.cuds or "")
-                from apps.support_documents.services.emission import assign_unique_ds_number
-
-                assign_unique_ds_number(SupportAdjustmentNote, n, data, "NAS")
-                if n.correction_type in {
-                    SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION,
-                    SupportAdjustmentNote.CORRECTION_SUPPLIER,
-                }:
-                    src.commercial_status = SupportDocument.COMMERCIAL_CANCELLED
+                try:
+                    assign_authentic_ds_number(SupportAdjustmentNote, n, data, "NAS", simulated=False)
+                except SupportFiscalConflictError as exc:
+                    conflict_exc = exc
+                    n.status = SupportDocument.STATUS_REQUIRES_ATTENTION
+                    n.last_error = str(exc)
+                    attempt.status = "conflict"
+                    attempt.error_code = exc.code
+                    attempt.error_message = str(exc)
                 else:
-                    src.commercial_status = SupportDocument.COMMERCIAL_ADJUSTED
-                src.save(update_fields=["commercial_status", "updated_at"])
-                attempt.status = "accepted"
+                    n.status = SupportDocument.STATUS_VALIDATED
+                    n.is_simulated = False
+                    if not n.fiscal_number:
+                        n.last_error = (
+                            "Nota de Ajuste validada ante DIAN sin folio fiscal en la respuesta; ejecuta conciliación."
+                        )
+                        attempt.error_code = "MISSING_FISCAL_NUMBER"
+                        attempt.error_message = n.last_error
+                    else:
+                        n.last_error = ""
+                    if n.correction_type in {
+                        SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION,
+                        SupportAdjustmentNote.CORRECTION_SUPPLIER,
+                    }:
+                        src.commercial_status = SupportDocument.COMMERCIAL_CANCELLED
+                    else:
+                        src.commercial_status = SupportDocument.COMMERCIAL_ADJUSTED
+                    src.save(update_fields=["commercial_status", "updated_at"])
+                    attempt.status = "accepted"
             else:
                 n.status = SupportDocument.STATUS_REJECTED
                 n.last_error = dian_msg or "Nota de Ajuste rechazada por la DIAN."
@@ -367,10 +417,12 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
             attempt.http_status = res.get("status_code")
             attempt.response_payload = data
             attempt.save()
-            if accepted:
+            if accepted and conflict_exc is None:
                 from apps.support_documents.services.documents import persist_support_response_files
                 persist_support_response_files(n, data)
-            return n
+            if conflict_exc is None:
+                return n
+        raise AdjustmentNoteError(str(conflict_exc), code=conflict_exc.code, status_code=409) from conflict_exc
     except RadianIntegrationError as exc:
         with transaction.atomic():
             n = SupportAdjustmentNote.objects.select_for_update().get(pk=locked.pk)
@@ -416,32 +468,62 @@ def reconcile_adjustment_note(note: SupportAdjustmentNote) -> SupportAdjustmentN
     last_att = note.attempts.order_by("-attempt_number", "-created_at").first()
 
     if classification == "accepted":
+        conflict_exc: SupportFiscalConflictError | None = None
         with transaction.atomic():
             n = SupportAdjustmentNote.objects.select_for_update().get(pk=note.pk)
             if n.status == SupportDocument.STATUS_VALIDATED:
                 return n
             src = SupportDocument.objects.select_for_update().get(pk=n.source_document_id)
-            n.status = SupportDocument.STATUS_VALIDATED
             n.remote_uuid = extracted["shipping_history_uuid"] or n.remote_uuid
             n.cuds = extracted["cufe"] or n.cuds
-            if extracted["fiscal_number"] and not n.fiscal_number:
-                from apps.support_documents.services.emission import assign_unique_ds_number
-
-                assign_unique_ds_number(SupportAdjustmentNote, n, data, "NAS")
-            n.last_error = ""
-            n.save(update_fields=["status", "remote_uuid", "cuds", "fiscal_number", "last_error", "updated_at"])
-            if n.correction_type in {
-                SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION,
-                SupportAdjustmentNote.CORRECTION_SUPPLIER,
-            }:
-                src.commercial_status = SupportDocument.COMMERCIAL_CANCELLED
+            try:
+                assign_authentic_ds_number(SupportAdjustmentNote, n, data, "NAS", simulated=False)
+            except SupportFiscalConflictError as exc:
+                conflict_exc = exc
+                n.status = SupportDocument.STATUS_REQUIRES_ATTENTION
+                n.last_error = str(exc)
+                n.save(update_fields=["status", "remote_uuid", "cuds", "last_error", "updated_at"])
+                if last_att and not last_att.simulated and last_att.status in {"uncertain", "sending"}:
+                    last_att.status = "conflict"
+                    last_att.error_code = exc.code
+                    last_att.error_message = str(exc)
+                    last_att.response_payload = data
+                    last_att.save(update_fields=["status", "error_code", "error_message", "response_payload"])
             else:
-                src.commercial_status = SupportDocument.COMMERCIAL_ADJUSTED
-            src.save(update_fields=["commercial_status", "updated_at"])
-            if last_att and not last_att.simulated and last_att.status in {"uncertain", "sending"}:
-                last_att.status = "accepted"
-                last_att.response_payload = data
-                last_att.save(update_fields=["status", "response_payload"])
+                n.status = SupportDocument.STATUS_VALIDATED
+                n.is_simulated = False
+                n.last_error = (
+                    ""
+                    if n.fiscal_number
+                    else "Nota de Ajuste validada ante DIAN sin folio fiscal en la respuesta; ejecuta conciliación."
+                )
+                n.save(
+                    update_fields=[
+                        "status",
+                        "is_simulated",
+                        "remote_uuid",
+                        "cuds",
+                        "prefix",
+                        "document_number",
+                        "fiscal_number",
+                        "last_error",
+                        "updated_at",
+                    ]
+                )
+                if n.correction_type in {
+                    SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION,
+                    SupportAdjustmentNote.CORRECTION_SUPPLIER,
+                }:
+                    src.commercial_status = SupportDocument.COMMERCIAL_CANCELLED
+                else:
+                    src.commercial_status = SupportDocument.COMMERCIAL_ADJUSTED
+                src.save(update_fields=["commercial_status", "updated_at"])
+                if last_att and not last_att.simulated and last_att.status in {"uncertain", "sending"}:
+                    last_att.status = "accepted"
+                    last_att.response_payload = data
+                    last_att.save(update_fields=["status", "response_payload"])
+        if conflict_exc is not None:
+            raise AdjustmentNoteError(str(conflict_exc), code=conflict_exc.code, status_code=409) from conflict_exc
         persist_support_response_files(n, data)
         return n
 

@@ -666,6 +666,7 @@ class PosCheckoutAndFiscalTests(TestCase):
                 },
             },
         ), patch("apps.pos.checkout_services.matias_request") as mock_no_post:
+            PosFiscalEmissionAttempt.objects.filter(sale=res_mixed["sale"]).update(simulated=False)
             PosSale.objects.filter(id=res_mixed["sale"].id).update(fiscal_status=PosSale.FISCAL_UNCERTAIN)
             reconciled = retry_or_reconcile_pos_fiscal(company=self.company, sale_id=str(res_mixed["sale"].id), user=self.owner)
         self.assertEqual(reconciled.fiscal_status, PosSale.FISCAL_ACCEPTED)

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import re
 import uuid
+import xml.etree.ElementTree as ET
 from typing import Any
 
 from django.db import transaction
@@ -31,6 +34,13 @@ class SupportEmissionError(Exception):
         self.config_url = config_url
 
 
+class SupportFiscalConflictError(SupportEmissionError):
+    """Conflicto fiscal real (folio duplicado con CUDS distinto o CUDS duplicado); prohíbe renumerar."""
+
+    def __init__(self, message: str, *, code: str = "fiscal_number_conflict"):
+        super().__init__(message, code=code, status_code=409)
+
+
 def _is_dian_accepted(data: dict[str, Any]) -> tuple[bool, str, str]:
     extracted = extract_matias_shipping_record(data)
     resp = extracted.get("fiscal") or (data.get("response") if isinstance(data.get("response"), dict) else data)
@@ -54,36 +64,179 @@ def _is_dian_accepted(data: dict[str, Any]) -> tuple[bool, str, str]:
     return accepted, status_code, err_msg
 
 
-def assign_unique_ds_number(model_cls, obj, data: dict, default_prefix: str) -> None:
-    """Asigna el consecutivo real de MATIAS y evita colisiones locales si Sandbox repite número."""
-    from apps.dian.fiscal_engine import extract_matias_shipping_record
+def _local_xml_tag(tag: str) -> str:
+    return tag.split("}", 1)[1] if "}" in tag else tag
 
-    prefix = obj.prefix or default_prefix
-    extracted = extract_matias_shipping_record(data)
-    raw_num = str(data.get("number") or data.get("document_number") or "").strip()
-    if not raw_num and extracted.get("fiscal_number"):
-        ext_fn = str(extracted["fiscal_number"]).strip()
-        raw_num = ext_fn[len(prefix):] if ext_fn.startswith(prefix) else ext_fn
 
-    existing_qs = model_cls.objects.filter(
+def extract_xml_cbc_id(xml_bytes: bytes | None) -> str:
+    """Extrae el <cbc:ID> raíz auténtico del XML UBL 2.1 (DS/NAS o XML embebido en AttachedDocument)."""
+    if not xml_bytes:
+        return ""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return ""
+    root_name = _local_xml_tag(root.tag)
+    if root_name in {"Invoice", "CreditNote", "DebitNote"}:
+        for child in root:
+            if _local_xml_tag(child.tag) == "ID" and child.text and child.text.strip():
+                return child.text.strip()
+        return ""
+    if root_name == "AttachedDocument":
+        # En AttachedDocument, el XML fiscal firmado va en Attachment/ExternalReference/Description (CDATA).
+        for elem in root.iter():
+            if _local_xml_tag(elem.tag) == "Description" and elem.text and "<" in elem.text:
+                nested = extract_xml_cbc_id(elem.text.encode("utf-8"))
+                if nested:
+                    return nested
+    return ""
+
+
+def split_fiscal_folio(folio: str, default_prefix: str = "") -> tuple[str, str, str]:
+    """Separa (prefix, document_number, fiscal_number) preservando el folio fiscal literal."""
+    cleaned = str(folio or "").strip()
+    if not cleaned:
+        return (default_prefix or "").strip(), "", ""
+    if cleaned.isdigit():
+        pref = (default_prefix or "").strip()
+        return pref, cleaned, f"{pref}{cleaned}"
+    match = re.match(r"^([A-Za-z][A-Za-z0-9]*?[-_]?)(\d+)$", cleaned)
+    if match:
+        pref_part, num_part = match.group(1), match.group(2)
+        return pref_part, num_part, cleaned
+    return (default_prefix or "").strip(), cleaned, cleaned
+
+
+def extract_authentic_ds_folio(
+    data: dict[str, Any] | None,
+    *,
+    default_prefix: str = "",
+    xml_bytes: bytes | None = None,
+) -> dict[str, str]:
+    """Obtiene el folio fiscal auténtico desde XML UBL o respuesta MATIAS; jamás inventa ni incrementa."""
+    raw = data if isinstance(data, dict) else {}
+
+    # 1) Fuente primaria autoritativa: <cbc:ID> del XML UBL 2.1
+    resolved_xml = xml_bytes
+    if not resolved_xml and raw.get("XmlBase64Bytes"):
+        try:
+            resolved_xml = base64.b64decode(raw["XmlBase64Bytes"])
+        except Exception:
+            resolved_xml = None
+    xml_id = extract_xml_cbc_id(resolved_xml)
+    if xml_id:
+        pref, num, full = split_fiscal_folio(xml_id, default_prefix)
+        return {"fiscal_number": full, "prefix": pref, "document_number": num, "source": "xml"}
+
+    # 2) Campos estructurados del registro de envío / respuesta MATIAS
+    extracted = extract_matias_shipping_record(raw)
+    primary = extracted.get("primary") or {}
+    record = extracted.get("record") or {}
+    nested = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+    for container in (primary, record, raw, nested):
+        if not isinstance(container, dict):
+            continue
+        pref_hint = str(container.get("prefix") or default_prefix or "").strip()
+        for key in ("fiscal_number", "document_number", "number"):
+            val = container.get(key)
+            if val is not None and str(val).strip():
+                sval = str(val).strip()
+                pref, num, full = split_fiscal_folio(sval, pref_hint)
+                return {"fiscal_number": full, "prefix": pref, "document_number": num, "source": f"json:{key}"}
+
+    # 3) Respaldo estricto: StatusMessage solo si incluye folio alfanumérico en mensaje de autorización
+    fiscal = extracted.get("fiscal") if isinstance(extracted.get("fiscal"), dict) else {}
+    msg = str(fiscal.get("StatusMessage") or "")
+    if msg and "autorizad" in msg.lower():
+        match = re.search(r"\b([A-Za-z]{2,10}-?\d{1,12})\b", msg.replace(",", " "))
+        if match:
+            pref, num, full = split_fiscal_folio(match.group(1), default_prefix)
+            return {"fiscal_number": full, "prefix": pref, "document_number": num, "source": "status_message"}
+
+    return {"fiscal_number": "", "prefix": (default_prefix or "").strip(), "document_number": "", "source": "missing"}
+
+
+def is_support_record_simulated(obj) -> bool:
+    """Determina si un DS/NAS es simulado (flag explícito o último intento aceptado en registros legados)."""
+    if bool(getattr(obj, "is_simulated", False)):
+        return True
+    last_accepted = obj.attempts.filter(status="accepted").order_by("-attempt_number", "-created_at").first()
+    if last_accepted is not None:
+        return bool(last_accepted.simulated)
+    # Si solo tiene intentos simulados y ninguno real, se trata como simulado.
+    if obj.attempts.exists() and not obj.attempts.filter(simulated=False).exists():
+        return True
+    return False
+
+
+def assign_authentic_ds_number(
+    model_cls,
+    obj,
+    data: dict[str, Any] | None,
+    default_prefix: str,
+    *,
+    simulated: bool = False,
+    xml_bytes: bytes | None = None,
+) -> dict[str, Any]:
+    """Asigna el folio fiscal auténtico de MATIAS/XML sin inventar consecutivos ni chocar con simulaciones."""
+    clean_prefix = (obj.prefix or default_prefix or "DS").strip()
+
+    if simulated:
+        short_id = str(obj.id).replace("-", "")[:8].upper()
+        sim_num = f"SIM-{short_id}"
+        sim_folio = f"SIM-{clean_prefix}-{short_id}"
+        obj.is_simulated = True
+        obj.prefix = clean_prefix
+        obj.document_number = sim_num
+        obj.fiscal_number = sim_folio
+        return {"fiscal_number": sim_folio, "prefix": clean_prefix, "document_number": sim_num, "source": "simulated"}
+
+    obj.is_simulated = False
+    folio_info = extract_authentic_ds_folio(data, default_prefix=clean_prefix, xml_bytes=xml_bytes)
+    candidate = folio_info["fiscal_number"]
+    obj_cuds = str(obj.cuds or "").strip()
+
+    base_qs = model_cls.objects.select_for_update().filter(
         company=obj.company,
         environment=obj.environment,
     ).exclude(pk=obj.pk)
 
-    candidate = f"{prefix}{raw_num}" if raw_num else ""
-    if not candidate or existing_qs.filter(fiscal_number=candidate).exists():
-        max_n = 0
-        for fn in existing_qs.exclude(fiscal_number="").values_list("fiscal_number", flat=True):
-            tail = str(fn)
-            if tail.startswith(prefix):
-                tail = tail[len(prefix):]
-            if tail.isdigit():
-                max_n = max(max_n, int(tail))
-        raw_num = str(max_n + 1)
-        candidate = f"{prefix}{raw_num}"
+    # Verificar duplicidad de CUDS entre documentos reales distintos (aislado por empresa y ambiente).
+    if obj_cuds:
+        for other in base_qs.filter(cuds__iexact=obj_cuds):
+            if not is_support_record_simulated(other):
+                raise SupportFiscalConflictError(
+                    f"Conflicto de duplicidad: el CUDS ya pertenece al documento real {other.fiscal_number or other.id}. "
+                    "No se renumeró el documento.",
+                    code="duplicate_cuds",
+                )
 
-    obj.document_number = raw_num
+    if not candidate:
+        # No inventar max_n + 1 jamás; dejar folio vacío para conciliación posterior.
+        obj.document_number = ""
+        obj.fiscal_number = ""
+        return folio_info
+
+    # Verificar colisión de folio fiscal exclusivamente contra documentos reales (ignorar simulaciones).
+    for other in base_qs.filter(fiscal_number=candidate):
+        if is_support_record_simulated(other):
+            continue
+        other_cuds = str(other.cuds or "").strip()
+        if obj_cuds and other_cuds and obj_cuds.lower() == other_cuds.lower():
+            raise SupportFiscalConflictError(
+                f"Conflicto de duplicidad: el folio {candidate} y su CUDS ya están registrados en otro documento real ({other.id}).",
+                code="duplicate_cuds",
+            )
+        raise SupportFiscalConflictError(
+            f"Conflicto fiscal: el folio {candidate} ya pertenece a otro documento real en esta empresa y ambiente "
+            f"(CUDS distinto). No se renumeró automáticamente.",
+            code="fiscal_number_conflict",
+        )
+
+    obj.prefix = folio_info["prefix"] or clean_prefix
+    obj.document_number = folio_info["document_number"]
     obj.fiscal_number = candidate
+    return folio_info
 
 
 def emit_support_document(
@@ -190,17 +343,19 @@ def emit_support_document(
 
     if simulate:
         sim_cuds = hashlib.sha384(f"SIM-DS-{locked.id}".encode("utf-8")).hexdigest()
-        sim_num = f"{locked.prefix or 'DS'}{attempt_num}"
-        sim_resp = {
-            "uuid": str(locked.document_uuid),
-            "XmlDocumentKey": sim_cuds,
-            "response": {"IsValid": "true", "StatusCode": "00", "StatusMessage": f"Documento Soporte {sim_num} simulado."},
-            "success": True,
-        }
         with transaction.atomic():
             d = SupportDocument.objects.select_for_update().get(pk=locked.pk)
+            folio_info = assign_authentic_ds_number(SupportDocument, d, {}, "DS", simulated=True)
+            sim_num = folio_info["fiscal_number"]
+            sim_resp = {
+                "uuid": str(locked.document_uuid),
+                "XmlDocumentKey": sim_cuds,
+                "document_number": sim_num,
+                "response": {"IsValid": "true", "StatusCode": "00", "StatusMessage": f"Documento Soporte {sim_num} simulado."},
+                "success": True,
+            }
             d.status = SupportDocument.STATUS_VALIDATED
-            d.fiscal_number = sim_num
+            d.is_simulated = True
             d.cuds = sim_cuds
             d.issue_date = timezone.now()
             d.remote_uuid = str(locked.document_uuid)
@@ -225,32 +380,50 @@ def emit_support_document(
         extracted = extract_matias_shipping_record(data)
         accepted, dian_code, dian_msg = _is_dian_accepted(data)
 
+        conflict_exc: SupportFiscalConflictError | None = None
         with transaction.atomic():
             d = SupportDocument.objects.select_for_update().get(pk=locked.pk)
             d.remote_uuid = str(extracted.get("shipping_history_uuid") or data.get("uuid") or d.remote_uuid or "")
             if accepted:
-                d.status = SupportDocument.STATUS_VALIDATED
                 d.cuds = str(extracted.get("cufe") or data.get("XmlDocumentKey") or d.cuds or "")
-                d.issue_date = d.issue_date or timezone.now()
-                qr = data.get("qr") if isinstance(data.get("qr"), dict) else {}
-                d.qr_url = str(qr.get("qrDian") or "")
-                d.qr_data = str(qr.get("data") or "")
-                assign_unique_ds_number(SupportDocument, d, data, "DS")
-                d.last_error = ""
-                attempt.status = "accepted"
-                if reserved_balance_id:
-                    b = _active_balance(d.company)
-                    if b:
-                        b.committed_documents = max(b.committed_documents - 1, 0)
-                        b.consumed_documents += 1
-                        b.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
-                        try:
-                            from apps.subscriptions.matias_quota_service import sync_subscription_counters_from_balance
+                try:
+                    folio_info = assign_authentic_ds_number(SupportDocument, d, data, "DS", simulated=False)
+                except SupportFiscalConflictError as exc:
+                    conflict_exc = exc
+                    d.status = SupportDocument.STATUS_REQUIRES_ATTENTION
+                    d.last_error = str(exc)
+                    attempt.status = "conflict"
+                    attempt.error_code = exc.code
+                    attempt.error_message = str(exc)
+                else:
+                    d.status = SupportDocument.STATUS_VALIDATED
+                    d.is_simulated = False
+                    d.issue_date = d.issue_date or timezone.now()
+                    qr = data.get("qr") if isinstance(data.get("qr"), dict) else {}
+                    d.qr_url = str(qr.get("qrDian") or "")
+                    d.qr_data = str(qr.get("data") or "")
+                    if not d.fiscal_number:
+                        d.last_error = (
+                            "Validado ante DIAN sin folio fiscal en la respuesta; ejecuta conciliación para obtener el consecutivo real."
+                        )
+                        attempt.error_code = "MISSING_FISCAL_NUMBER"
+                        attempt.error_message = d.last_error
+                    else:
+                        d.last_error = ""
+                    attempt.status = "accepted"
+                    if reserved_balance_id:
+                        b = _active_balance(d.company)
+                        if b:
+                            b.committed_documents = max(b.committed_documents - 1, 0)
+                            b.consumed_documents += 1
+                            b.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
+                            try:
+                                from apps.subscriptions.matias_quota_service import sync_subscription_counters_from_balance
 
-                            sync_subscription_counters_from_balance(d.company)
-                        except Exception:
-                            pass
-                persist_support_response_files(d, data)
+                                sync_subscription_counters_from_balance(d.company)
+                            except Exception:
+                                pass
+                    persist_support_response_files(d, data)
             else:
                 d.status = SupportDocument.STATUS_REJECTED
                 d.last_error = dian_msg or "Documento Soporte rechazado por la DIAN."
@@ -267,7 +440,9 @@ def emit_support_document(
             attempt.http_status = res.get("status_code")
             attempt.response_payload = data
             attempt.save()
-            return d
+            if conflict_exc is None:
+                return d
+        raise conflict_exc
 
     except RadianIntegrationError as exc:
         with transaction.atomic():
@@ -319,27 +494,60 @@ def reconcile_support_document(doc: SupportDocument) -> SupportDocument:
     last_att = doc.attempts.order_by("-attempt_number", "-created_at").first()
 
     if classification == "accepted":
+        conflict_exc: SupportFiscalConflictError | None = None
         with transaction.atomic():
             locked = SupportDocument.objects.select_for_update().get(pk=doc.pk)
             if locked.status == SupportDocument.STATUS_VALIDATED:
                 return locked
-            locked.status = SupportDocument.STATUS_VALIDATED
             locked.remote_uuid = extracted["shipping_history_uuid"] or locked.remote_uuid
             locked.cuds = extracted["cufe"] or locked.cuds
-            if extracted["fiscal_number"] and not locked.fiscal_number:
-                assign_unique_ds_number(SupportDocument, locked, data, "DS")
-            locked.issue_date = locked.issue_date or timezone.now()
-            locked.last_error = ""
-            locked.save(update_fields=["status", "remote_uuid", "cuds", "fiscal_number", "issue_date", "last_error", "updated_at"])
-            if last_att and not last_att.simulated and last_att.status in {"uncertain", "sending"}:
-                balance = _active_balance(locked.company)
-                if balance:
-                    balance.committed_documents = max(0, balance.committed_documents - 1)
-                    balance.consumed_documents += 1
-                    balance.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
-                last_att.status = "accepted"
-                last_att.response_payload = data
-                last_att.save(update_fields=["status", "response_payload"])
+            try:
+                assign_authentic_ds_number(SupportDocument, locked, data, "DS", simulated=False)
+            except SupportFiscalConflictError as exc:
+                conflict_exc = exc
+                locked.status = SupportDocument.STATUS_REQUIRES_ATTENTION
+                locked.last_error = str(exc)
+                locked.save(update_fields=["status", "remote_uuid", "cuds", "last_error", "updated_at"])
+                if last_att and not last_att.simulated and last_att.status in {"uncertain", "sending"}:
+                    last_att.status = "conflict"
+                    last_att.error_code = exc.code
+                    last_att.error_message = str(exc)
+                    last_att.response_payload = data
+                    last_att.save(update_fields=["status", "error_code", "error_message", "response_payload"])
+            else:
+                locked.status = SupportDocument.STATUS_VALIDATED
+                locked.is_simulated = False
+                locked.issue_date = locked.issue_date or timezone.now()
+                locked.last_error = (
+                    ""
+                    if locked.fiscal_number
+                    else "Validado ante DIAN sin folio fiscal en la respuesta; ejecuta conciliación para obtener el consecutivo real."
+                )
+                locked.save(
+                    update_fields=[
+                        "status",
+                        "is_simulated",
+                        "remote_uuid",
+                        "cuds",
+                        "prefix",
+                        "document_number",
+                        "fiscal_number",
+                        "issue_date",
+                        "last_error",
+                        "updated_at",
+                    ]
+                )
+                if last_att and not last_att.simulated and last_att.status in {"uncertain", "sending"}:
+                    balance = _active_balance(locked.company)
+                    if balance:
+                        balance.committed_documents = max(0, balance.committed_documents - 1)
+                        balance.consumed_documents += 1
+                        balance.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
+                    last_att.status = "accepted"
+                    last_att.response_payload = data
+                    last_att.save(update_fields=["status", "response_payload"])
+        if conflict_exc is not None:
+            raise conflict_exc
         persist_support_response_files(locked, data)
         return locked
 

@@ -248,6 +248,9 @@ def build_adjustment_note_payload(
             ]
         lines_payload.append(line_item)
 
+    src_fiscal_number = str(src.fiscal_number or "").strip()
+    if not src_fiscal_number:
+        raise ValueError("El Documento Soporte origen no tiene folio fiscal auténtico asignado.")
     payload: dict[str, Any] = {
         "uuid": str(idempotency_key or note.document_uuid),
         "operation_type_id": int(note.operation_type_id),
@@ -257,12 +260,12 @@ def build_adjustment_note_payload(
         "currency_id": 272,
         "notes": note.notes or note.discrepancy_description,
         "discrepancy_response": {
-            "reference_id": src.fiscal_number or src.prefix,
+            "reference_id": src_fiscal_number,
             "response_id": str(note.discrepancy_response_id or "11"),
             "description": note.discrepancy_description,
         },
         "billing_reference": {
-            "number": src.fiscal_number or src.prefix,
+            "number": src_fiscal_number,
             "date": src_date,
             "uuid": src.cuds,
             "scheme_name": "CUDS-SHA384",

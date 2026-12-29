@@ -900,11 +900,19 @@ class SubscriptionElectronicInvoicingTests(TestCase):
             mobile="3001112233",
             local_status=Company.LOCAL_ACTIVE,
         )
-        sub = self.make_subscription(tenant=tenant, status=Subscription.Status.ACTIVE)
-        sub.matias_assigned_documents = 50
-        sub.matias_consumed_documents = 2
-        sub.matias_sync_status = "not_synced"
-        sub.save(update_fields=["matias_assigned_documents", "matias_consumed_documents", "matias_sync_status"])
+        now = timezone.now()
+        sub = Subscription.objects.create(
+            tenant=tenant,
+            plan=self.plan,
+            status=Subscription.Status.ACTIVE,
+            billing_cycle=Subscription.BillingCycle.MONTHLY,
+            current_period_start=now - timedelta(days=5),
+            current_period_end=now + timedelta(days=25),
+            price_snapshot=Decimal("50000.00"),
+            matias_assigned_documents=50,
+            matias_consumed_documents=2,
+            matias_sync_status="not_synced",
+        )
 
         contact = CommercialContact.objects.create(
             tenant=tenant,

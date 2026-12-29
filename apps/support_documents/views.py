@@ -124,6 +124,7 @@ class SupportDocumentListCreateView(APIView):
         if query:
             qs = qs.filter(
                 Q(fiscal_number__icontains=query)
+                | Q(internal_reference__icontains=query)
                 | Q(cuds__icontains=query)
                 | Q(supplier__contact__company_name__icontains=query)
                 | Q(supplier__contact__dni__icontains=query)
@@ -235,6 +236,8 @@ class SupportDocumentReconcileView(APIView):
             return Response({"detail": "Documento Soporte no encontrado."}, status=status.HTTP_404_NOT_FOUND)
         try:
             reconciled = reconcile_support_document(doc)
+        except SupportEmissionError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         except RadianIntegrationError as exc:
             return Response({"detail": exc.message, "error_code": exc.error_code}, status=exc.status_code or 503)
         return Response(SupportDocumentSerializer(reconciled).data)
@@ -273,7 +276,7 @@ class SupportDocumentZipDownloadView(APIView):
         if not doc:
             return Response({"detail": "Documento Soporte no encontrado."}, status=status.HTTP_404_NOT_FOUND)
         zip_bytes = build_support_zip_bytes(doc)
-        num = doc.fiscal_number or doc.prefix or str(doc.id)[:8]
+        num = doc.fiscal_number or doc.internal_reference or str(doc.id)[:8]
         resp = HttpResponse(zip_bytes, content_type="application/zip")
         resp["Content-Disposition"] = f'attachment; filename="DS_{num}.zip"'
         return resp
@@ -308,7 +311,7 @@ class SupportAdjustmentNoteZipDownloadView(APIView):
         if not note:
             return Response({"detail": "Nota de Ajuste no encontrada."}, status=status.HTTP_404_NOT_FOUND)
         zip_bytes = build_support_zip_bytes(note)
-        num = note.fiscal_number or note.prefix or str(note.id)[:8]
+        num = note.fiscal_number or note.internal_reference or str(note.id)[:8]
         resp = HttpResponse(zip_bytes, content_type="application/zip")
         resp["Content-Disposition"] = f'attachment; filename="NA_{num}.zip"'
         return resp
@@ -470,6 +473,8 @@ class AdjustmentNoteReconcileView(APIView):
             return Response({"detail": "Nota de Ajuste no encontrada."}, status=status.HTTP_404_NOT_FOUND)
         try:
             reconciled = reconcile_adjustment_note(note)
+        except AdjustmentNoteError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
         except RadianIntegrationError as exc:
             return Response({"detail": exc.message, "error_code": exc.error_code}, status=exc.status_code or 503)
         return Response(SupportAdjustmentNoteSerializer(reconciled).data)

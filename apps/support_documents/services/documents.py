@@ -82,8 +82,9 @@ def render_support_document_html(doc: SupportDocument) -> str:
         "<h1>DOCUMENTO SOPORTE EN ADQUISICIONES EFECTUADAS A SUJETOS NO OBLIGADOS A EXPEDIR FACTURA</h1>"
         f"<p><strong>Adquiriente:</strong> {html.escape(doc.company.legal_name)} (NIT {html.escape(doc.company.nit)})</p>"
         f"<p><strong>Proveedor:</strong> {supplier_name} (ID {supplier_dni})</p>"
-        f"<p><strong>Número:</strong> {html.escape(doc.fiscal_number or doc.prefix)} · "
-        f"<strong>Fecha operación:</strong> {doc.operation_date.isoformat()}</p>"
+        f"<p><strong>Número fiscal:</strong> {html.escape(doc.fiscal_number or 'Pendiente de conciliación')}"
+        + (f" · <strong>Ref. interna:</strong> {html.escape(doc.internal_reference)}" if doc.internal_reference else "")
+        + f" · <strong>Fecha operación:</strong> {doc.operation_date.isoformat()}</p>"
         f"<p><strong>CUDS:</strong> <span style='font-family:monospace'>{html.escape(doc.cuds)}</span></p>"
         f"<table><thead><tr><th>Concepto</th><th>Cantidad</th><th>Vr. Unitario</th><th>Total</th></tr></thead>"
         f"<tbody>{lines_rows}</tbody></table>"
@@ -112,8 +113,9 @@ def render_adjustment_note_html(note: SupportAdjustmentNote) -> str:
         "<h1>NOTA DE AJUSTE AL DOCUMENTO SOPORTE ELECTRÓNICO</h1>"
         f"<p><strong>Adquiriente:</strong> {html.escape(note.company.legal_name)} (NIT {html.escape(note.company.nit)})</p>"
         f"<p><strong>Proveedor:</strong> {supplier_name} (ID {supplier_dni})</p>"
-        f"<p><strong>Número:</strong> {html.escape(note.fiscal_number or note.prefix)} · "
-        f"<strong>Documento origen:</strong> {html.escape(src.fiscal_number or src.prefix)}</p>"
+        f"<p><strong>Número fiscal:</strong> {html.escape(note.fiscal_number or 'Pendiente de conciliación')} · "
+        f"<strong>Documento origen:</strong> {html.escape(src.fiscal_number or 'Pendiente de conciliación')}</p>"
+        f"<p><strong>CUDS documento origen:</strong> <span style='font-family:monospace'>{html.escape(src.cuds)}</span></p>"
         f"<p><strong>CUDS:</strong> <span style='font-family:monospace'>{html.escape(note.cuds)}</span></p>"
         f"<table><thead><tr><th>Concepto</th><th>Cantidad</th><th>Vr. Unitario</th><th>Total</th></tr></thead>"
         f"<tbody>{lines_rows}</tbody></table>"
@@ -140,7 +142,7 @@ def persist_support_response_files(doc_or_note: SupportDocument | SupportAdjustm
     is_note = isinstance(doc_or_note, SupportAdjustmentNote)
     file_prefix = "NA" if is_note else "DS"
     doc_kw = {"adjustment_note": doc_or_note} if is_note else {"support_document": doc_or_note}
-    num = doc_or_note.fiscal_number or doc_or_note.id
+    num = doc_or_note.fiscal_number or doc_or_note.internal_reference or str(doc_or_note.id)[:8]
 
     xml_b64 = response_data.get("XmlBase64Bytes")
     if xml_b64:
@@ -231,7 +233,7 @@ def send_support_document_email(doc_or_note: SupportDocument | SupportAdjustment
     label = "Nota de Ajuste Documento Soporte" if is_note else "Documento Soporte Electrónico"
     prefix_name = "NA" if is_note else "DS"
     zip_bytes = build_support_zip_bytes(doc_or_note)
-    num = doc_or_note.fiscal_number or doc_or_note.prefix or str(doc_or_note.id)[:8]
+    num = doc_or_note.fiscal_number or doc_or_note.internal_reference or str(doc_or_note.id)[:8]
     subject = f"{label} {num} · {doc_or_note.company.legal_name}"
     html_body = render_adjustment_note_html(doc_or_note) if is_note else render_support_document_html(doc_or_note)
     text_body = (

@@ -67,7 +67,7 @@ class FiscalEngineConsolidationTests(TestCase):
         CompanyProviderLink.objects.create(
             company=self.company,
             environment="sandbox",
-            provider="matias",
+            provider=CompanyProviderLink.PROVIDER_MATIAS,
             matias_client_uuid="client-uuid-052",
             provider_status="connected",
         )
