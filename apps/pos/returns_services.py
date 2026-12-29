@@ -17,9 +17,10 @@ from apps.dian.matias_service import decrypt_secret, matias_request
 from apps.inventory import stock_services
 from apps.inventory.models import StockMovement, StorageLocation
 from apps.invoicing import emission as invoicing_emission
+from apps.invoicing import fiscal as invoicing_fiscal
 from apps.invoicing import notes as invoicing_notes
 from apps.invoicing import notes_emission as invoicing_notes_emission
-from apps.invoicing.models import ElectronicNote, ElectronicNoteEmissionAttempt
+from apps.invoicing.models import ElectronicNote, ElectronicNoteEmissionAttempt, NumberingRangeSnapshot
 
 from .models import (
     PosFiscalEmissionAttempt,
@@ -33,7 +34,24 @@ from .models import (
     PosSaleAudit,
     PosShift,
 )
-from .services import PosError, get_or_create_pos_config
+from .services import PosError
+
+
+# Contrato oficial MATIAS API UBL 2.1 para notas de ajuste de P.O.S. Electrónico:
+# - 94: Nota Crédito P.O.S. Electrónico (CUDE-SHA384)
+# - 93: Nota Débito P.O.S. Electrónico (CUDE-SHA384)
+# NUNCA se permite fallback a DPOS (20), FEV (7), notas FEV (5/4), DS (11), NAS (15) ni cine (25).
+POS_NOTE_TYPE_CREDIT = 94
+POS_NOTE_TYPE_DEBIT = 93
+POS_NOTE_TYPE_BY_KIND = {
+    PosReturn.NOTE_CREDIT: POS_NOTE_TYPE_CREDIT,
+    PosReturn.NOTE_DEBIT: POS_NOTE_TYPE_DEBIT,
+}
+POS_NOTE_PREFIXES_BY_KIND = {
+    PosReturn.NOTE_CREDIT: ("NCPE", "NCP"),
+    PosReturn.NOTE_DEBIT: ("NDPE", "NDP"),
+}
+POS_NOTE_FORBIDDEN_DOC_TYPES = {4, 5, 7, 11, 15, 20, 25}
 
 
 def _q2(value: Decimal | str | int | float) -> Decimal:
@@ -98,12 +116,216 @@ def _next_return_number(company: Company) -> str:
         n += 1
 
 
-def build_pos_note_payload(pos_return: PosReturn) -> dict[str, Any]:
+def _coerce_doc_type_id(raw: Any) -> int | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_resolution_active(item: dict[str, Any]) -> bool:
+    for key in ("active", "is_active"):
+        if key in item:
+            val = item.get(key)
+            if isinstance(val, bool):
+                return val
+            if val in (0, "0", "false", "False", None, ""):
+                return False
+            try:
+                return int(val) != 0
+            except (TypeError, ValueError):
+                return str(val).strip().lower() in ("true", "yes", "active", "activa")
+    return True
+
+
+def _is_resolution_usable(item: dict[str, Any], *, today) -> bool:
+    if not isinstance(item, dict) or not _is_resolution_active(item):
+        return False
+    if not str(item.get("resolution_number") or "").strip():
+        return False
+    start = invoicing_fiscal._parse_date(item.get("date_from"))
+    end = invoicing_fiscal._parse_date(item.get("date_up"))
+    if start and today < start:
+        return False
+    if end and today > end:
+        return False
+    try:
+        range_up = int(item.get("range_up") or 0)
+        initial_number = int(item.get("initial_number") or 0)
+    except (TypeError, ValueError):
+        range_up, initial_number = 0, 0
+    if range_up > 0 and initial_number > range_up:
+        return False
+    return True
+
+
+def _prefix_rank(prefix: str, target_prefixes: tuple[str, ...]) -> int:
+    pref_up = prefix.strip().upper()
+    for idx, tp in enumerate(target_prefixes):
+        if pref_up.startswith(tp):
+            return idx
+    return len(target_prefixes)
+
+
+def _pick_pos_note_resolution(
+    resolutions: list[Any],
+    note_kind: str,
+    *,
+    today,
+    source: str,
+) -> dict[str, Any] | None:
+    expected_type_id = POS_NOTE_TYPE_BY_KIND[note_kind]
+    target_prefixes = POS_NOTE_PREFIXES_BY_KIND[note_kind]
+    usable = [item for item in (resolutions or []) if _is_resolution_usable(item, today=today)]
+
+    # Paso 1: coincidencia estricta por type_document_id oficial MATIAS (94 crédito / 93 débito).
+    exact_matches = [
+        item
+        for item in usable
+        if _coerce_doc_type_id(item.get("type_document_id") or item.get("document_type_id")) == expected_type_id
+    ]
+    if exact_matches:
+        exact_matches.sort(key=lambda r: _prefix_rank(str(r.get("prefix") or ""), target_prefixes))
+        chosen = exact_matches[0]
+        return {
+            "type_document_id": expected_type_id,
+            "resolution_number": str(chosen.get("resolution_number") or "").strip(),
+            "prefix": str(chosen.get("prefix") or "").strip(),
+            "source_type_document_id": expected_type_id,
+            "source": source,
+        }
+
+    # Paso 2: coincidencia por prefijo oficial NCPE/NCP (crédito) o NDPE/NDP (débito)
+    # excluyendo explícitamente DPOS (20), FEV (7), notas FEV (5/4), DS (11), NAS (15) y cine (25).
+    prefix_matches = []
+    for item in usable:
+        td = _coerce_doc_type_id(item.get("type_document_id") or item.get("document_type_id"))
+        if td in POS_NOTE_FORBIDDEN_DOC_TYPES:
+            continue
+        pref_up = str(item.get("prefix") or "").strip().upper()
+        if pref_up and any(pref_up.startswith(tp) for tp in target_prefixes):
+            prefix_matches.append((item, td))
+    if prefix_matches:
+        prefix_matches.sort(key=lambda pair: _prefix_rank(str(pair[0].get("prefix") or ""), target_prefixes))
+        chosen, source_td = prefix_matches[0]
+        return {
+            "type_document_id": expected_type_id,
+            "resolution_number": str(chosen.get("resolution_number") or "").strip(),
+            "prefix": str(chosen.get("prefix") or "").strip(),
+            "source_type_document_id": source_td,
+            "source": source,
+        }
+    return None
+
+
+def _pos_note_resolution_missing_error(note_kind: str, environment: str, *, for_retry: bool = False) -> PosError:
+    label = "Nota Crédito P.O.S. (94 / NCPE)" if note_kind == PosReturn.NOTE_CREDIT else "Nota Débito P.O.S. (93 / NDPE)"
+    action = "reintentar esta nota POS" if for_retry else "confirmar esta devolución o nota POS"
+    return PosError(
+        f"No existe una resolución fiscal activa compatible para {label} en esta empresa y ambiente ({environment}). "
+        "No se puede usar una resolución DPOS (tipo 20) para notas POS. "
+        f"Configura o sincroniza una resolución NCPE/NDPE antes de {action}.",
+        code="pos_note_resolution_missing",
+        status_code=409,
+    )
+
+
+def resolve_active_pos_note_resolution(
+    company: Company,
+    environment: str,
+    note_kind: str,
+    *,
+    allow_remote: bool = True,
+) -> dict[str, Any]:
+    """Resuelve centralmente tipo (94/93), prefijo y resolución para notas POS por empresa y ambiente.
+
+    Nunca hace fallback a DPOS (20), al registro de caja ni a pos_config.pos_resolution_number.
+    """
+    if note_kind not in POS_NOTE_TYPE_BY_KIND:
+        raise PosError("Tipo de nota POS inválido.", code="invalid_pos_note_kind", status_code=400)
+
+    expected_type_id = POS_NOTE_TYPE_BY_KIND[note_kind]
+    today = timezone.localdate()
+
+    snaps = NumberingRangeSnapshot.objects.filter(
+        company=company,
+        environment=environment,
+        kind=NumberingRangeSnapshot.KIND_RESOLUTIONS,
+        success=True,
+    ).order_by("-fetched_at", "-id")
+    for snap in snaps:
+        picked = _pick_pos_note_resolution(
+            (snap.payload or {}).get("resolutions") or [],
+            note_kind,
+            today=today,
+            source="snapshot",
+        )
+        if picked:
+            return picked
+
+    if allow_remote and environment == company.environment:
+        try:
+            connection, link = invoicing_emission._connection(company)
+            token = decrypt_secret(connection.encrypted_access_token)
+            params: dict[str, Any] = {"active": 1, "limit": 100}
+            if link and link.matias_client_uuid:
+                params["client_uuid"] = link.matias_client_uuid
+            resp = matias_request(connection, f"/resolutions?{urlencode(params)}", method="GET", token=token, timeout=15)
+            if resp.get("ok"):
+                data = resp.get("data") or {}
+                rows = (data.get("dataRecords") or {}).get("data") or data.get("data") or []
+                picked = _pick_pos_note_resolution(rows, note_kind, today=today, source="provider")
+                if picked:
+                    target_prefixes = POS_NOTE_PREFIXES_BY_KIND[note_kind]
+                    normalized_to_cache = []
+                    for item in rows:
+                        if not _is_resolution_usable(item, today=today):
+                            continue
+                        td = _coerce_doc_type_id(item.get("type_document_id") or item.get("document_type_id"))
+                        pref_up = str(item.get("prefix") or "").strip().upper()
+                        is_exact = td == expected_type_id
+                        is_pref_match = td not in POS_NOTE_FORBIDDEN_DOC_TYPES and bool(pref_up) and any(
+                            pref_up.startswith(tp) for tp in target_prefixes
+                        )
+                        if is_exact or is_pref_match:
+                            normalized = invoicing_fiscal._normalize_resolution(item)
+                            if normalized["type_document_id"] == 0:
+                                normalized["type_document_id"] = expected_type_id
+                            normalized["active"] = True
+                            normalized_to_cache.append(normalized)
+                    if normalized_to_cache:
+                        NumberingRangeSnapshot.objects.create(
+                            company=company,
+                            environment=environment,
+                            document_type=expected_type_id,
+                            kind=NumberingRangeSnapshot.KIND_RESOLUTIONS,
+                            payload={"resolutions": normalized_to_cache},
+                            success=True,
+                        )
+                    return picked
+        except Exception:
+            pass
+
+    return {
+        "type_document_id": expected_type_id,
+        "resolution_number": "",
+        "prefix": "",
+        "source_type_document_id": None,
+        "source": "missing",
+    }
+
+
+def build_pos_note_payload(
+    pos_return: PosReturn,
+    *,
+    resolved_resolution: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Construye payload oficial MATIAS para Nota Crédito POS (94) o Nota Débito POS (93)."""
     sale = pos_return.original_sale
-    pos_config = get_or_create_pos_config(pos_return.company)
     is_credit = pos_return.note_kind == PosReturn.NOTE_CREDIT
-    type_doc_id = 94 if is_credit else 93
+    type_doc_id = POS_NOTE_TYPE_CREDIT if is_credit else POS_NOTE_TYPE_DEBIT
     op_type_id = 11 if is_credit else 14
 
     matias_lines = []
@@ -208,43 +430,16 @@ def build_pos_note_payload(pos_return: PosReturn) -> dict[str, Any]:
             }
             for b in tax_groups.values()
         ]
-    from .checkout_services import _resolve_numbering_snapshot
-
-    # Prioriza resolución propia de Nota Crédito/Débito POS (94/93 o prefijo NCPE/NDPE)
-    # antes de usar el fallback de DPOS (20).
-    note_res, note_pref = _resolve_numbering_snapshot(pos_return.company, pos_return.environment, type_doc_id)
-    if not note_res:
-        alt_type = 26 if is_credit else 25
-        note_res, note_pref = _resolve_numbering_snapshot(pos_return.company, pos_return.environment, alt_type)
-    if not note_res:
-        from apps.invoicing.models import NumberingRangeSnapshot
-
-        target_prefixes = ("NCPE", "NCP") if is_credit else ("NDPE", "NDP")
-        for snap in NumberingRangeSnapshot.objects.filter(
-            company=pos_return.company,
-            environment=pos_return.environment,
-            kind=NumberingRangeSnapshot.KIND_RESOLUTIONS,
-            success=True,
-        ).order_by("-fetched_at"):
-            for item in (snap.payload or {}).get("resolutions") or []:
-                if not isinstance(item, dict):
-                    continue
-                if item.get("active") is False or item.get("is_active") is False:
-                    continue
-                pref_up = str(item.get("prefix") or "").strip().upper()
-                res_candidate = str(item.get("resolution_number") or "").strip()
-                if res_candidate and any(pref_up.startswith(tp) for tp in target_prefixes):
-                    note_res, note_pref = res_candidate, str(item.get("prefix") or "").strip()
-                    break
-            if note_res:
-                break
-    if not note_res:
-        note_res, note_pref = _resolve_numbering_snapshot(pos_return.company, pos_return.environment, 20)
-    res_num = (note_res or pos_return.register.resolution_number or pos_config.pos_resolution_number or "").strip()
+    resolved = (
+        resolved_resolution
+        if resolved_resolution is not None
+        else resolve_active_pos_note_resolution(pos_return.company, pos_return.environment, pos_return.note_kind)
+    )
+    payload["type_document_id"] = int(resolved.get("type_document_id") or type_doc_id)
+    res_num = str(resolved.get("resolution_number") or "").strip()
+    note_pref = str(resolved.get("prefix") or "").strip()
     if note_pref:
         payload["prefix"] = note_pref
-    elif pos_return.register.prefix or pos_config.pos_prefix:
-        payload["prefix"] = (pos_return.register.prefix or pos_config.pos_prefix).strip()
     if res_num:
         payload["resolution_number"] = res_num
     if pos_return.notes:
@@ -370,6 +565,24 @@ def confirm_pos_return(
     if operation_kind in {PosReturn.OP_DISCOUNT, PosReturn.OP_DEBIT_INCREASE}:
         return_to_inventory = False
         item_condition = PosReturn.COND_NONE
+
+    # Pre-validación de resolución fiscal NCPE/NDPE fuera de la transacción atómica
+    # (sin bloquear caja/venta, sin reservar cupo, sin tocar reintegro ni inventario).
+    resolved_pos_note_res: dict[str, Any] | None = None
+    sale_meta = (
+        PosSale.objects.only("id", "document_mode", "sales_invoice_id", "commercial_status", "fiscal_status")
+        .filter(id=sale_id, company=company, environment=company.environment)
+        .first()
+    )
+    if (
+        sale_meta
+        and sale_meta.commercial_status == PosSale.COMMERCIAL_CONFIRMED
+        and sale_meta.fiscal_status == PosSale.FISCAL_ACCEPTED
+        and not (sale_meta.document_mode == "fev" and sale_meta.sales_invoice_id)
+    ):
+        resolved_pos_note_res = resolve_active_pos_note_resolution(company, company.environment, note_kind)
+        if not simulate and not resolved_pos_note_res.get("resolution_number"):
+            raise _pos_note_resolution_missing_error(note_kind, company.environment)
 
     attempt_id = None
     fev_note_attempt_id = None
@@ -684,14 +897,11 @@ def confirm_pos_return(
             )
             fev_note_attempt_id = e_att.pk
         else:
-            payload = build_pos_note_payload(pos_return)
-            if not simulate and not payload.get("resolution_number"):
-                raise PosError(
-                    "No hay una resolución fiscal activa para emitir la nota POS. "
-                    "Configúrala en POS → Cajas y turnos antes de registrar la devolución.",
-                    code="resolution_missing",
-                    status_code=409,
-                )
+            if resolved_pos_note_res is None:
+                resolved_pos_note_res = resolve_active_pos_note_resolution(company, company.environment, note_kind)
+            if not simulate and not resolved_pos_note_res.get("resolution_number"):
+                raise _pos_note_resolution_missing_error(note_kind, company.environment)
+            payload = build_pos_note_payload(pos_return, resolved_resolution=resolved_pos_note_res)
             att = PosReturnFiscalAttempt.objects.create(
                 company=company,
                 environment=company.environment,
@@ -978,7 +1188,9 @@ def retry_or_reconcile_pos_return_fiscal(
                 lookup_uuid=primary_lookup,
                 zip_key=last_att.zip_key,
             )
-            classification, code, extracted = classify_matias_response(res)
+            classification = res.get("classification")
+            code = str(res.get("code") or "")
+            extracted = res.get("extracted") or {}
             if classification == "accepted":
                 _apply_return_accepted(ret, last_att, extracted, actor=user)
                 return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
@@ -1002,11 +1214,15 @@ def retry_or_reconcile_pos_return_fiscal(
                         lookup_uuid=extra_uuid,
                     )
                     if extra_res.get("classification") == "accepted":
-                        _apply_return_accepted(ret, last_att, (extra_res.get("extracted") or {}).get("primary") or {}, actor=user)
+                        _apply_return_accepted(ret, last_att, extra_res.get("extracted") or {}, actor=user)
                         return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
                     if extra_res.get("classification") == "rejected":
                         msg = str(((extra_res.get("extracted") or {}).get("raw") or {}).get("message") or "Rechazado en conciliación.")
-                        PosReturnFiscalAttempt.objects.filter(pk=last_att.pk).update(status=PosFiscalEmissionAttempt.STATUS_REJECTED, message=msg)
+                        PosReturnFiscalAttempt.objects.filter(pk=last_att.pk).update(
+                            status=PosFiscalEmissionAttempt.STATUS_REJECTED,
+                            provider_code=str(extra_res.get("code") or ""),
+                            message=msg,
+                        )
                         PosReturn.objects.filter(id=ret.id).update(fiscal_status=PosSale.FISCAL_REJECTED, last_fiscal_error=msg)
                         _release_pos_return_quota(ret)
                         return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
@@ -1017,6 +1233,11 @@ def retry_or_reconcile_pos_return_fiscal(
             if not all_absent:
                 # Respuesta ambigua / 5xx / timeout: mantener UNCERTAIN (fail-closed, no reemitir)
                 return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
+
+            # Validar resolución NCPE/NDPE ANTES de rotar UUID o alterar el estado del intento previo.
+            resolved_res = resolve_active_pos_note_resolution(company, ret.environment, ret.note_kind)
+            if not simulate and not resolved_res.get("resolution_number"):
+                raise _pos_note_resolution_missing_error(ret.note_kind, ret.environment, for_retry=True)
 
             # Ausencia confirmada: rotar UUID y permitir reintento con resolución vigente sin tocar reintegro ni venta
             new_uuid = uuid.uuid4()
@@ -1035,15 +1256,12 @@ def retry_or_reconcile_pos_return_fiscal(
             )
             ret.refresh_from_db()
             released_from_uncertain = True
+    else:
+        resolved_res = resolve_active_pos_note_resolution(company, ret.environment, ret.note_kind)
+        if not simulate and not resolved_res.get("resolution_number"):
+            raise _pos_note_resolution_missing_error(ret.note_kind, ret.environment, for_retry=True)
 
-    rebuilt_payload = build_pos_note_payload(ret)
-    if not simulate and not rebuilt_payload.get("resolution_number"):
-        raise PosError(
-            "No hay una resolución fiscal activa para reintentar esta nota POS. "
-            "Configúrala en POS → Cajas y turnos y vuelve a intentarlo.",
-            code="resolution_missing",
-            status_code=409,
-        )
+    rebuilt_payload = build_pos_note_payload(ret, resolved_resolution=resolved_res)
 
     new_att = PosReturnFiscalAttempt.objects.create(
         company=company,
