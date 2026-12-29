@@ -8,8 +8,10 @@ import uuid
 import xml.etree.ElementTree as ET
 from typing import Any
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
+
+from apps.companies.models import Company
 
 from apps.dian.fiscal_engine import extract_matias_error_message, extract_matias_shipping_record
 from apps.invoicing.emission import _active_balance, _response_confirms_not_found, emission_enabled_for
@@ -169,6 +171,138 @@ def is_support_record_simulated(obj) -> bool:
     return False
 
 
+def build_real_folio_key(company_id, environment: str, fiscal_number: str) -> str | None:
+    clean = str(fiscal_number or "").strip()
+    if not clean:
+        return None
+    return f"{company_id}:{environment}:{clean}"[:160]
+
+
+def build_real_cuds_key(company_id, environment: str, cuds: str) -> str | None:
+    clean = str(cuds or "").strip().lower()
+    if not clean:
+        return None
+    return f"{company_id}:{environment}:{clean}"[:220]
+
+
+def extract_xml_billing_reference(xml_bytes: bytes | None) -> dict[str, str]:
+    """Extrae <cac:BillingReference> (ID y UUID) del XML UBL de una Nota de Ajuste o AttachedDocument."""
+    if not xml_bytes:
+        return {"id": "", "uuid": ""}
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return {"id": "", "uuid": ""}
+    root_name = _local_xml_tag(root.tag)
+    if root_name == "AttachedDocument":
+        for elem in root.iter():
+            if _local_xml_tag(elem.tag) == "Description" and elem.text and "<" in elem.text:
+                nested = extract_xml_billing_reference(elem.text.encode("utf-8"))
+                if nested["id"] or nested["uuid"]:
+                    return nested
+        return {"id": "", "uuid": ""}
+    for child in root:
+        if _local_xml_tag(child.tag) == "BillingReference":
+            for ref in child:
+                if _local_xml_tag(ref.tag).endswith("DocumentReference"):
+                    ref_id = ""
+                    ref_uuid = ""
+                    for field in ref:
+                        lname = _local_xml_tag(field.tag)
+                        if lname == "ID" and field.text and field.text.strip():
+                            ref_id = field.text.strip()
+                        elif lname == "UUID" and field.text and field.text.strip():
+                            ref_uuid = field.text.strip()
+                    if ref_id or ref_uuid:
+                        return {"id": ref_id, "uuid": ref_uuid}
+    return {"id": "", "uuid": ""}
+
+
+def detect_adjustment_note_reference_discrepancy(note) -> dict[str, Any] | None:
+    """Detecta discrepancias históricas entre BillingReference del XML inmutable y el DS origen."""
+    if is_support_record_simulated(note):
+        return None
+    if note.status != SupportDocument.STATUS_VALIDATED:
+        return None
+    src = note.source_document
+    if not src:
+        return None
+
+    xml_bytes: bytes | None = None
+    xml_file = note.files.filter(file_type="XML").order_by("-created_at").first()
+    if xml_file is not None:
+        try:
+            from .documents import read_support_file_bytes
+
+            xml_bytes = read_support_file_bytes(xml_file)
+        except Exception:
+            xml_bytes = None
+    if not xml_bytes:
+        acc = note.attempts.filter(status="accepted", simulated=False).order_by("-attempt_number", "-created_at").first()
+        if acc and isinstance(acc.response_payload, dict) and acc.response_payload.get("XmlBase64Bytes"):
+            try:
+                xml_bytes = base64.b64decode(acc.response_payload["XmlBase64Bytes"])
+            except Exception:
+                xml_bytes = None
+
+    ref = extract_xml_billing_reference(xml_bytes)
+    xml_id = ref["id"]
+    xml_uuid = ref["uuid"]
+    src_folio = str(src.fiscal_number or "").strip()
+    src_cuds = str(src.cuds or "").strip()
+    snap_folio = str((note.source_snapshot or {}).get("fiscal_number") or "").strip()
+
+    if not xml_id and not xml_uuid:
+        # Sin XML disponible, solo advertir si el snapshot difiere del folio actual del DS origen.
+        if snap_folio and src_folio and snap_folio != src_folio:
+            return {
+                "code": "source_snapshot_folio_mismatch",
+                "severity": "warning",
+                "xml_reference_id": "",
+                "xml_reference_uuid": "",
+                "source_fiscal_number": src_folio,
+                "source_cuds": src_cuds,
+                "snapshot_fiscal_number": snap_folio,
+                "message": (
+                    f"Referencia histórica conservada: el registro original apuntaba a {snap_folio}, "
+                    f"pero el Documento Soporte origen tiene actualmente el folio fiscal auténtico {src_folio}."
+                ),
+            }
+        return None
+
+    if xml_uuid and src_cuds and xml_uuid.lower() != src_cuds.lower():
+        return {
+            "code": "billing_reference_uuid_mismatch",
+            "severity": "error",
+            "xml_reference_id": xml_id,
+            "xml_reference_uuid": xml_uuid,
+            "source_fiscal_number": src_folio,
+            "source_cuds": src_cuds,
+            "snapshot_fiscal_number": snap_folio,
+            "message": (
+                f"Discrepancia crítica: el UUID de BillingReference en el XML ({xml_uuid[:12]}…) no coincide "
+                f"con el CUDS del Documento Soporte origen ({src_cuds[:12]}…)."
+            ),
+        }
+
+    if xml_id and src_folio and xml_id != src_folio:
+        return {
+            "code": "billing_reference_id_mismatch",
+            "severity": "warning",
+            "xml_reference_id": xml_id,
+            "xml_reference_uuid": xml_uuid,
+            "source_fiscal_number": src_folio,
+            "source_cuds": src_cuds,
+            "snapshot_fiscal_number": snap_folio,
+            "message": (
+                f"Inconsistencia histórica: el XML aceptado contiene BillingReference.ID={xml_id}, "
+                f"pero el UUID/CUDS apunta al Documento Soporte real {src_folio}. "
+                "El XML y el snapshot histórico se conservan intactos sin reemitir."
+            ),
+        }
+    return None
+
+
 def assign_authentic_ds_number(
     model_cls,
     obj,
@@ -189,7 +323,12 @@ def assign_authentic_ds_number(
         obj.prefix = clean_prefix
         obj.document_number = sim_num
         obj.fiscal_number = sim_folio
+        obj.real_folio_key = None
+        obj.real_cuds_key = None
         return {"fiscal_number": sim_folio, "prefix": clean_prefix, "document_number": sim_num, "source": "simulated"}
+
+    # Bloqueo determinista de la empresa dentro de la transacción para serializar asignaciones concurrentes DS/NAS.
+    Company.objects.select_for_update().get(pk=obj.company_id)
 
     obj.is_simulated = False
     folio_info = extract_authentic_ds_folio(data, default_prefix=clean_prefix, xml_bytes=xml_bytes)
@@ -215,6 +354,8 @@ def assign_authentic_ds_number(
         # No inventar max_n + 1 jamás; dejar folio vacío para conciliación posterior.
         obj.document_number = ""
         obj.fiscal_number = ""
+        obj.real_folio_key = None
+        obj.real_cuds_key = build_real_cuds_key(obj.company_id, obj.environment, obj_cuds)
         return folio_info
 
     # Verificar colisión de folio fiscal exclusivamente contra documentos reales (ignorar simulaciones).
@@ -236,6 +377,8 @@ def assign_authentic_ds_number(
     obj.prefix = folio_info["prefix"] or clean_prefix
     obj.document_number = folio_info["document_number"]
     obj.fiscal_number = candidate
+    obj.real_folio_key = build_real_folio_key(obj.company_id, obj.environment, candidate)
+    obj.real_cuds_key = build_real_cuds_key(obj.company_id, obj.environment, obj_cuds)
     return folio_info
 
 
@@ -532,6 +675,8 @@ def reconcile_support_document(doc: SupportDocument) -> SupportDocument:
                         "prefix",
                         "document_number",
                         "fiscal_number",
+                        "real_folio_key",
+                        "real_cuds_key",
                         "issue_date",
                         "last_error",
                         "updated_at",

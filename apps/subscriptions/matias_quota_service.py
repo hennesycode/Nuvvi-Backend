@@ -550,7 +550,7 @@ def sync_subscription_counters_from_balance(company: Company) -> None:
 
 def get_subscription_consumption_breakdown(subscription: Subscription) -> dict:
     """Desglose transparente de dónde provienen los documentos consumidos por módulo y ubicación."""
-    from django.db.models import OuterRef, Subquery
+    from django.db.models import OuterRef, Q, Subquery
     from apps.invoicing.models import ElectronicNote, SalesInvoice
     from apps.pos.models import PosReturn, PosSale
     from apps.support_documents.models import (
@@ -563,16 +563,34 @@ def get_subscription_consumption_breakdown(subscription: Subscription) -> dict:
     companies = list(Company.objects.filter(tenant_id=subscription.tenant_id, archived_at__isnull=True))
     company_ids = [c.id for c in companies]
     if not company_ids:
-        return {"by_module": [], "by_location": [], "nuvvi_validated_total": 0, "in_flight_committed": 0, "external_or_unlinked": 0}
+        return {
+            "by_module": [],
+            "by_location": [],
+            "nuvvi_validated_total": 0,
+            "location_total_count": 0,
+            "ds_nas_total": 0,
+            "simulated_excluded_total": 0,
+            "in_flight_committed": 0,
+            "external_or_unlinked": 0,
+            "delta_vs_provider": 0,
+            "reconciled": True,
+        }
 
-    fev_count = SalesInvoice.objects.filter(company_id__in=company_ids, status=SalesInvoice.STATUS_VALIDATED).count()
-    notes_count = ElectronicNote.objects.filter(company_id__in=company_ids, status=ElectronicNote.STATUS_VALIDATED).count()
-    pos_count = PosSale.objects.filter(
+    fev_qs = SalesInvoice.objects.filter(company_id__in=company_ids, status=SalesInvoice.STATUS_VALIDATED)
+    notes_qs = ElectronicNote.objects.filter(company_id__in=company_ids, status=ElectronicNote.STATUS_VALIDATED)
+    pos_qs = PosSale.objects.filter(
         company_id__in=company_ids, document_mode="pos_equivalent", fiscal_status=PosSale.FISCAL_ACCEPTED
-    ).count()
-    pos_ret_count = PosReturn.objects.filter(
+    )
+    # Solo devoluciones/notas POS independientes (las ligadas a ElectronicNote ya se cuentan en notes_qs).
+    pos_ret_qs = PosReturn.objects.filter(
         company_id__in=company_ids, electronic_note__isnull=True, fiscal_status=PosSale.FISCAL_ACCEPTED
-    ).count()
+    )
+
+    fev_count = fev_qs.count()
+    notes_count = notes_qs.count()
+    pos_count = pos_qs.count()
+    pos_ret_count = pos_ret_qs.count()
+
     last_ds_accepted_simulated = (
         SupportDocumentEmissionAttempt.objects.filter(
             document_id=OuterRef("pk"),
@@ -598,13 +616,14 @@ def get_subscription_consumption_breakdown(subscription: Subscription) -> dict:
         status=SupportDocument.STATUS_VALIDATED,
     ).annotate(latest_accepted_simulated=Subquery(last_na_accepted_simulated))
 
-    # Clasificación estricta por último intento aceptado (Subquery sin duplicados;
+    # Clasificación estricta por flag explícito + último intento aceptado (Subquery sin duplicados;
     # un documento sin intento aceptado no se asume emitido realmente).
-    ds_real_qs = ds_validated_qs.filter(latest_accepted_simulated=False)
+    ds_real_qs = ds_validated_qs.filter(is_simulated=False, latest_accepted_simulated=False)
     ds_count = ds_real_qs.count()
-    ds_simulated_count = ds_validated_qs.filter(latest_accepted_simulated=True).count()
-    na_count = na_validated_qs.filter(latest_accepted_simulated=False).count()
-    na_simulated_count = na_validated_qs.filter(latest_accepted_simulated=True).count()
+    ds_simulated_count = ds_validated_qs.filter(Q(is_simulated=True) | Q(latest_accepted_simulated=True)).count()
+    na_real_qs = na_validated_qs.filter(is_simulated=False, latest_accepted_simulated=False)
+    na_count = na_real_qs.count()
+    na_simulated_count = na_validated_qs.filter(Q(is_simulated=True) | Q(latest_accepted_simulated=True)).count()
 
     by_module = [
         {"module": "Facturas electrónicas (FEV)", "count": fev_count},
@@ -614,50 +633,89 @@ def get_subscription_consumption_breakdown(subscription: Subscription) -> dict:
     ]
 
     loc_map: dict[str, dict] = {}
+
+    def _add_loc(comp: str, loc: str, detail_key: str, count: int, total: float) -> None:
+        if count <= 0:
+            return
+        key = f"{comp} · {loc}"
+        entry = loc_map.setdefault(
+            key,
+            {
+                "company": comp,
+                "location": loc,
+                "count": 0,
+                "total": 0.0,
+                "details": {
+                    "fev": 0,
+                    "electronic_notes": 0,
+                    "pos_sales": 0,
+                    "pos_returns": 0,
+                    "support_documents": 0,
+                    "adjustment_notes": 0,
+                },
+            },
+        )
+        entry["count"] += count
+        entry["total"] += total
+        entry["details"][detail_key] += count
+
     for row in (
-        SalesInvoice.objects.filter(company_id__in=company_ids, status=SalesInvoice.STATUS_VALIDATED)
-        .values("company__legal_name", "location__name")
+        fev_qs.values("company__legal_name", "location__name")
         .annotate(count=Count("id"), total=Sum("total"))
     ):
         comp = row["company__legal_name"] or "Empresa"
         loc = row["location__name"] or "Facturación directa"
-        key = f"{comp} · {loc}"
-        entry = loc_map.setdefault(key, {"company": comp, "location": loc, "count": 0, "total": 0.0})
-        entry["count"] += int(row["count"] or 0)
-        entry["total"] += float(row["total"] or 0)
+        _add_loc(comp, loc, "fev", int(row["count"] or 0), float(row["total"] or 0))
 
     for row in (
-        PosSale.objects.filter(company_id__in=company_ids, document_mode="pos_equivalent", fiscal_status=PosSale.FISCAL_ACCEPTED)
-        .values("company__legal_name", "establishment__name", "register__name")
+        notes_qs.values("company__legal_name", "location__name", "source_invoice__location__name")
         .annotate(count=Count("id"), total=Sum("total"))
     ):
         comp = row["company__legal_name"] or "Empresa"
-        loc = f"POS {row['establishment__name'] or ''} · {row['register__name'] or ''}".strip(" ·")
-        key = f"{comp} · {loc}"
-        entry = loc_map.setdefault(key, {"company": comp, "location": loc, "count": 0, "total": 0.0})
-        entry["count"] += int(row["count"] or 0)
-        entry["total"] += float(row["total"] or 0)
+        loc = row["location__name"] or row["source_invoice__location__name"] or "Facturación directa"
+        _add_loc(comp, loc, "electronic_notes", int(row["count"] or 0), float(row["total"] or 0))
 
     for row in (
-        ds_real_qs
-        .values("company__legal_name")
+        pos_qs.values("company__legal_name", "establishment__name", "register__name")
+        .annotate(count=Count("id"), total=Sum("total"))
+    ):
+        comp = row["company__legal_name"] or "Empresa"
+        loc = f"POS {row['establishment__name'] or ''} · {row['register__name'] or ''}".strip(" ·") or "POS"
+        _add_loc(comp, loc, "pos_sales", int(row["count"] or 0), float(row["total"] or 0))
+
+    for row in (
+        pos_ret_qs.values("company__legal_name", "establishment__name", "register__name")
+        .annotate(count=Count("id"), total=Sum("total"))
+    ):
+        comp = row["company__legal_name"] or "Empresa"
+        loc = f"POS {row['establishment__name'] or ''} · {row['register__name'] or ''}".strip(" ·") or "POS"
+        _add_loc(comp, loc, "pos_returns", int(row["count"] or 0), float(row["total"] or 0))
+
+    for row in (
+        ds_real_qs.values("company__legal_name")
         .annotate(count=Count("id"), total=Sum("total_fiscal"))
     ):
         comp = row["company__legal_name"] or "Empresa"
-        loc = "Compras (Documento soporte)"
-        key = f"{comp} · {loc}"
-        entry = loc_map.setdefault(key, {"company": comp, "location": loc, "count": 0, "total": 0.0})
-        entry["count"] += int(row["count"] or 0)
-        entry["total"] += float(row["total"] or 0)
+        _add_loc(comp, "Compras (Documento soporte y notas de ajuste)", "support_documents", int(row["count"] or 0), float(row["total"] or 0))
 
+    for row in (
+        na_real_qs.values("company__legal_name")
+        .annotate(count=Count("id"), total=Sum("total_fiscal"))
+    ):
+        comp = row["company__legal_name"] or "Empresa"
+        _add_loc(comp, "Compras (Documento soporte y notas de ajuste)", "adjustment_notes", int(row["count"] or 0), float(row["total"] or 0))
+
+    by_location = sorted(loc_map.values(), key=lambda x: x["count"], reverse=True)
+    location_total_count = sum(x["count"] for x in by_location)
     nuvvi_total = fev_count + notes_count + pos_count + pos_ret_count + ds_count + na_count
     ds_nas_total = ds_count + na_count
     matias_consumed = int(subscription.matias_consumed_documents or 0)
     delta_vs_provider = matias_consumed - nuvvi_total
     return {
         "by_module": [m for m in by_module if m["count"] > 0] or by_module,
-        "by_location": sorted(loc_map.values(), key=lambda x: x["count"], reverse=True),
+        "by_location": by_location,
         "nuvvi_validated_total": nuvvi_total,
+        "location_total_count": location_total_count,
         "ds_nas_total": ds_nas_total,
         "simulated_excluded_total": ds_simulated_count + na_simulated_count,
         "in_flight_committed": _count_real_reserved_documents(company_ids),

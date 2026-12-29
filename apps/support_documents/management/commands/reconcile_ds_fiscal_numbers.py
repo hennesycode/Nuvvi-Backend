@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -13,28 +14,49 @@ from apps.companies.models import Company
 from apps.support_documents.models import SupportAdjustmentNote, SupportDocument
 from apps.support_documents.services.documents import read_support_file_bytes
 from apps.support_documents.services.emission import (
+    build_real_cuds_key,
+    build_real_folio_key,
     extract_authentic_ds_folio,
+    extract_xml_billing_reference,
     extract_xml_cbc_id,
     is_support_record_simulated,
     split_fiscal_folio,
 )
 
 
-def _resolve_local_authentic_folio(obj, default_prefix: str) -> dict[str, str]:
-    """Lee el folio fiscal auténtico desde XML almacenado o intento aceptado (sin emitir ni alterar)."""
-    # 1) XML fiscal almacenado localmente / R2
+def _get_local_xml_bytes(obj) -> bytes | None:
+    """Obtiene los bytes XML almacenados localmente o desde el último intento aceptado."""
     xml_file = obj.files.filter(file_type="XML").order_by("-created_at").first()
     if xml_file is not None:
         try:
-            xml_bytes = read_support_file_bytes(xml_file)
-            xml_id = extract_xml_cbc_id(xml_bytes)
-            if xml_id:
-                pref, num, full = split_fiscal_folio(xml_id, default_prefix)
-                return {"fiscal_number": full, "prefix": pref, "document_number": num, "source": "stored_xml"}
+            data = read_support_file_bytes(xml_file)
+            if data:
+                return data
         except Exception:
             pass
+    accepted_attempt = (
+        obj.attempts.filter(status="accepted", simulated=False)
+        .order_by("-attempt_number", "-created_at")
+        .first()
+    )
+    if accepted_attempt and isinstance(accepted_attempt.response_payload, dict):
+        xml_b64 = accepted_attempt.response_payload.get("XmlBase64Bytes")
+        if xml_b64:
+            try:
+                return base64.b64decode(xml_b64)
+            except Exception:
+                pass
+    return None
 
-    # 2) Respuesta del último intento aceptado no simulado
+
+def _resolve_local_authentic_folio(obj, default_prefix: str) -> dict[str, str]:
+    """Lee el folio fiscal auténtico desde XML almacenado o intento aceptado (sin emitir ni alterar)."""
+    xml_bytes = _get_local_xml_bytes(obj)
+    xml_id = extract_xml_cbc_id(xml_bytes)
+    if xml_id:
+        pref, num, full = split_fiscal_folio(xml_id, default_prefix)
+        return {"fiscal_number": full, "prefix": pref, "document_number": num, "source": "stored_xml"}
+
     accepted_attempt = (
         obj.attempts.filter(status="accepted", simulated=False)
         .order_by("-attempt_number", "-created_at")
@@ -131,10 +153,12 @@ class Command(BaseCommand):
                 "updated": 0,
                 "simulated_flagged": 0,
                 "conflicts": 0,
+                "historical_discrepancies": 0,
                 "missing_source": 0,
             },
             "actions": [],
             "conflicts": [],
+            "discrepancies": [],
         }
         backup_rows: list[dict[str, Any]] = []
         pending_updates: list[tuple[Any, dict[str, Any]]] = []
@@ -159,7 +183,14 @@ class Command(BaseCommand):
                     report["summary"]["inspected"] += 1
                     simulated = is_support_record_simulated(obj)
                     if simulated:
+                        sim_updates: dict[str, Any] = {}
                         if not obj.is_simulated:
+                            sim_updates["is_simulated"] = True
+                        if obj.real_folio_key is not None:
+                            sim_updates["real_folio_key"] = None
+                        if obj.real_cuds_key is not None:
+                            sim_updates["real_cuds_key"] = None
+                        if sim_updates:
                             report["summary"]["simulated_flagged"] += 1
                             backup_rows.append(
                                 {
@@ -172,10 +203,12 @@ class Command(BaseCommand):
                                     "document_number": obj.document_number,
                                     "fiscal_number": obj.fiscal_number,
                                     "internal_reference": obj.internal_reference,
+                                    "real_folio_key": obj.real_folio_key,
+                                    "real_cuds_key": obj.real_cuds_key,
                                     "cuds": obj.cuds,
                                 }
                             )
-                            pending_updates.append((obj, {"is_simulated": True}))
+                            pending_updates.append((obj, sim_updates))
                             report["actions"].append(
                                 {
                                     "kind": kind,
@@ -218,10 +251,64 @@ class Command(BaseCommand):
                         )
                         continue
 
+                    # En Notas de Ajuste, verificar coincidencia CUDS/UUID de BillingReference antes de tocar metadatos.
+                    billing_ref_mismatch_id = False
+                    if kind == "adjustment_note":
+                        xml_bytes = _get_local_xml_bytes(obj)
+                        ref = extract_xml_billing_reference(xml_bytes)
+                        src = obj.source_document
+                        src_cuds = str(src.cuds or "").strip().lower()
+                        src_folio = ds_new_folios.get(str(src.id)) or str(src.fiscal_number or "").strip()
+
+                        if ref["uuid"] and src_cuds and ref["uuid"].lower() != src_cuds:
+                            report["summary"]["conflicts"] += 1
+                            report["conflicts"].append(
+                                {
+                                    "kind": kind,
+                                    "id": str(obj.id),
+                                    "company_id": str(company.id),
+                                    "target_fiscal_number": target_folio,
+                                    "reason": "billing_reference_uuid_mismatch",
+                                    "xml_reference_id": ref["id"],
+                                    "xml_reference_uuid": ref["uuid"],
+                                    "source_cuds": src.cuds,
+                                }
+                            )
+                            continue
+
+                        if ref["id"] and src_folio and ref["id"] != src_folio:
+                            billing_ref_mismatch_id = True
+                            report["summary"]["historical_discrepancies"] += 1
+                            report["discrepancies"].append(
+                                {
+                                    "kind": kind,
+                                    "id": str(obj.id),
+                                    "fiscal_number": target_folio,
+                                    "code": "billing_reference_id_mismatch",
+                                    "xml_reference_id": ref["id"],
+                                    "xml_reference_uuid": ref["uuid"],
+                                    "source_document_id": str(src.id),
+                                    "source_fiscal_number": src_folio,
+                                    "source_cuds": src.cuds,
+                                    "snapshot_preserved": (obj.source_snapshot or {}).get("fiscal_number", ""),
+                                    "note": (
+                                        "Inconsistencia histórica detectada: el XML aceptado es inmutable y se conserva "
+                                        "junto con source_snapshot sin reemitir."
+                                    ),
+                                }
+                            )
+
                     folio_owners[target_folio].append({"obj": obj, "cuds": norm_cuds})
                     if norm_cuds:
                         cuds_owners[norm_cuds].append({"obj": obj, "folio": target_folio})
-                    resolved_rows.append({"obj": obj, "folio_info": folio_info, "cuds": norm_cuds})
+                    resolved_rows.append(
+                        {
+                            "obj": obj,
+                            "folio_info": folio_info,
+                            "cuds": norm_cuds,
+                            "preserve_source_snapshot": billing_ref_mismatch_id,
+                        }
+                    )
 
                 conflicted_ids: set[str] = set()
                 for folio, owners in folio_owners.items():
@@ -265,6 +352,8 @@ class Command(BaseCommand):
                     target_folio = fi["fiscal_number"]
                     target_prefix = fi["prefix"] or obj.prefix or default_prefix
                     target_num = fi["document_number"]
+                    target_real_folio_key = build_real_folio_key(company.id, environment, target_folio)
+                    target_real_cuds_key = build_real_cuds_key(company.id, environment, obj.cuds)
                     updates: dict[str, Any] = {}
                     if obj.fiscal_number != target_folio:
                         updates["fiscal_number"] = target_folio
@@ -272,11 +361,16 @@ class Command(BaseCommand):
                         updates["document_number"] = target_num
                     if obj.prefix != target_prefix:
                         updates["prefix"] = target_prefix
+                    if obj.real_folio_key != target_real_folio_key:
+                        updates["real_folio_key"] = target_real_folio_key
+                    if obj.real_cuds_key != target_real_cuds_key:
+                        updates["real_cuds_key"] = target_real_cuds_key
                     if not obj.internal_reference:
                         short_tag = "DS" if kind == "support_document" else "NAS"
                         updates["internal_reference"] = f"INT-{short_tag}-{str(obj.id).replace('-', '')[:8].upper()}"
 
-                    if kind == "adjustment_note":
+                    if kind == "adjustment_note" and not item["preserve_source_snapshot"]:
+                        # Solo alinear source_snapshot cuando NO existe inconsistencia histórica en el XML aceptado.
                         new_src_folio = ds_new_folios.get(str(obj.source_document_id)) or obj.source_document.fiscal_number
                         snap = dict(obj.source_snapshot or {})
                         if new_src_folio and snap.get("fiscal_number") != new_src_folio:
@@ -302,6 +396,8 @@ class Command(BaseCommand):
                             "document_number": obj.document_number,
                             "fiscal_number": obj.fiscal_number,
                             "internal_reference": obj.internal_reference,
+                            "real_folio_key": obj.real_folio_key,
+                            "real_cuds_key": obj.real_cuds_key,
                             "cuds": obj.cuds,
                             "source_snapshot": getattr(obj, "source_snapshot", None),
                         }
@@ -317,6 +413,7 @@ class Command(BaseCommand):
                             "current_document_number": obj.document_number,
                             "target_document_number": target_num,
                             "target_prefix": target_prefix,
+                            "preserve_source_snapshot": item["preserve_source_snapshot"],
                             "source": fi["source"],
                         }
                     )

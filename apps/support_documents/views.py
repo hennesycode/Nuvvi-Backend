@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from django.db.models import Q, Sum
+from django.db.models import OuterRef, Q, Subquery, Sum, Value
+from django.db.models.functions import Coalesce
 from django.http import HttpResponse
 from rest_framework import status
 from rest_framework.permissions import IsAdminUser, IsAuthenticated
@@ -10,8 +11,10 @@ from rest_framework.views import APIView
 from apps.radian.services.matias_client import RadianIntegrationError
 from apps.support_documents.models import (
     SupportAdjustmentNote,
+    SupportAdjustmentNoteEmissionAttempt,
     SupportDocument,
     SupportDocumentConfig,
+    SupportDocumentEmissionAttempt,
     SupportDocumentFile,
     SupportDocumentOperation,
 )
@@ -106,10 +109,27 @@ class SupportDocumentListCreateView(APIView):
 
     def get(self, request):
         company, _, _ = resolve_portal_company(request)
-        base_qs = SupportDocument.objects.select_related("supplier", "supplier__contact").filter(
-            company=company, environment=company.environment
+        last_accepted_sim = (
+            SupportDocumentEmissionAttempt.objects.filter(document_id=OuterRef("pk"), status="accepted")
+            .order_by("-attempt_number", "-created_at")
+            .values("simulated")[:1]
         )
+        base_qs = (
+            SupportDocument.objects.select_related("supplier", "supplier__contact")
+            .annotate(latest_accepted_simulated=Coalesce(Subquery(last_accepted_sim), Value(False)))
+            .filter(company=company, environment=company.environment)
+        )
+        sim_filter = Q(is_simulated=True) | Q(latest_accepted_simulated=True)
+        real_base_qs = base_qs.exclude(sim_filter)
+        sim_base_qs = base_qs.filter(sim_filter)
+
         qs = base_qs
+        scope = str(request.query_params.get("scope") or "all").strip().lower()
+        if scope == "real":
+            qs = qs.exclude(sim_filter)
+        elif scope == "simulated":
+            qs = qs.filter(sim_filter)
+
         status_filter = str(request.query_params.get("status") or "").strip()
         mode_filter = str(request.query_params.get("mode") or "").strip()
         residence_filter = str(request.query_params.get("residence") or "").strip()
@@ -131,9 +151,9 @@ class SupportDocumentListCreateView(APIView):
             )
 
         kpis = {
-            "total_count": base_qs.count(),
-            "total_value": str(base_qs.filter(status=SupportDocument.STATUS_VALIDATED).aggregate(s=Sum("total_fiscal"))["s"] or 0),
-            "pending_count": base_qs.filter(
+            "total_count": real_base_qs.count(),
+            "total_value": str(real_base_qs.filter(status=SupportDocument.STATUS_VALIDATED).aggregate(s=Sum("total_fiscal"))["s"] or 0),
+            "pending_count": real_base_qs.filter(
                 status__in=[
                     SupportDocument.STATUS_DRAFT,
                     SupportDocument.STATUS_PENDING,
@@ -141,9 +161,10 @@ class SupportDocumentListCreateView(APIView):
                     SupportDocument.STATUS_VERIFYING,
                 ]
             ).count(),
-            "adjusted_count": base_qs.filter(
+            "adjusted_count": real_base_qs.filter(
                 commercial_status__in=[SupportDocument.COMMERCIAL_ADJUSTED, SupportDocument.COMMERCIAL_CANCELLED]
             ).count(),
+            "simulated_count": sim_base_qs.count(),
         }
         return Response({"kpis": kpis, "results": SupportDocumentSerializer(qs[:100], many=True).data})
 
@@ -394,10 +415,36 @@ class AdjustmentNoteListCreateView(APIView):
 
     def get(self, request):
         company, _, _ = resolve_portal_company(request)
-        qs = SupportAdjustmentNote.objects.select_related(
-            "source_document", "source_document__supplier", "source_document__supplier__contact"
-        ).filter(company=company, environment=company.environment)
-        return Response({"results": SupportAdjustmentNoteSerializer(qs[:100], many=True).data})
+        last_accepted_sim = (
+            SupportAdjustmentNoteEmissionAttempt.objects.filter(note_id=OuterRef("pk"), status="accepted")
+            .order_by("-attempt_number", "-created_at")
+            .values("simulated")[:1]
+        )
+        base_qs = (
+            SupportAdjustmentNote.objects.select_related(
+                "source_document", "source_document__supplier", "source_document__supplier__contact"
+            )
+            .annotate(latest_accepted_simulated=Coalesce(Subquery(last_accepted_sim), Value(False)))
+            .filter(company=company, environment=company.environment)
+        )
+        sim_filter = Q(is_simulated=True) | Q(latest_accepted_simulated=True)
+        real_base_qs = base_qs.exclude(sim_filter)
+        sim_base_qs = base_qs.filter(sim_filter)
+
+        scope = str(request.query_params.get("scope") or "all").strip().lower()
+        qs = base_qs
+        if scope == "real":
+            qs = qs.exclude(sim_filter)
+        elif scope == "simulated":
+            qs = qs.filter(sim_filter)
+
+        kpis = {
+            "total_count": real_base_qs.count(),
+            "validated_count": real_base_qs.filter(status=SupportDocument.STATUS_VALIDATED).count(),
+            "total_value": str(real_base_qs.filter(status=SupportDocument.STATUS_VALIDATED).aggregate(s=Sum("total_fiscal"))["s"] or 0),
+            "simulated_count": sim_base_qs.count(),
+        }
+        return Response({"kpis": kpis, "results": SupportAdjustmentNoteSerializer(qs[:100], many=True).data})
 
     def post(self, request):
         company, _, _ = resolve_portal_company(request)

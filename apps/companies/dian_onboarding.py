@@ -294,7 +294,7 @@ def evaluate_company_readiness(company: Company) -> dict:
     if not step1_ok:
         missing_requirements.append(f"Faltan datos fiscales de la empresa: {', '.join(missing_fields)}.")
     if not step2_ok:
-        missing_requirements.append("Falta vincular y autorizar la subcuenta en MATIAS.")
+        missing_requirements.append("Falta vincular y autorizar la subcuenta fiscal.")
     if not step3_ok:
         missing_requirements.append("Falta un certificado digital vigente válido para el ambiente.")
     if not step4_ok:
@@ -306,7 +306,7 @@ def evaluate_company_readiness(company: Company) -> dict:
     if not (quota["has_balance"] and quota["available"] > 0):
         missing_requirements.append("La empresa no tiene suscripción activa o cupo documental disponible.")
     if not catalogs_ok:
-        missing_requirements.append("Falta sincronizar los catálogos fiscales MATIAS del ambiente.")
+        missing_requirements.append("Falta sincronizar los catálogos fiscales del ambiente.")
     if not no_blocking_errors:
         missing_requirements.append(f"Existe un bloqueo técnico pendiente: {profile.last_error or profile.onboarding_stage}.")
     if technical_ready and not profile.commercial_production_authorized:
@@ -323,7 +323,7 @@ def evaluate_company_readiness(company: Company) -> dict:
         {
             "key": "matias_link",
             "number": 2,
-            "title": "Vinculación con MATIAS",
+            "title": "Vinculación fiscal",
             "status": "done" if step2_ok else ("current" if step1_ok else "pending"),
             "detail": f"Subcuenta {link.matias_client_uuid[:8]}…" if step2_ok and link else "Subcuenta pendiente",
         },
@@ -350,7 +350,7 @@ def evaluate_company_readiness(company: Company) -> dict:
             "number": 5,
             "title": "Set de pruebas DIAN",
             "status": "done" if step6_ok else ("current" if (step4_ok and (test_running or not test_started)) else "pending"),
-            "detail": "Set en ejecución" if test_running else ("Set iniciado" if step5_ok else "Listo para iniciar en MATIAS"),
+            "detail": "Set en ejecución" if test_running else ("Set iniciado" if step5_ok else "Listo para iniciar"),
         },
         {
             "key": "habilitation_result",
@@ -418,7 +418,7 @@ def sync_dian_status(company: Company, actor=None) -> dict:
     profile = get_or_create_dian_profile(company)
     connection, link = _connection_and_link(company)
     if not connection or not connection.enabled or not link or not link.matias_client_uuid:
-        raise DianOnboardingError("La empresa no tiene conexión o subcuenta MATIAS activa.", code="matias_unlinked", status_code=400)
+        raise DianOnboardingError("La empresa no tiene conexión o subcuenta fiscal activa.", code="matias_unlinked", status_code=400)
 
     token = decrypt_secret(connection.encrypted_access_token)
     q = urlencode({"client_uuid": link.matias_client_uuid})
@@ -492,7 +492,7 @@ def save_dian_software(company: Company, data: dict, actor=None) -> dict:
     profile = get_or_create_dian_profile(company)
     connection, link = _connection_and_link(company)
     if not connection or not connection.enabled or not link or not link.matias_client_uuid:
-        raise DianOnboardingError("La empresa debe tener subcuenta MATIAS activa antes de configurar software.", status_code=400)
+        raise DianOnboardingError("La empresa debe tener subcuenta fiscal activa antes de configurar software.", status_code=400)
 
     identification = str(data.get("identification") or profile.software_identification).strip()
     pin = str(data.get("pin") or "").strip()
@@ -528,7 +528,7 @@ def save_dian_software(company: Company, data: dict, actor=None) -> dict:
         resp = matias_request(connection, f"/software?{q}", method="POST", token=token, payload=body, timeout=20)
 
     if not resp.get("ok"):
-        err = resp.get("error") or (resp.get("data") or {}).get("message") or "No se pudo guardar el software DIAN en MATIAS."
+        err = resp.get("error") or (resp.get("data") or {}).get("message") or "No se pudo guardar el software DIAN en el servicio fiscal."
         profile.last_error = str(err)[:500]
         profile.save(update_fields=["last_error", "updated_at"])
         raise DianOnboardingError(str(err), code="matias_software_error", status_code=422)
@@ -562,7 +562,7 @@ def upload_dian_certificate(company: Company, file_obj, password: str, descripti
     profile = get_or_create_dian_profile(company)
     connection, link = _connection_and_link(company)
     if not connection or not connection.enabled or not link or not link.matias_client_uuid:
-        raise DianOnboardingError("La empresa debe tener subcuenta MATIAS activa para cargar certificado.", status_code=400)
+        raise DianOnboardingError("La empresa debe tener subcuenta fiscal activa para cargar certificado.", status_code=400)
     if not file_obj or not password:
         raise DianOnboardingError("Debes adjuntar el archivo .p12/.pfx y su contraseña.", status_code=400)
 
@@ -600,7 +600,7 @@ def upload_dian_certificate(company: Company, file_obj, password: str, descripti
             resp_data = json.loads(resp.read().decode("utf-8", "ignore") or "{}")
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", "ignore")
-        raise DianOnboardingError(f"Error al cargar certificado en MATIAS (HTTP {exc.code}): {err_body[:250]}", status_code=422)
+        raise DianOnboardingError(f"Error al cargar certificado en el servicio fiscal (HTTP {exc.code}): {err_body[:250]}", status_code=422)
     except Exception as exc:
         raise DianOnboardingError(f"Error de comunicación al cargar certificado: {exc}", status_code=502)
 
@@ -609,7 +609,7 @@ def upload_dian_certificate(company: Company, file_obj, password: str, descripti
         tenant=company.tenant,
         company=company,
         nit_snapshot=company.nit,
-        issuer="MATIAS Upload",
+        issuer="Carga digital",
         is_current=True,
         status=DigitalCertificateRecord.Status.VALID,
         expires_at=timezone.now() + timedelta(days=365),
@@ -638,11 +638,11 @@ def start_dian_habilitation(company: Company, actor=None, *, confirm: bool = Fal
             status_code=409,
         )
     if not readiness["matias_linked"]:
-        raise DianOnboardingError("La empresa no está vinculada en MATIAS.", status_code=400)
+        raise DianOnboardingError("La empresa no tiene vinculación fiscal activa.", status_code=400)
     if not profile.software_id or not profile.testset_id:
-        raise DianOnboardingError("Configura primero el Software ID de MATIAS y el TestSetId de la DIAN.", status_code=400)
+        raise DianOnboardingError("Configura primero el Software ID y el TestSetId de la DIAN.", status_code=400)
     if not str(profile.software_id).isdigit():
-        raise DianOnboardingError("El identificador numérico de software (software_id) en MATIAS es inválido.", status_code=400)
+        raise DianOnboardingError("El identificador numérico de software (software_id) es inválido.", status_code=400)
     if profile.certificate_status == CompanyDianProfile.CERT_EXPIRED or readiness["certificate"]["status"] == CompanyDianProfile.CERT_MISSING:
         raise DianOnboardingError("El certificado digital no existe o está vencido.", status_code=400)
 
@@ -696,7 +696,7 @@ def start_dian_habilitation(company: Company, actor=None, *, confirm: bool = Fal
         profile.last_error = str(err)[:500]
         profile.save(update_fields=["onboarding_stage", "last_test_status", "last_error", "updated_at"])
     else:
-        err = resp.get("error") or data.get("message") or "MATIAS rechazó el inicio del set de pruebas."
+        err = resp.get("error") or data.get("message") or "El servicio fiscal rechazó el inicio del set de pruebas."
         attempt.status = DianHabilitationAttempt.STATUS_FAILED
         attempt.error_message = str(err)[:500]
         attempt.response_summary = data

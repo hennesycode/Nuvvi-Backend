@@ -14,6 +14,10 @@ from apps.support_documents.models import (
     SupportDocumentWithholding,
 )
 from apps.support_documents.services.adjustment_notes import compute_adjustable_balance
+from apps.support_documents.services.emission import (
+    detect_adjustment_note_reference_discrepancy,
+    is_support_record_simulated,
+)
 
 
 class SupportDocumentConfigSerializer(serializers.ModelSerializer):
@@ -94,6 +98,7 @@ class SupportDocumentSerializer(serializers.ModelSerializer):
     supplier_dni = serializers.CharField(source="supplier.contact.dni", read_only=True)
     supplier_residence = serializers.CharField(source="supplier.tax_residence", read_only=True)
     adjustable_balance = serializers.SerializerMethodField()
+    is_simulated = serializers.SerializerMethodField()
 
     class Meta:
         model = SupportDocument
@@ -147,6 +152,9 @@ class SupportDocumentSerializer(serializers.ModelSerializer):
             return "0.00"
         return f"{compute_adjustable_balance(obj):.2f}"
 
+    def get_is_simulated(self, obj: SupportDocument) -> bool:
+        return is_support_record_simulated(obj)
+
 
 class SupportDocumentOperationSerializer(serializers.ModelSerializer):
     supplier_name = serializers.CharField(source="supplier.contact.company_name", read_only=True)
@@ -196,8 +204,11 @@ class SupportAdjustmentNoteLineSerializer(serializers.ModelSerializer):
 class SupportAdjustmentNoteSerializer(serializers.ModelSerializer):
     lines = SupportAdjustmentNoteLineSerializer(many=True, read_only=True)
     source_fiscal_number = serializers.CharField(source="source_document.fiscal_number", read_only=True)
+    source_internal_reference = serializers.CharField(source="source_document.internal_reference", read_only=True)
     source_cuds = serializers.CharField(source="source_document.cuds", read_only=True)
     supplier_name = serializers.CharField(source="source_document.supplier.contact.company_name", read_only=True)
+    is_simulated = serializers.SerializerMethodField()
+    historical_discrepancy = serializers.SerializerMethodField()
 
     class Meta:
         model = SupportAdjustmentNote
@@ -206,6 +217,7 @@ class SupportAdjustmentNoteSerializer(serializers.ModelSerializer):
             "environment",
             "source_document_id",
             "source_fiscal_number",
+            "source_internal_reference",
             "source_cuds",
             "supplier_name",
             "source_snapshot",
@@ -218,6 +230,7 @@ class SupportAdjustmentNoteSerializer(serializers.ModelSerializer):
             "document_number",
             "fiscal_number",
             "is_simulated",
+            "historical_discrepancy",
             "document_uuid",
             "remote_uuid",
             "cuds",
@@ -231,3 +244,9 @@ class SupportAdjustmentNoteSerializer(serializers.ModelSerializer):
             "created_at",
             "lines",
         ]
+
+    def get_is_simulated(self, obj: SupportAdjustmentNote) -> bool:
+        return is_support_record_simulated(obj)
+
+    def get_historical_discrepancy(self, obj: SupportAdjustmentNote):
+        return detect_adjustment_note_reference_discrepancy(obj)

@@ -986,5 +986,125 @@ class SubscriptionElectronicInvoicingTests(TestCase):
         breakdown = res.data["subscription"]["quota"]["breakdown"]
         self.assertEqual(breakdown["ds_nas_total"], 2)
         self.assertEqual(breakdown["nuvvi_validated_total"], 2)
+        self.assertEqual(breakdown["location_total_count"], 2)
+        self.assertEqual(sum(row["count"] for row in breakdown["by_location"]), 2)
         self.assertEqual(breakdown["simulated_excluded_total"], 2)
         self.assertTrue(breakdown["reconciled"])
+
+    def test_consumption_breakdown_by_location_matches_14_of_14_all_categories_and_tenant_isolation(self):
+        import uuid
+        from datetime import date
+        from apps.companies.models import Company
+        from apps.contacts.models import CommercialContact
+        from apps.inventory.models import StorageLocation, Warehouse
+        from apps.invoicing.models import ElectronicNote, SalesInvoice
+        from apps.pos.models import PosEstablishment, PosRegister, PosReturn, PosSale, PosShift
+        from apps.subscriptions.matias_quota_service import get_subscription_consumption_breakdown
+        from apps.suppliers.models import SupplierProfile
+        from apps.support_documents.models import (
+            SupportAdjustmentNote,
+            SupportAdjustmentNoteEmissionAttempt,
+            SupportDocument,
+            SupportDocumentEmissionAttempt,
+        )
+
+        owner = User.objects.create_user(email="bd14@example.com", password="StrongPassword123!", admin_role=User.ROLE_COMPANY)
+        tenant = Tenant.objects.create(name="Tenant BD14", status=Tenant.Status.ACTIVE)
+        other_tenant = Tenant.objects.create(name="Other BD14", status=Tenant.Status.ACTIVE)
+        company = Company.objects.create(tenant=tenant, owner_user=owner, environment="sandbox", legal_name="QA BD14 SAS", nit="900141414", email="bd14@example.com")
+        other_company = Company.objects.create(tenant=other_tenant, owner_user=owner, environment="sandbox", legal_name="OTRA BD14 SAS", nit="900999999", email="otra@example.com")
+        now = timezone.now()
+        sub = Subscription.objects.create(
+            tenant=tenant, plan=self.plan, status=Subscription.Status.ACTIVE,
+            billing_cycle=Subscription.BillingCycle.MONTHLY,
+            current_period_start=now - timedelta(days=5), current_period_end=now + timedelta(days=25),
+            price_snapshot=Decimal("50000.00"), matias_assigned_documents=50, matias_consumed_documents=14,
+        )
+
+        wh = Warehouse.objects.create(company=company, name="Principal", code="WH1")
+        loc = StorageLocation.objects.create(company=company, warehouse=wh, name="Principal", code="LOC1")
+        est = PosEstablishment.objects.create(company=company, name="Sede Norte", code="EST1", warehouse=wh, default_location=loc)
+        reg = PosRegister.objects.create(company=company, establishment=est, location=loc, name="Caja 1", terminal_number="001")
+        shift = PosShift.objects.create(company=company, register=reg, cashier=owner)
+
+        # 3 FEV validados
+        fev_objs = [
+            SalesInvoice.objects.create(
+                company=company, location=loc, environment="sandbox", status=SalesInvoice.STATUS_VALIDATED,
+                customer_name="Cliente", customer_dni="222222222222", total=Decimal("10000.00"), created_by=owner,
+            )
+            for _ in range(3)
+        ]
+        # Otra empresa (otro tenant) NO debe contaminar el conteo
+        SalesInvoice.objects.create(
+            company=other_company, environment="sandbox", status=SalesInvoice.STATUS_VALIDATED,
+            customer_name="Otro", customer_dni="222222222222", total=Decimal("99000.00"), created_by=owner,
+        )
+
+        # 3 Notas electrónicas validadas (2 con location, 1 heredada por source_invoice)
+        en_objs = []
+        for idx in range(3):
+            en_objs.append(
+                ElectronicNote.objects.create(
+                    company=company, environment="sandbox", note_type=ElectronicNote.TYPE_CREDIT,
+                    source_invoice=fev_objs[idx], source_invoice_number=f"FEV{idx+1}", source_invoice_cufe=f"c{idx}",
+                    source_invoice_date=date.today(), location=loc if idx < 2 else None,
+                    correction_code="1", correction_name="Dev", customer_name="Cliente", customer_dni="222222222222",
+                    total=Decimal("2000.00"), status=ElectronicNote.STATUS_VALIDATED, created_by=owner,
+                )
+            )
+
+        # 3 POS equivalentes aceptados
+        pos_sales = [
+            PosSale.objects.create(
+                company=company, environment="sandbox", establishment=est, register=reg, shift=shift, cashier=owner,
+                document_mode="pos_equivalent", fiscal_status=PosSale.FISCAL_ACCEPTED, total=Decimal("5000.00"),
+            )
+            for _ in range(3)
+        ]
+
+        # 2 Devoluciones POS independientes + 1 ligada a ElectronicNote (esta última NO debe duplicarse)
+        for idx in range(2):
+            PosReturn.objects.create(
+                company=company, environment="sandbox", original_sale=pos_sales[idx], establishment=est, register=reg,
+                shift=shift, cashier=owner, fiscal_status=PosSale.FISCAL_ACCEPTED, total=Decimal("1000.00"),
+                idempotency_key=uuid.uuid4(),
+            )
+        PosReturn.objects.create(
+            company=company, environment="sandbox", original_sale=pos_sales[2], establishment=est, register=reg,
+            shift=shift, cashier=owner, electronic_note=en_objs[0], fiscal_status=PosSale.FISCAL_ACCEPTED,
+            total=Decimal("1000.00"), idempotency_key=uuid.uuid4(),
+        )
+
+        # 2 DS reales + 1 DS simulado + 1 NAS real + 1 NAS simulada
+        contact = CommercialContact.objects.create(tenant=tenant, contact_type=CommercialContact.TYPE_SUPPLIER, identity_document_id="7", company_name="Prov", dni="1234567")
+        sup = SupplierProfile.objects.create(company=company, environment="sandbox", contact=contact)
+        ds_real_list = []
+        for idx in range(2):
+            d = SupportDocument.objects.create(company=company, environment="sandbox", supplier=sup, operation_date=date.today(), status=SupportDocument.STATUS_VALIDATED, total_fiscal=Decimal("18000.00"), is_simulated=False)
+            SupportDocumentEmissionAttempt.objects.create(document=d, attempt_number=1, status="accepted", simulated=False)
+            ds_real_list.append(d)
+        ds_sim = SupportDocument.objects.create(company=company, environment="sandbox", supplier=sup, operation_date=date.today(), status=SupportDocument.STATUS_VALIDATED, total_fiscal=Decimal("5000.00"), is_simulated=True)
+        SupportDocumentEmissionAttempt.objects.create(document=ds_sim, attempt_number=1, status="accepted", simulated=True)
+
+        na_real = SupportAdjustmentNote.objects.create(company=company, environment="sandbox", source_document=ds_real_list[0], discrepancy_description="Real", status=SupportDocument.STATUS_VALIDATED, total_fiscal=Decimal("18000.00"), is_simulated=False)
+        SupportAdjustmentNoteEmissionAttempt.objects.create(note=na_real, attempt_number=1, status="accepted", simulated=False)
+        na_sim = SupportAdjustmentNote.objects.create(company=company, environment="sandbox", source_document=ds_real_list[0], discrepancy_description="Sim", status=SupportDocument.STATUS_VALIDATED, total_fiscal=Decimal("5000.00"), is_simulated=True)
+        SupportAdjustmentNoteEmissionAttempt.objects.create(note=na_sim, attempt_number=1, status="accepted", simulated=True)
+
+        bd = get_subscription_consumption_breakdown(sub)
+        self.assertEqual(bd["nuvvi_validated_total"], 14)
+        self.assertEqual(bd["location_total_count"], 14)
+        self.assertEqual(sum(r["count"] for r in bd["by_location"]), 14)
+        self.assertEqual(bd["simulated_excluded_total"], 2)
+        self.assertTrue(bd["reconciled"])
+        by_loc = {r["location"]: r for r in bd["by_location"]}
+        self.assertEqual(by_loc["Principal"]["count"], 6)
+        self.assertEqual(by_loc["Principal"]["details"]["fev"], 3)
+        self.assertEqual(by_loc["Principal"]["details"]["electronic_notes"], 3)
+        self.assertEqual(by_loc["POS Sede Norte · Caja 1"]["count"], 5)
+        self.assertEqual(by_loc["POS Sede Norte · Caja 1"]["details"]["pos_sales"], 3)
+        self.assertEqual(by_loc["POS Sede Norte · Caja 1"]["details"]["pos_returns"], 2)
+        self.assertEqual(by_loc["Compras (Documento soporte y notas de ajuste)"]["count"], 3)
+        self.assertEqual(by_loc["Compras (Documento soporte y notas de ajuste)"]["details"]["support_documents"], 2)
+        self.assertEqual(by_loc["Compras (Documento soporte y notas de ajuste)"]["details"]["adjustment_notes"], 1)

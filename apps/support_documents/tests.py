@@ -1172,3 +1172,142 @@ class SupportDocumentsModuleTestCase(TestCase):
         self.assertEqual(ctx_proc.exception.code, "ds_already_processed")
         self.assertEqual(ctx_proc.exception.status_code, 409)
         mock_call.assert_not_called()
+
+    def test_nads1_historical_billing_reference_mismatch_preserved_and_unique_keys_enforced(self):
+        import base64
+        import io
+        import json
+        from django.core.management import call_command
+        from django.db import IntegrityError, transaction
+        from apps.companies.dian_onboarding import evaluate_company_readiness
+        from apps.support_documents.models import SupportAdjustmentNoteEmissionAttempt, SupportDocumentEmissionAttempt
+        from apps.support_documents.serializers import SupportAdjustmentNoteSerializer
+        from apps.support_documents.services.emission import build_real_cuds_key, build_real_folio_key
+
+        sup = self._create_supplier(dni="70707070", residence="resident")
+        ds1 = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-20",
+                "lines": [{"description": "Servicio 19k real", "quantity": 1, "unit_price": 19000}],
+            },
+        )
+        ds1.status = SupportDocument.STATUS_VALIDATED
+        ds1.prefix = "DS"
+        ds1.document_number = "1"
+        ds1.fiscal_number = "DS1"
+        ds1.cuds = "cuds-real-ds1-19k"
+        ds1.real_folio_key = build_real_folio_key(self.company.id, "sandbox", "DS1")
+        ds1.real_cuds_key = build_real_cuds_key(self.company.id, "sandbox", ds1.cuds)
+        ds1.save()
+        SupportDocumentEmissionAttempt.objects.create(
+            document=ds1,
+            attempt_number=1,
+            status="accepted",
+            simulated=False,
+            response_payload={
+                "XmlDocumentKey": ds1.cuds,
+                "document_number": "DS1",
+                "response": {"IsValid": "true", "StatusCode": "00", "StatusMessage": "Autorizado DS1"},
+            },
+        )
+
+        # 1) Restricción única real compatible con MySQL 8.4 bloquea duplicados incluso fuera del servicio
+        ds_dup = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-20",
+                "lines": [{"description": "Intento dup DB", "quantity": 1, "unit_price": 5000}],
+            },
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                ds_dup.real_folio_key = build_real_folio_key(self.company.id, "sandbox", "DS1")
+                ds_dup.save(update_fields=["real_folio_key"])
+
+        # 2) Nota histórica NADS1 con XML inmutable que referencia ID=DS2 pero UUID/CUDS=DS1 real
+        nads1 = SupportAdjustmentNote.objects.create(
+            company=self.company,
+            environment="sandbox",
+            source_document=ds1,
+            source_snapshot={"fiscal_number": "DS2", "cuds": ds1.cuds},
+            correction_type=SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION,
+            discrepancy_response_id="11",
+            discrepancy_description="Nota histórica NADS1",
+            prefix="NADS",
+            document_number="1",
+            fiscal_number="NADS1",
+            cuds="cuds-nads1-historic",
+            subtotal_amount=Decimal("19000.00"),
+            total_fiscal=Decimal("19000.00"),
+            status=SupportDocument.STATUS_VALIDATED,
+        )
+        xml_nads1 = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<CreditNote xmlns="urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2" '
+            b'xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" '
+            b'xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">'
+            b"<cbc:ID>NADS1</cbc:ID>"
+            b"<cac:BillingReference><cac:InvoiceDocumentReference>"
+            b"<cbc:ID>DS2</cbc:ID><cbc:UUID>cuds-real-ds1-19k</cbc:UUID>"
+            b"</cac:InvoiceDocumentReference></cac:BillingReference></CreditNote>"
+        )
+        SupportAdjustmentNoteEmissionAttempt.objects.create(
+            note=nads1,
+            attempt_number=1,
+            status="accepted",
+            simulated=False,
+            response_payload={
+                "XmlDocumentKey": nads1.cuds,
+                "XmlBase64Bytes": base64.b64encode(xml_nads1).decode("ascii"),
+                "response": {"IsValid": "true", "StatusCode": "00", "StatusMessage": "Autorizado NADS1"},
+            },
+        )
+
+        # Serializer detecta y expone la discrepancia histórica sin alterar el snapshot
+        ser = SupportAdjustmentNoteSerializer(nads1).data
+        self.assertIsNotNone(ser["historical_discrepancy"])
+        self.assertEqual(ser["historical_discrepancy"]["code"], "billing_reference_id_mismatch")
+        self.assertEqual(ser["historical_discrepancy"]["xml_reference_id"], "DS2")
+        self.assertEqual(ser["historical_discrepancy"]["source_fiscal_number"], "DS1")
+        self.assertEqual(ser["source_snapshot"]["fiscal_number"], "DS2")
+
+        # Comando reconcile_ds_fiscal_numbers detecta discrepancia y NO sobrescribe source_snapshot ni en --apply
+        out = io.StringIO()
+        call_command("reconcile_ds_fiscal_numbers", "--company-id", str(self.company.id), "--environment", "sandbox", stdout=out)
+        rep = json.loads(out.getvalue())
+        self.assertEqual(rep["summary"]["historical_discrepancies"], 1)
+        self.assertEqual(rep["discrepancies"][0]["code"], "billing_reference_id_mismatch")
+        self.assertEqual(rep["discrepancies"][0]["snapshot_preserved"], "DS2")
+        nads1.refresh_from_db()
+        self.assertEqual(nads1.source_snapshot["fiscal_number"], "DS2")
+
+        # 3) Filtros scope=real/simulated y KPIs separados en endpoints DS/NAS
+        ds_sim = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-20",
+                "lines": [{"description": "Simulado QA", "quantity": 1, "unit_price": 99000}],
+            },
+        )
+        emit_support_document(ds_sim, user=self.user, simulate=True)
+        res_all = self.client.get(f"/api/support-documents/documents/?company_id={self.company.id}")
+        self.assertEqual(res_all.status_code, 200)
+        self.assertEqual(res_all.data["kpis"]["total_count"], 2)  # ds1 + ds_dup (excluye ds_sim)
+        self.assertEqual(res_all.data["kpis"]["simulated_count"], 1)
+        res_sim = self.client.get(f"/api/support-documents/documents/?company_id={self.company.id}&scope=simulated")
+        self.assertEqual(len(res_sim.data["results"]), 1)
+        self.assertTrue(res_sim.data["results"][0]["is_simulated"])
+        res_real = self.client.get(f"/api/support-documents/documents/?company_id={self.company.id}&scope=real")
+        self.assertTrue(all(not r["is_simulated"] for r in res_real.data["results"]))
+
+        # 4) Marca blanca en Configuración → Habilitación DIAN (sin mencionar MATIAS al cliente)
+        readiness = evaluate_company_readiness(self.company)
+        for step in readiness["steps"]:
+            self.assertNotIn("matias", step["title"].lower())
+            self.assertNotIn("matias", step["detail"].lower())
+        for msg in readiness["missing_requirements"]:
+            self.assertNotIn("matias", msg.lower())

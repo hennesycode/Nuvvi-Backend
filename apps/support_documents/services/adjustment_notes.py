@@ -506,6 +506,8 @@ def reconcile_adjustment_note(note: SupportAdjustmentNote) -> SupportAdjustmentN
                         "prefix",
                         "document_number",
                         "fiscal_number",
+                        "real_folio_key",
+                        "real_cuds_key",
                         "last_error",
                         "updated_at",
                     ]
