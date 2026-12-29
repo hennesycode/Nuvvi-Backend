@@ -685,3 +685,98 @@ class SupportDocumentsModuleTestCase(TestCase):
         balance.refresh_from_db()
         self.assertEqual(balance.consumed_documents, 1)
         self.assertEqual(balance.committed_documents, 0)
+
+    def test_is_dian_accepted_is_strict_and_rejects_catalog_code_bundle(self):
+        from apps.support_documents.services.emission import _is_dian_accepted
+
+        # StatusCode vacío o 90 sin ALREADY_AUTHORIZED_RECOVERED NO se acepta
+        ok_empty, _, _ = _is_dian_accepted(
+            {"XmlDocumentKey": "cuds-1", "response": {"IsValid": "true", "StatusCode": ""}}
+        )
+        self.assertFalse(ok_empty)
+        ok_90_bare, _, _ = _is_dian_accepted(
+            {"XmlDocumentKey": "cuds-1", "response": {"IsValid": "true", "StatusCode": "90"}}
+        )
+        self.assertFalse(ok_90_bare)
+        ok_90_other, _, _ = _is_dian_accepted(
+            {
+                "XmlDocumentKey": "cuds-1",
+                "warnings": [{"code": "ALREADY_AUTHORIZED_OTHER_CONTENT"}],
+                "response": {"IsValid": "true", "StatusCode": "90"},
+            }
+        )
+        self.assertFalse(ok_90_other)
+        # StatusCode 90 únicamente válido con ALREADY_AUTHORIZED_RECOVERED + CUDS
+        ok_90_rec, code_rec, _ = _is_dian_accepted(
+            {
+                "XmlDocumentKey": "cuds-rec",
+                "warnings": [{"code": "ALREADY_AUTHORIZED_RECOVERED"}],
+                "response": {"IsValid": "true", "StatusCode": "90"},
+            }
+        )
+        self.assertTrue(ok_90_rec)
+        self.assertEqual(code_rec, "90")
+
+        # Reproducción del paquete real de rechazo Sandbox reportado en Bloque 2A
+        ok_rej, code_rej, msg_rej = _is_dian_accepted(
+            {
+                "uuid": "remote-ds-sandbox-err",
+                "response": {
+                    "IsValid": "false",
+                    "StatusCode": "99",
+                    "ErrorMessage": {
+                        "string": [
+                            "Regla: FAD15, Rechazo: COP",
+                            "Regla: FAJ43, Rechazo: 31",
+                            "Regla: FAJ26, Rechazo: R-99-PN",
+                            "Regla: FAJ19, Rechazo: CO",
+                            "Regla: FAK20, Rechazo: 13",
+                            "Regla: FAK26, Rechazo: R-99-PN",
+                            "Regla: FAK19, Rechazo: CO",
+                            "Regla: FAV04, Rechazo: ZZ",
+                            "Regla: DSAK25, Rechazo: 50001/50",
+                            "Regla: FAN03, Rechazo: 10",
+                        ]
+                    },
+                },
+            }
+        )
+        self.assertFalse(ok_rej)
+        self.assertEqual(code_rej, "99")
+        for marker in ("FAD15", "FAJ43", "DSAK25", "FAN03"):
+            self.assertIn(marker, msg_rej)
+
+    def test_ds_payload_normalizes_mobile_integer_description_code_and_fau02_base(self):
+        from apps.support_documents.models import SupportDocumentTax
+        from apps.support_documents.services.payloads import build_ds_customer_payload, build_support_document_payload
+
+        sup = self._create_supplier(dni="70707070", residence="resident")
+        sup.contact.mobile = "+57 310 555 1234"
+        sup.contact.save(update_fields=["mobile"])
+        cust = build_ds_customer_payload(sup)
+        self.assertEqual(cust["mobile"], "3105551234")
+        self.assertEqual(cust["country_id"], "45")
+        self.assertIsInstance(cust["tax_level_id"], int)
+
+        doc = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-29",
+                "lines": [{"description": "Servicio mixto", "quantity": 1, "unit_price": 10000, "tax_percent": 19}],
+            },
+        )
+        # Simular segundo impuesto sobre la misma línea para confirmar que tax_exclusive_amount no se duplica
+        line = doc.lines.first()
+        SupportDocumentTax.objects.create(
+            document=doc,
+            line=line,
+            tax_id="4",
+            percent=Decimal("8.00"),
+            taxable_amount=Decimal("10000.00"),
+            tax_amount=Decimal("800.00"),
+        )
+        payload = build_support_document_payload(doc, resolution_number="18760000001")
+        self.assertEqual(payload["currency_id"], 272)
+        self.assertEqual(payload["lines"][0]["invoice_period"]["description_code"], 1)
+        self.assertEqual(payload["legal_monetary_totals"]["tax_exclusive_amount"], "10000.00")

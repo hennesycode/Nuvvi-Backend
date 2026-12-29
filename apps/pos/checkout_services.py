@@ -450,6 +450,7 @@ def build_pos_document_payload(sale: PosSale, *, pos_config: PosConfig) -> dict[
         "uuid": str(sale.document_uuid),
         "type_document_id": 20,
         "operation_type_id": 1,
+        "currency_id": 272,  # COP raíz obligatorio (regla DIAN FAD15a)
         "graphic_representation": 0,
         "send_email": 0,
         "payments": payments,

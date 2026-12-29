@@ -35,13 +35,20 @@ def _is_dian_accepted(data: dict[str, Any]) -> tuple[bool, str, str]:
     extracted = extract_matias_shipping_record(data)
     resp = extracted.get("fiscal") or (data.get("response") if isinstance(data.get("response"), dict) else data)
     is_valid = resp.get("IsValid")
-    status_code = str(resp.get("StatusCode") or "")
+    status_code = str(resp.get("StatusCode") or "").strip()
     xml_key = str(extracted.get("cufe") or data.get("XmlDocumentKey") or "").strip()
+    warning_codes = set(extracted.get("warning_codes") or [])
     err_msg = extract_matias_error_message(extracted, default="")
-    # HTTP 200 no equivale a aceptación: exigir IsValid, StatusCode y XmlDocumentKey (CUDS).
+    # HTTP 200 no equivale a aceptación: exigir IsValid=true, StatusCode=00
+    # (o 90 únicamente con ALREADY_AUTHORIZED_RECOVERED) y XmlDocumentKey (CUDS).
+    if "ALREADY_AUTHORIZED_OTHER_CONTENT" in warning_codes:
+        return False, status_code or "ALREADY_AUTHORIZED_OTHER_CONTENT", err_msg
+    valid_code = status_code == "00" or (
+        status_code == "90" and "ALREADY_AUTHORIZED_RECOVERED" in warning_codes
+    )
     accepted = (
         (str(is_valid).strip().lower() == "true" or is_valid is True)
-        and status_code in {"00", "90", ""}
+        and valid_code
         and bool(xml_key)
     )
     return accepted, status_code, err_msg
@@ -266,9 +273,13 @@ def emit_support_document(
         with transaction.atomic():
             d = SupportDocument.objects.select_for_update().get(pk=locked.pk)
             is_uncertain = exc.status_code in {0, 409, 500, 502, 503, 504}
+            exc_extracted = extract_matias_shipping_record(exc.payload) if isinstance(exc.payload, dict) else {}
+            exc_uuid = str(exc_extracted.get("shipping_history_uuid") or (exc.payload.get("uuid") if isinstance(exc.payload, dict) else "") or "")
+            if exc_uuid and not d.remote_uuid:
+                d.remote_uuid = exc_uuid
             d.status = SupportDocument.STATUS_VERIFYING if is_uncertain else SupportDocument.STATUS_REJECTED
             d.last_error = exc.message
-            d.save(update_fields=["status", "last_error", "updated_at"])
+            d.save(update_fields=["remote_uuid", "status", "last_error", "updated_at"])
             attempt.http_status = exc.status_code or None
             attempt.status = "uncertain" if is_uncertain else "rejected"
             attempt.error_code = exc.error_code or f"HTTP_{exc.status_code}"
@@ -316,7 +327,7 @@ def reconcile_support_document(doc: SupportDocument) -> SupportDocument:
             locked.remote_uuid = extracted["shipping_history_uuid"] or locked.remote_uuid
             locked.cuds = extracted["cufe"] or locked.cuds
             if extracted["fiscal_number"] and not locked.fiscal_number:
-                locked.fiscal_number = extracted["fiscal_number"]
+                assign_unique_ds_number(SupportDocument, locked, data, "DS")
             locked.issue_date = locked.issue_date or timezone.now()
             locked.last_error = ""
             locked.save(update_fields=["status", "remote_uuid", "cuds", "fiscal_number", "issue_date", "last_error", "updated_at"])

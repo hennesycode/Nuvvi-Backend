@@ -554,6 +554,7 @@ class PosCheckoutAndFiscalTests(TestCase):
 
         cfg = self.company.pos_configs.first()
         payload_untaxed = build_pos_document_payload(sale, pos_config=cfg)
+        self.assertEqual(payload_untaxed["currency_id"], 272)
         self.assertEqual(payload_untaxed["legal_monetary_totals"]["line_extension_amount"], "20000.00")
         self.assertEqual(payload_untaxed["legal_monetary_totals"]["tax_exclusive_amount"], "0.00")
         self.assertEqual(payload_untaxed["legal_monetary_totals"]["tax_inclusive_amount"], "20000.00")

@@ -374,12 +374,18 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
     except RadianIntegrationError as exc:
         with transaction.atomic():
             n = SupportAdjustmentNote.objects.select_for_update().get(pk=locked.pk)
+            exc_extracted = extract_matias_shipping_record(exc.payload) if isinstance(exc.payload, dict) else {}
+            exc_uuid = str(exc_extracted.get("shipping_history_uuid") or (exc.payload.get("uuid") if isinstance(exc.payload, dict) else "") or "")
+            if exc_uuid and not n.remote_uuid:
+                n.remote_uuid = exc_uuid
             n.status = SupportDocument.STATUS_VERIFYING if exc.status_code in {0, 409, 500, 502, 503, 504} else SupportDocument.STATUS_REJECTED
             n.last_error = exc.message
-            n.save(update_fields=["status", "last_error", "updated_at"])
+            n.save(update_fields=["remote_uuid", "status", "last_error", "updated_at"])
             attempt.http_status = exc.status_code or None
             attempt.status = "uncertain" if n.status == SupportDocument.STATUS_VERIFYING else "rejected"
+            attempt.error_code = exc.error_code or f"HTTP_{exc.status_code}"
             attempt.error_message = exc.message
+            attempt.response_payload = exc.payload
             attempt.save()
         raise AdjustmentNoteError(exc.message, code=exc.error_code or "na_matias_error", status_code=exc.status_code or 503) from exc
 
@@ -419,7 +425,9 @@ def reconcile_adjustment_note(note: SupportAdjustmentNote) -> SupportAdjustmentN
             n.remote_uuid = extracted["shipping_history_uuid"] or n.remote_uuid
             n.cuds = extracted["cufe"] or n.cuds
             if extracted["fiscal_number"] and not n.fiscal_number:
-                n.fiscal_number = extracted["fiscal_number"]
+                from apps.support_documents.services.emission import assign_unique_ds_number
+
+                assign_unique_ds_number(SupportAdjustmentNote, n, data, "NAS")
             n.last_error = ""
             n.save(update_fields=["status", "remote_uuid", "cuds", "fiscal_number", "last_error", "updated_at"])
             if n.correction_type in {

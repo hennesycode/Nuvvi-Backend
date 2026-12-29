@@ -8,6 +8,20 @@ from apps.suppliers.models import SupplierProfile
 from apps.support_documents.models import SupportAdjustmentNote, SupportDocument
 
 
+def _clean_ds_mobile(raw_mobile: Any) -> str:
+    digits = "".join(ch for ch in str(raw_mobile or "") if ch.isdigit())
+    if digits.startswith("57") and len(digits) == 12:
+        digits = digits[2:]
+    return digits if 7 <= len(digits) <= 15 else ""
+
+
+def _parse_int_or_default(value: Any, default: int) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
 def build_ds_customer_payload(supplier: SupplierProfile) -> dict[str, Any]:
     """Construye el bloque customer de MATIAS diferenciando residente vs no residente (DSAJ17b)."""
     c = supplier.contact
@@ -23,19 +37,21 @@ def build_ds_customer_payload(supplier: SupplierProfile) -> dict[str, Any]:
             "email": c.email,
         }
 
-    payload = {
+    payload: dict[str, Any] = {
         "country_id": str(c.country_id or "45"),
         "identity_document_id": str(c.identity_document_id or "3"),
-        "type_organization_id": int(c.type_organization_id or 2),
-        "tax_regime_id": int(c.tax_regime_id) if str(c.tax_regime_id).isdigit() else 2,
-        "tax_level_id": int(c.tax_level_id) if str(c.tax_level_id).isdigit() else 5,
+        "type_organization_id": _parse_int_or_default(c.type_organization_id, 2),
+        "tax_regime_id": _parse_int_or_default(c.tax_regime_id, 2),
+        "tax_level_id": _parse_int_or_default(c.tax_level_id, 5),
         "company_name": c.company_name,
         "dni": str(c.dni),
-        "mobile": str(c.mobile or ""),
         "email": c.email,
         "address": c.address or "Sin dirección",
         "postal_code": str(c.postal_code or "000000"),
     }
+    clean_mobile = _clean_ds_mobile(c.mobile)
+    if clean_mobile:
+        payload["mobile"] = clean_mobile
     if c.city_id:
         payload["city_id"] = str(c.city_id)
     return payload
@@ -64,7 +80,6 @@ def build_support_document_payload(
             key = (str(t.tax_id), f"{t.percent:.2f}")
             tax_groups[key]["tax_amount"] += t.tax_amount
             tax_groups[key]["taxable_amount"] += t.taxable_amount
-            taxable_total += t.taxable_amount
             line_taxes.append(
                 {
                     "tax_id": str(t.tax_id),
@@ -73,6 +88,9 @@ def build_support_document_payload(
                     "percent": float(t.percent),
                 }
             )
+        if line_taxes:
+            # FAU02: cada línea con impuestos cuenta su base gravable una sola vez.
+            taxable_total += line.line_extension_amount
 
         line_rets = []
         for r in line.withholdings.all():
@@ -104,7 +122,7 @@ def build_support_document_payload(
             "base_quantity": f"{line.quantity:.2f}",
             "invoice_period": {
                 "start_date": line.operation_date.isoformat(),
-                "description_code": str(line.description_code or "1"),
+                "description_code": _parse_int_or_default(line.description_code, 1),
             },
         }
         if line_taxes:
@@ -205,7 +223,7 @@ def build_adjustment_note_payload(
             "base_quantity": f"{line.quantity:.2f}",
             "invoice_period": {
                 "start_date": line.operation_date.isoformat(),
-                "description_code": "1",
+                "description_code": 1,
             },
         }
         line_tax_amt = Decimal(str(getattr(line, "tax_amount", 0) or 0))
