@@ -8,7 +8,8 @@ from typing import Any
 from django.db import transaction
 from django.utils import timezone
 
-from apps.invoicing.emission import emission_enabled_for
+from apps.dian.fiscal_engine import extract_matias_error_message, extract_matias_shipping_record
+from apps.invoicing.emission import _response_confirms_not_found, emission_enabled_for
 from apps.radian.services.matias_client import RadianIntegrationError, call_matias_radian
 from apps.suppliers.models import SupplierProfile
 from apps.support_documents.models import (
@@ -19,16 +20,17 @@ from apps.support_documents.models import (
 )
 
 from .calculations import q2
-from .configuration import get_or_create_ds_config
+from .configuration import NA_TYPE_DOCUMENT_ID, get_or_create_ds_config, resolve_active_ds_resolution
 from .emission import _is_dian_accepted
 from .payloads import build_adjustment_note_payload
 
 
 class AdjustmentNoteError(Exception):
-    def __init__(self, message: str, *, code: str = "na_error", status_code: int = 400):
+    def __init__(self, message: str, *, code: str = "na_error", status_code: int = 400, config_url: str = ""):
         super().__init__(message)
         self.code = code
         self.status_code = status_code
+        self.config_url = config_url
 
 
 def compute_adjustable_balance(source_doc: SupportDocument) -> Decimal:
@@ -162,9 +164,102 @@ def create_adjustment_note_draft(
     return note
 
 
+def update_adjustment_note_draft(note: SupportAdjustmentNote, *, data: dict[str, Any]) -> SupportAdjustmentNote:
+    """Permite corregir una Nota de Ajuste en borrador o rechazada sin clonarla ni perder su UUID."""
+    if note.status not in {SupportDocument.STATUS_DRAFT, SupportDocument.STATUS_REJECTED}:
+        raise AdjustmentNoteError(
+            "Solo se pueden editar Notas de Ajuste en borrador o rechazadas.",
+            code="na_immutable",
+            status_code=409,
+        )
+    source_doc = note.source_document
+    available = compute_adjustable_balance(source_doc)
+    correction_type = str(data.get("correction_type") or note.correction_type)
+    discrepancy_id = str(data.get("discrepancy_response_id") or note.discrepancy_response_id or "11")
+    discrepancy_desc = str(data.get("discrepancy_description") or note.discrepancy_description or "").strip()
+    if not discrepancy_desc:
+        raise AdjustmentNoteError("El motivo de la Nota de Ajuste es obligatorio.", code="description_required", status_code=400)
+
+    lines_in = data.get("lines")
+    with transaction.atomic():
+        locked = SupportAdjustmentNote.objects.select_for_update().get(pk=note.pk)
+        if lines_in:
+            subtotal = Decimal("0.00")
+            tax_total = Decimal("0.00")
+            ret_total = Decimal("0.00")
+            prepared = []
+            for l in lines_in:
+                qty = Decimal(str(l.get("quantity") or "1"))
+                price = Decimal(str(l.get("unit_price") or "0"))
+                ext = q2(qty * price)
+                if l.get("tax_amount") is not None:
+                    t_amt = q2(l.get("tax_amount") or "0")
+                elif l.get("tax_percent") is not None:
+                    t_amt = q2(ext * Decimal(str(l.get("tax_percent") or "0")) / Decimal("100"))
+                else:
+                    t_amt = Decimal("0.00")
+                r_amt = q2(l.get("retention_amount") or "0")
+                subtotal += ext
+                tax_total += t_amt
+                ret_total += r_amt
+                prepared.append(
+                    {
+                        "source_line_id": l.get("source_line_id") or None,
+                        "code": str(l.get("code") or "NA-ITEM"),
+                        "description": str(l.get("description") or "").strip(),
+                        "quantity": qty,
+                        "unit_price": price,
+                        "line_extension_amount": ext,
+                        "tax_amount": t_amt,
+                        "retention_amount": r_amt,
+                        "operation_date": l.get("operation_date") or source_doc.operation_date,
+                    }
+                )
+            total_fiscal = q2(subtotal + tax_total)
+            if total_fiscal > available:
+                raise AdjustmentNoteError(
+                    f"El valor de la Nota de Ajuste ($ {total_fiscal:,.2f}) supera el saldo ajustable ($ {available:,.2f}).",
+                    code="adjustment_exceeds_balance",
+                    status_code=400,
+                )
+            locked.subtotal_amount = q2(subtotal)
+            locked.tax_total = q2(tax_total)
+            locked.retention_total = q2(ret_total)
+            locked.total_fiscal = total_fiscal
+            locked.lines.all().delete()
+            for item in prepared:
+                SupportAdjustmentNoteLine.objects.create(note=locked, **item)
+
+        locked.correction_type = correction_type
+        locked.discrepancy_response_id = discrepancy_id
+        locked.discrepancy_description = discrepancy_desc
+        if "notes" in data:
+            locked.notes = str(data.get("notes") or "")
+        locked.save()
+        return locked
+
+
 def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bool = False) -> SupportAdjustmentNote:
     if not simulate and not emission_enabled_for(note.company):
         raise AdjustmentNoteError("La emisión electrónica en este ambiente está deshabilitada.", code="emission_disabled", status_code=403)
+
+    # Pre-validación estricta de resolución activa para Nota de Ajuste (tipo 15; sin fallback a DS tipo 11).
+    resolved_res: dict[str, Any] = {"resolution_number": "", "prefix": note.prefix or "NAS"}
+    if not simulate and note.status not in {
+        SupportDocument.STATUS_VALIDATED,
+        SupportDocument.STATUS_PROCESSING,
+        SupportDocument.STATUS_VERIFYING,
+    }:
+        resolved_res = resolve_active_ds_resolution(note.company, NA_TYPE_DOCUMENT_ID)
+        if not resolved_res.get("resolution_number"):
+            raise AdjustmentNoteError(
+                "No existe una resolución fiscal activa para Notas de Ajuste (tipo 15) en esta empresa y ambiente. "
+                "No se puede usar la resolución de Documento Soporte (tipo 11). "
+                "Sincroniza o configura la resolución en Configuración → Documento Soporte.",
+                code="na_resolution_missing",
+                status_code=409,
+                config_url="/app/configuracion?tab=dian",
+            )
 
     with transaction.atomic():
         locked = SupportAdjustmentNote.objects.select_for_update().select_related("source_document").get(pk=note.pk)
@@ -175,18 +270,27 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
         }:
             raise AdjustmentNoteError("La Nota de Ajuste ya fue validada, está en proceso o verificando.", code="already_processed", status_code=409)
 
-        cfg = get_or_create_ds_config(locked.company)
+        last_attempt = locked.attempts.order_by("-attempt_number", "-created_at").first()
+        if not simulate and not locked.remote_uuid and last_attempt and last_attempt.status == "uncertain":
+            raise AdjustmentNoteError(
+                "El intento anterior quedó incierto sin UUID remoto confirmado. Concilia el estado antes de reintentar.",
+                code="na_requires_reconciliation",
+                status_code=409,
+            )
+
         is_patch_retry = bool(locked.status == SupportDocument.STATUS_REJECTED and locked.remote_uuid)
-        attempt_num = locked.attempts.count() + 1
+        attempt_num = (last_attempt.attempt_number + 1) if last_attempt else 1
         idem_key = uuid.uuid4()
+        if not simulate:
+            locked.prefix = str(resolved_res.get("prefix") or locked.prefix or "NAS").strip()
         payload = build_adjustment_note_payload(
             locked,
-            resolution_number=cfg.na_resolution_number or cfg.ds_resolution_number,
+            resolution_number=str(resolved_res.get("resolution_number") or "").strip(),
             idempotency_key=str(locked.document_uuid),
         )
         locked.status = SupportDocument.STATUS_PROCESSING
         locked.last_error = ""
-        locked.save(update_fields=["status", "last_error", "updated_at"])
+        locked.save(update_fields=["prefix", "status", "last_error", "updated_at"])
 
         attempt = SupportAdjustmentNoteEmissionAttempt.objects.create(
             note=locked,
@@ -232,14 +336,15 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
     try:
         res = call_matias_radian(locked.company, endpoint, method=method, payload=payload, timeout=45)
         data = res.get("data") or {}
+        extracted = extract_matias_shipping_record(data)
         accepted, dian_code, dian_msg = _is_dian_accepted(data)
         with transaction.atomic():
             n = SupportAdjustmentNote.objects.select_for_update().get(pk=locked.pk)
             src = SupportDocument.objects.select_for_update().get(pk=n.source_document_id)
-            n.remote_uuid = str(data.get("uuid") or n.remote_uuid or "")
+            n.remote_uuid = str(extracted.get("shipping_history_uuid") or data.get("uuid") or n.remote_uuid or "")
             if accepted:
                 n.status = SupportDocument.STATUS_VALIDATED
-                n.cuds = str(data.get("XmlDocumentKey") or n.cuds or "")
+                n.cuds = str(extracted.get("cufe") or data.get("XmlDocumentKey") or n.cuds or "")
                 from apps.support_documents.services.emission import assign_unique_ds_number
 
                 assign_unique_ds_number(SupportAdjustmentNote, n, data, "NAS")
@@ -280,11 +385,14 @@ def emit_adjustment_note(note: SupportAdjustmentNote, *, user=None, simulate: bo
 
 
 def reconcile_adjustment_note(note: SupportAdjustmentNote) -> SupportAdjustmentNote:
-    """Consulta estado en MATIAS (dataRecord/shipping_history) antes de reintentar una Nota de Ajuste incierta."""
+    """Consulta estado en el servicio fiscal antes de reintentar una Nota de Ajuste incierta."""
     from apps.dian.matias_service import decrypt_secret
     from apps.dian.fiscal_engine import query_matias_status
     from apps.radian.services.matias_client import resolve_matias_context
     from apps.support_documents.services.documents import persist_support_response_files
+
+    if note.status == SupportDocument.STATUS_VALIDATED:
+        return note
 
     conn, link = resolve_matias_context(note.company)
     token = decrypt_secret(conn.encrypted_access_token)
@@ -298,10 +406,14 @@ def reconcile_adjustment_note(note: SupportAdjustmentNote) -> SupportAdjustmentN
     )
     classification = q_res["classification"]
     extracted = q_res["extracted"]
-    data = extracted["primary"]
+    data = extracted.get("raw") or extracted.get("primary") or {}
+    last_att = note.attempts.order_by("-attempt_number", "-created_at").first()
+
     if classification == "accepted":
         with transaction.atomic():
             n = SupportAdjustmentNote.objects.select_for_update().get(pk=note.pk)
+            if n.status == SupportDocument.STATUS_VALIDATED:
+                return n
             src = SupportDocument.objects.select_for_update().get(pk=n.source_document_id)
             n.status = SupportDocument.STATUS_VALIDATED
             n.remote_uuid = extracted["shipping_history_uuid"] or n.remote_uuid
@@ -318,12 +430,42 @@ def reconcile_adjustment_note(note: SupportAdjustmentNote) -> SupportAdjustmentN
             else:
                 src.commercial_status = SupportDocument.COMMERCIAL_ADJUSTED
             src.save(update_fields=["commercial_status", "updated_at"])
+            if last_att and not last_att.simulated and last_att.status in {"uncertain", "sending"}:
+                last_att.status = "accepted"
+                last_att.response_payload = data
+                last_att.save(update_fields=["status", "response_payload"])
         persist_support_response_files(n, data)
         return n
+
     if classification == "rejected":
-        dian_msg = str((extracted["fiscal"] or {}).get("StatusMessage") or data.get("message") or "Nota de Ajuste rechazada.")
-        note.status = SupportDocument.STATUS_REJECTED
-        note.remote_uuid = extracted["shipping_history_uuid"] or note.remote_uuid
-        note.last_error = dian_msg
-        note.save(update_fields=["status", "remote_uuid", "last_error", "updated_at"])
+        dian_msg = extract_matias_error_message(extracted, response=q_res.get("response"), default="Nota de Ajuste rechazada.")
+        with transaction.atomic():
+            n = SupportAdjustmentNote.objects.select_for_update().get(pk=note.pk)
+            n.status = SupportDocument.STATUS_REJECTED
+            n.remote_uuid = extracted["shipping_history_uuid"] or n.remote_uuid
+            n.last_error = dian_msg
+            n.save(update_fields=["status", "remote_uuid", "last_error", "updated_at"])
+            if last_att and not last_att.simulated and last_att.status in {"uncertain", "sending"}:
+                last_att.status = "rejected"
+                last_att.error_message = dian_msg
+                last_att.save(update_fields=["status", "error_message"])
+        return n
+
+    used_uuid_lookup = not bool(note.cuds)
+    if (
+        note.status == SupportDocument.STATUS_VERIFYING
+        and _response_confirms_not_found(q_res.get("response"), used_uuid_lookup=used_uuid_lookup)
+    ):
+        with transaction.atomic():
+            n = SupportAdjustmentNote.objects.select_for_update().get(pk=note.pk)
+            if last_att and not last_att.simulated and last_att.status in {"uncertain", "sending"}:
+                last_att.status = "rejected"
+                last_att.error_message = "Verificado en el servicio fiscal: la nota no existe. Habilitada para corrección y reintento."
+                last_att.save(update_fields=["status", "error_message"])
+            n.status = SupportDocument.STATUS_REJECTED
+            n.remote_uuid = ""
+            n.last_error = "No existe registro en el servicio fiscal; puedes corregir y reintentar esta misma nota."
+            n.save(update_fields=["status", "remote_uuid", "last_error", "updated_at"])
+        return n
+
     return note

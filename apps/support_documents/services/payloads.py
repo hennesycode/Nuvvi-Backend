@@ -260,7 +260,7 @@ def build_adjustment_note_payload(
         "lines": lines_payload,
         "legal_monetary_totals": {
             "line_extension_amount": f"{note.subtotal_amount:.2f}",
-            "tax_exclusive_amount": f"{(taxable_total if tax_groups else note.subtotal_amount):.2f}",
+            "tax_exclusive_amount": f"{taxable_total:.2f}",
             "tax_inclusive_amount": f"{note.total_fiscal:.2f}",
             "payable_amount": f"{note.total_fiscal:.2f}",
         },

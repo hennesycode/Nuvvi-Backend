@@ -25,6 +25,8 @@ from apps.support_documents.services.adjustment_notes import (
     AdjustmentNoteError,
     create_adjustment_note_draft,
     emit_adjustment_note,
+    reconcile_adjustment_note,
+    update_adjustment_note_draft,
 )
 from apps.support_documents.services.configuration import (
     evaluate_ds_readiness,
@@ -216,7 +218,10 @@ class SupportDocumentEmitView(APIView):
                     quota_error_payload(exc, code=exc.code, company=company, document_type="Documento Soporte"),
                     status=exc.status_code,
                 )
-            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+            payload = {"detail": str(exc), "code": exc.code}
+            if getattr(exc, "config_url", ""):
+                payload["config_url"] = exc.config_url
+            return Response(payload, status=exc.status_code)
         return Response(SupportDocumentSerializer(emitted).data)
 
 
@@ -405,6 +410,37 @@ class AdjustmentNoteListCreateView(APIView):
         return Response(SupportAdjustmentNoteSerializer(note).data, status=status.HTTP_201_CREATED)
 
 
+class AdjustmentNoteDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, note_id):
+        company, _, _ = resolve_portal_company(request)
+        note = (
+            SupportAdjustmentNote.objects.select_related(
+                "source_document", "source_document__supplier", "source_document__supplier__contact"
+            )
+            .prefetch_related("lines")
+            .filter(id=note_id, company=company, environment=company.environment)
+            .first()
+        )
+        if not note:
+            return Response({"detail": "Nota de Ajuste no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        return Response(SupportAdjustmentNoteSerializer(note).data)
+
+    def put(self, request, note_id):
+        company, _, _ = resolve_portal_company(request)
+        note = SupportAdjustmentNote.objects.select_related("source_document").filter(
+            id=note_id, company=company, environment=company.environment
+        ).first()
+        if not note:
+            return Response({"detail": "Nota de Ajuste no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            updated = update_adjustment_note_draft(note, data=request.data)
+        except AdjustmentNoteError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+        return Response(SupportAdjustmentNoteSerializer(updated).data)
+
+
 class AdjustmentNoteEmitView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -417,8 +453,26 @@ class AdjustmentNoteEmitView(APIView):
         try:
             emitted = emit_adjustment_note(note, user=request.user, simulate=simulate)
         except AdjustmentNoteError as exc:
-            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+            payload = {"detail": str(exc), "code": exc.code}
+            if getattr(exc, "config_url", ""):
+                payload["config_url"] = exc.config_url
+            return Response(payload, status=exc.status_code)
         return Response(SupportAdjustmentNoteSerializer(emitted).data)
+
+
+class AdjustmentNoteReconcileView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, note_id):
+        company, _, _ = resolve_portal_company(request)
+        note = SupportAdjustmentNote.objects.filter(id=note_id, company=company, environment=company.environment).first()
+        if not note:
+            return Response({"detail": "Nota de Ajuste no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            reconciled = reconcile_adjustment_note(note)
+        except RadianIntegrationError as exc:
+            return Response({"detail": exc.message, "error_code": exc.error_code}, status=exc.status_code or 503)
+        return Response(SupportAdjustmentNoteSerializer(reconciled).data)
 
 
 class SupportDocumentAdminOverviewView(APIView):

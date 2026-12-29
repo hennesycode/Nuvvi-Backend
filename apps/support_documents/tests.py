@@ -174,6 +174,20 @@ class SupportDocumentsModuleTestCase(TestCase):
     @patch("apps.support_documents.services.emission.emission_enabled_for", return_value=True)
     @patch("apps.support_documents.services.emission.call_matias_radian")
     def test_emission_clone_patch_retry_and_adjustment_note(self, mock_call, _mock_enabled):
+        from apps.support_documents.models import SupportDocumentConfig
+
+        SupportDocumentConfig.objects.update_or_create(
+            company=self.company,
+            environment="sandbox",
+            defaults={
+                "ds_resolution_number": "18760001101",
+                "ds_prefix": "DS",
+                "ds_active": True,
+                "na_resolution_number": "18760001501",
+                "na_prefix": "NAS",
+                "na_active": True,
+            },
+        )
         sup = self._create_supplier(dni="20202020", residence="resident")
         doc = save_support_document_draft(
             company=self.company,
@@ -390,3 +404,284 @@ class SupportDocumentsModuleTestCase(TestCase):
         assign_unique_ds_number(SupportDocument, d2, {"number": 1}, "DS")
         self.assertEqual(d2.fiscal_number, "DS2")
         self.assertEqual(d2.document_number, "2")
+
+    @patch("apps.support_documents.services.emission.emission_enabled_for", return_value=True)
+    @patch("apps.support_documents.services.adjustment_notes.emission_enabled_for", return_value=True)
+    def test_ds_and_nas_resolution_validation_isolation_and_no_cross_fallback(self, _mock_na_en, _mock_ds_en):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.billing.models import SubscriptionModuleBalance
+        from apps.plans.models import Plan
+        from apps.subscriptions.models import Subscription
+        from apps.support_documents.models import SupportDocumentConfig
+        from apps.support_documents.services.configuration import (
+            DS_TYPE_DOCUMENT_ID,
+            NA_TYPE_DOCUMENT_ID,
+            resolve_active_ds_resolution,
+            sync_ds_software_and_resolutions,
+        )
+        from apps.support_documents.services.emission import SupportEmissionError
+
+        now = timezone.now()
+        plan = Plan.objects.create(code="QA-DS-RES", name="Plan QA DS")
+        sub = Subscription.objects.create(
+            tenant=self.tenant,
+            plan=plan,
+            status=Subscription.Status.ACTIVE,
+            current_period_start=now - timedelta(days=1),
+            current_period_end=now + timedelta(days=30),
+        )
+        balance = SubscriptionModuleBalance.objects.create(
+            subscription=sub,
+            tenant=self.tenant,
+            company=self.company,
+            company_nit_snapshot=self.company.nit,
+            module=SubscriptionModuleBalance.Module.INVOICING,
+            quota=10,
+            consumed_documents=0,
+            committed_documents=0,
+            period_starts_at=now - timedelta(days=1),
+            period_ends_at=now + timedelta(days=30),
+            status=SubscriptionModuleBalance.Status.ACTIVE,
+        )
+
+        # Otra empresa/ambiente con resolución activa NO debe filtrarse
+        other_tenant = Tenant.objects.create(name="Other DS Tenant", status=Tenant.Status.ACTIVE)
+        other_company = Company.objects.create(
+            tenant=other_tenant,
+            owner_user=self.user,
+            legal_name="OTRA DS SAS",
+            nit="900555666",
+            email="otra@ds.local",
+            environment="sandbox",
+        )
+        SupportDocumentConfig.objects.create(
+            company=other_company,
+            environment="sandbox",
+            ds_resolution_number="18769991101",
+            ds_prefix="DS",
+            ds_active=True,
+        )
+
+        sup = self._create_supplier(dni="80808080", residence="resident")
+        doc = save_support_document_draft(
+            company=self.company,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-15",
+                "lines": [{"description": "Consultoría", "quantity": 1, "unit_price": 50000}],
+            },
+        )
+
+        # 1) Sin resolución DS (11) -> 409 ds_resolution_missing antes de reservar cupo o transmitir
+        with patch("apps.support_documents.services.configuration.sync_ds_software_and_resolutions", side_effect=RuntimeError("offline")):
+            with self.assertRaises(SupportEmissionError) as ctx:
+                emit_support_document(doc, user=self.user)
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertEqual(ctx.exception.code, "ds_resolution_missing")
+        balance.refresh_from_db()
+        self.assertEqual(balance.committed_documents, 0)
+        self.assertEqual(balance.consumed_documents, 0)
+
+        # 2) Resolución vencida -> ignorada y desactivada al sincronizar
+        SupportDocumentConfig.objects.update_or_create(
+            company=self.company,
+            environment="sandbox",
+            defaults={
+                "ds_resolution_number": "18760000001",
+                "ds_prefix": "DS",
+                "ds_active": True,
+                "ds_date_up": now.date() - timedelta(days=5),
+            },
+        )
+        res_expired = resolve_active_ds_resolution(self.company, DS_TYPE_DOCUMENT_ID, allow_remote=False)
+        self.assertEqual(res_expired["source"], "missing")
+
+        with patch(
+            "apps.support_documents.services.configuration.call_matias_radian",
+            return_value={
+                "ok": True,
+                "data": {
+                    "dataRecords": {
+                        "data": [
+                            {
+                                "id": 10,
+                                "type_document_id": 11,
+                                "resolution_number": "18760000001",
+                                "prefix": "DS",
+                                "date_up": "2020-01-01",
+                                "active": 1,
+                            }
+                        ]
+                    }
+                },
+            },
+        ):
+            sync_ds_software_and_resolutions(self.company)
+        cfg = SupportDocumentConfig.objects.get(company=self.company, environment="sandbox")
+        self.assertFalse(cfg.ds_active)
+
+        # 3) DS (11) activa SIN NAS (15) -> emitir NAS bloquea 409 sin fallback a DS (11)
+        cfg.ds_resolution_number = "18760001101"
+        cfg.ds_prefix = "DS"
+        cfg.ds_date_up = now.date() + timedelta(days=365)
+        cfg.ds_active = True
+        cfg.na_resolution_number = ""
+        cfg.na_active = False
+        cfg.save()
+
+        # HTTP 200 con IsValid="true" pero SIN XmlDocumentKey NO se marca validado
+        with patch(
+            "apps.support_documents.services.emission.call_matias_radian",
+            return_value={
+                "ok": True,
+                "status_code": 200,
+                "data": {"uuid": "remote-no-cuds", "response": {"IsValid": "true", "StatusCode": "00"}},
+            },
+        ):
+            emit_support_document(doc, user=self.user)
+        doc.refresh_from_db()
+        self.assertEqual(doc.status, SupportDocument.STATUS_REJECTED)
+        balance.refresh_from_db()
+        self.assertEqual(balance.committed_documents, 0)
+        self.assertEqual(balance.consumed_documents, 0)
+
+        # Editar y reintentar el MISMO documento (sin clonar) vía PATCH -> validado y 1 solo consumo de cupo
+        original_id = doc.id
+        original_uuid = doc.document_uuid
+        save_support_document_draft(
+            company=self.company,
+            instance=doc,
+            data={
+                "supplier_id": str(sup.id),
+                "operation_date": "2026-12-15",
+                "lines": [{"description": "Consultoría corregida", "quantity": 1, "unit_price": 50000}],
+            },
+        )
+        with patch(
+            "apps.support_documents.services.emission.call_matias_radian",
+            return_value={
+                "ok": True,
+                "status_code": 200,
+                "data": {
+                    "uuid": "remote-no-cuds",
+                    "number": 5,
+                    "XmlDocumentKey": "cuds-ok-555",
+                    "response": {"IsValid": "true", "StatusCode": "00", "StatusMessage": "Autorizado"},
+                },
+            },
+        ) as mock_ds_patch:
+            emit_support_document(doc, user=self.user)
+        self.assertEqual(mock_ds_patch.call_args.kwargs["method"], "PATCH")
+        self.assertIn("/auto-increment/support-documents/remote-no-cuds", mock_ds_patch.call_args.args[1])
+        doc.refresh_from_db()
+        self.assertEqual(doc.id, original_id)
+        self.assertEqual(doc.document_uuid, original_uuid)
+        self.assertEqual(doc.status, SupportDocument.STATUS_VALIDATED)
+        balance.refresh_from_db()
+        self.assertEqual(balance.consumed_documents, 1)
+        self.assertEqual(balance.committed_documents, 0)
+
+        # Documento validado no puede reemitirse (409)
+        with self.assertRaises(SupportEmissionError) as ctx_val:
+            emit_support_document(doc, user=self.user)
+        self.assertEqual(ctx_val.exception.status_code, 409)
+
+        # NAS sin resolución tipo 15 -> 409 sin fallback a DS (11)
+        na = create_adjustment_note_draft(
+            company=self.company,
+            source_document_id=doc.id,
+            data={"correction_type": SupportAdjustmentNote.CORRECTION_FULL_CANCELLATION, "discrepancy_description": "Anulación"},
+            user=self.user,
+        )
+        na_payload_no_tax = build_adjustment_note_payload(na)
+        self.assertEqual(na_payload_no_tax["legal_monetary_totals"]["tax_exclusive_amount"], "0.00")
+        with patch("apps.support_documents.services.configuration.sync_ds_software_and_resolutions", side_effect=RuntimeError("offline")):
+            with self.assertRaises(AdjustmentNoteError) as ctx_na:
+                emit_adjustment_note(na, user=self.user)
+        self.assertEqual(ctx_na.exception.status_code, 409)
+        self.assertEqual(ctx_na.exception.code, "na_resolution_missing")
+        self.assertEqual(resolve_active_ds_resolution(self.company, NA_TYPE_DOCUMENT_ID, allow_remote=False)["source"], "missing")
+
+        # Habilitar resolución NAS (15), probar timeout (fail-closed verifying), conciliación y PATCH retry
+        cfg.na_resolution_number = "18760001501"
+        cfg.na_prefix = "NAS"
+        cfg.na_active = True
+        cfg.save()
+
+        from apps.radian.services.matias_client import RadianIntegrationError
+        from apps.support_documents.services.adjustment_notes import reconcile_adjustment_note, update_adjustment_note_draft
+
+        with patch(
+            "apps.support_documents.services.adjustment_notes.call_matias_radian",
+            side_effect=RadianIntegrationError("Timeout", status_code=0, error_code="TIMEOUT"),
+        ):
+            with self.assertRaises(AdjustmentNoteError):
+                emit_adjustment_note(na, user=self.user)
+        na.refresh_from_db()
+        self.assertEqual(na.status, SupportDocument.STATUS_VERIFYING)
+        # Fail-closed: no permite reemitir mientras esté verificando
+        with self.assertRaises(AdjustmentNoteError):
+            emit_adjustment_note(na, user=self.user)
+
+        # Ausencia confirmada por GET /documents/{uuid} -> libera a REJECTED para corregir y reintentar mismo registro
+        with patch("apps.radian.services.matias_client.resolve_matias_context") as mock_ctx, patch(
+            "apps.dian.fiscal_engine.query_matias_status",
+            return_value={
+                "response": {"ok": True, "status_code": 200, "data": {"success": True, "dataRecord": None}},
+                "classification": "uncertain",
+                "code": "UNCONFIRMED",
+                "extracted": {"raw": {}, "primary": {}},
+            },
+        ):
+            mock_ctx.return_value = (MatiasConnection.objects.get(environment="sandbox"), CompanyProviderLink.objects.get(company=self.company))
+            reconcile_adjustment_note(na)
+        na.refresh_from_db()
+        self.assertEqual(na.status, SupportDocument.STATUS_REJECTED)
+        update_adjustment_note_draft(na, data={"discrepancy_description": "Anulación corregida"})
+        na.refresh_from_db()
+        self.assertEqual(na.discrepancy_description, "Anulación corregida")
+
+        # Rechazo DIAN con shipping_history_uuid y posterior recuperación PATCH sobre la MISMA nota
+        na_id = na.id
+        na_uuid = na.document_uuid
+        with patch(
+            "apps.support_documents.services.adjustment_notes.call_matias_radian",
+            return_value={
+                "ok": True,
+                "status_code": 200,
+                "data": {
+                    "uuid": "remote-na-uuid-1",
+                    "response": {"IsValid": "false", "StatusCode": "99", "ErrorMessage": {"string": ["Error temporal NAS"]}},
+                },
+            },
+        ):
+            emit_adjustment_note(na, user=self.user)
+        na.refresh_from_db()
+        self.assertEqual(na.status, SupportDocument.STATUS_REJECTED)
+        self.assertEqual(na.remote_uuid, "remote-na-uuid-1")
+
+        with patch(
+            "apps.support_documents.services.adjustment_notes.call_matias_radian",
+            return_value={
+                "ok": True,
+                "status_code": 200,
+                "data": {
+                    "uuid": "remote-na-uuid-1",
+                    "number": 2,
+                    "XmlDocumentKey": "cuds-na-ok-777",
+                    "response": {"IsValid": "true", "StatusCode": "00", "StatusMessage": "Autorizado"},
+                },
+            },
+        ) as mock_na_patch:
+            emit_adjustment_note(na, user=self.user)
+        self.assertEqual(mock_na_patch.call_args.kwargs["method"], "PATCH")
+        self.assertIn("/auto-increment/adjustment-notes/remote-na-uuid-1", mock_na_patch.call_args.args[1])
+        na.refresh_from_db()
+        self.assertEqual(na.id, na_id)
+        self.assertEqual(na.document_uuid, na_uuid)
+        self.assertEqual(na.status, SupportDocument.STATUS_VALIDATED)
+        self.assertEqual(na.cuds, "cuds-na-ok-777")
+        balance.refresh_from_db()
+        self.assertEqual(balance.consumed_documents, 1)
+        self.assertEqual(balance.committed_documents, 0)

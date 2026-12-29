@@ -60,7 +60,7 @@ def diagnose_support_document(doc: SupportDocument) -> dict[str, Any]:
             "status": "reconcile_pending",
             "title": "Verificación automática de transmisión",
             "description": (
-                "NUVVI consultará el estado del Documento Soporte ante MATIAS sin duplicar el consecutivo. "
+                "NUVVI consultará el estado del Documento Soporte ante el servicio fiscal sin duplicar el consecutivo. "
                 f"Plazo normativo DS (48h desde día siguiente): {deadline_iso[:10]}."
             ),
             "responsible": "NUVVI",
@@ -73,9 +73,9 @@ def diagnose_support_document(doc: SupportDocument) -> dict[str, Any]:
         return {
             "status": "rejected",
             "title": "Documento Soporte rechazado por validación",
-            "description": doc.last_error or "Revisa los datos fiscales e intenta el reenvío mediante PATCH.",
+            "description": doc.last_error or "Corrige los datos fiscales y reintenta este mismo documento sin clonarlo.",
             "responsible": "Usuario",
-            "action_label": "Corregir y reenviar",
+            "action_label": "Editar y reintentar",
             "can_auto_recover": False,
         }
 

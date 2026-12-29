@@ -8,37 +8,42 @@ from typing import Any
 from django.db import transaction
 from django.utils import timezone
 
-from apps.invoicing.emission import _active_balance, emission_enabled_for
+from apps.dian.fiscal_engine import extract_matias_error_message, extract_matias_shipping_record
+from apps.invoicing.emission import _active_balance, _response_confirms_not_found, emission_enabled_for
 from apps.radian.services.matias_client import RadianIntegrationError, call_matias_radian
 from apps.suppliers.models import SupplierProfile
 from apps.support_documents.models import SupportDocument, SupportDocumentEmissionAttempt
 
-from .configuration import evaluate_ds_readiness, get_or_create_ds_config
+from .configuration import (
+    DS_TYPE_DOCUMENT_ID,
+    evaluate_ds_readiness,
+    resolve_active_ds_resolution,
+)
 from .documents import persist_support_response_files
 from .payloads import build_support_document_payload
 
 
 class SupportEmissionError(Exception):
-    def __init__(self, message: str, *, code: str = "ds_emission_error", status_code: int = 400):
+    def __init__(self, message: str, *, code: str = "ds_emission_error", status_code: int = 400, config_url: str = ""):
         super().__init__(message)
         self.code = code
         self.status_code = status_code
+        self.config_url = config_url
 
 
 def _is_dian_accepted(data: dict[str, Any]) -> tuple[bool, str, str]:
-    resp = data.get("response") if isinstance(data.get("response"), dict) else data
+    extracted = extract_matias_shipping_record(data)
+    resp = extracted.get("fiscal") or (data.get("response") if isinstance(data.get("response"), dict) else data)
     is_valid = resp.get("IsValid")
     status_code = str(resp.get("StatusCode") or "")
-    err_obj = resp.get("ErrorMessage")
-    err_msg = ""
-    if isinstance(err_obj, dict) and err_obj.get("string"):
-        err_msg = "; ".join(str(x) for x in err_obj["string"])
-    elif isinstance(err_obj, str):
-        err_msg = err_obj
-    if not err_msg:
-        err_msg = str(resp.get("StatusMessage") or data.get("message") or "")
-
-    accepted = (str(is_valid).strip().lower() == "true" or is_valid is True) and status_code in {"00", "90", ""}
+    xml_key = str(extracted.get("cufe") or data.get("XmlDocumentKey") or "").strip()
+    err_msg = extract_matias_error_message(extracted, default="")
+    # HTTP 200 no equivale a aceptación: exigir IsValid, StatusCode y XmlDocumentKey (CUDS).
+    accepted = (
+        (str(is_valid).strip().lower() == "true" or is_valid is True)
+        and status_code in {"00", "90", ""}
+        and bool(xml_key)
+    )
     return accepted, status_code, err_msg
 
 
@@ -88,6 +93,23 @@ def emit_support_document(
             status_code=403,
         )
 
+    # Pre-validación de resolución activa DS (tipo 11) fuera del lock DB y antes de reservar cupo o transmitir.
+    resolved_res: dict[str, Any] = {"resolution_number": doc.resolution_number or "", "prefix": doc.prefix or "DS"}
+    if not simulate and doc.status not in {
+        SupportDocument.STATUS_VALIDATED,
+        SupportDocument.STATUS_PROCESSING,
+        SupportDocument.STATUS_VERIFYING,
+    }:
+        resolved_res = resolve_active_ds_resolution(doc.company, DS_TYPE_DOCUMENT_ID)
+        if not resolved_res.get("resolution_number"):
+            raise SupportEmissionError(
+                "No existe una resolución fiscal activa y vigente para Documento Soporte (tipo 11) en esta empresa y ambiente. "
+                "Sincroniza o configura la resolución en Configuración → Documento Soporte antes de emitir.",
+                code="ds_resolution_missing",
+                status_code=409,
+                config_url="/app/configuracion?tab=dian",
+            )
+
     with transaction.atomic():
         locked = SupportDocument.objects.select_for_update().select_related("supplier", "supplier__contact").get(pk=doc.pk)
         if locked.status in {SupportDocument.STATUS_VALIDATED, SupportDocument.STATUS_PROCESSING, SupportDocument.STATUS_VERIFYING}:
@@ -104,6 +126,14 @@ def emit_support_document(
                 status_code=400,
             )
 
+        last_attempt = locked.attempts.order_by("-attempt_number", "-created_at").first()
+        if not simulate and not locked.remote_uuid and last_attempt and last_attempt.status == "uncertain":
+            raise SupportEmissionError(
+                "El intento anterior quedó incierto sin UUID remoto confirmado. Concilia el estado antes de reintentar.",
+                code="ds_requires_reconciliation",
+                status_code=409,
+            )
+
         if not simulate and locked.company.environment == "production":
             readiness = evaluate_ds_readiness(locked.company)
             if not readiness["ready_for_production"]:
@@ -111,6 +141,7 @@ def emit_support_document(
                     "Faltan requisitos para emitir Documento Soporte en producción: " + " ".join(readiness["missing"][:2]),
                     code="ds_not_ready_production",
                     status_code=403,
+                    config_url="/app/configuracion?tab=dian",
                 )
 
         # Reservar cupo si no está en modo simulado y si existe balance activo
@@ -123,20 +154,22 @@ def emit_support_document(
             balance.save(update_fields=["committed_documents", "updated_at"])
             reserved_balance_id = balance.id
 
-        cfg = get_or_create_ds_config(locked.company)
         is_patch_retry = bool(locked.status == SupportDocument.STATUS_REJECTED and locked.remote_uuid)
-        attempt_num = locked.attempts.count() + 1
+        attempt_num = (last_attempt.attempt_number + 1) if last_attempt else 1
         idem_key = uuid.uuid4()
+        if not simulate:
+            locked.resolution_number = str(resolved_res.get("resolution_number") or "").strip()
+            locked.prefix = str(resolved_res.get("prefix") or locked.prefix or "DS").strip()
         payload = build_support_document_payload(
             locked,
-            resolution_number=cfg.ds_resolution_number or locked.resolution_number,
+            resolution_number=locked.resolution_number,
             idempotency_key=str(locked.document_uuid),
         )
         payload_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
         locked.status = SupportDocument.STATUS_PROCESSING
         locked.last_error = ""
-        locked.save(update_fields=["status", "last_error", "updated_at"])
+        locked.save(update_fields=["resolution_number", "prefix", "status", "last_error", "updated_at"])
 
         attempt = SupportDocumentEmissionAttempt.objects.create(
             document=locked,
@@ -182,14 +215,15 @@ def emit_support_document(
     try:
         res = call_matias_radian(locked.company, endpoint, method=method, payload=payload, timeout=45)
         data = res.get("data") or {}
+        extracted = extract_matias_shipping_record(data)
         accepted, dian_code, dian_msg = _is_dian_accepted(data)
 
         with transaction.atomic():
             d = SupportDocument.objects.select_for_update().get(pk=locked.pk)
-            d.remote_uuid = str(data.get("uuid") or d.remote_uuid or "")
+            d.remote_uuid = str(extracted.get("shipping_history_uuid") or data.get("uuid") or d.remote_uuid or "")
             if accepted:
                 d.status = SupportDocument.STATUS_VALIDATED
-                d.cuds = str(data.get("XmlDocumentKey") or d.cuds or "")
+                d.cuds = str(extracted.get("cufe") or data.get("XmlDocumentKey") or d.cuds or "")
                 d.issue_date = d.issue_date or timezone.now()
                 qr = data.get("qr") if isinstance(data.get("qr"), dict) else {}
                 d.qr_url = str(qr.get("qrDian") or "")
@@ -250,10 +284,13 @@ def emit_support_document(
 
 
 def reconcile_support_document(doc: SupportDocument) -> SupportDocument:
-    """Consulta estado en MATIAS (unificando dataRecord/shipping_history) antes de reintentar."""
+    """Consulta estado en el servicio fiscal antes de reintentar; nunca reemite aceptados ni inciertos."""
     from apps.dian.fiscal_engine import query_matias_status
     from apps.radian.services.matias_client import resolve_matias_context
     from apps.dian.matias_service import decrypt_secret
+
+    if doc.status == SupportDocument.STATUS_VALIDATED:
+        return doc
 
     conn, link = resolve_matias_context(doc.company)
     token = decrypt_secret(conn.encrypted_access_token)
@@ -267,10 +304,14 @@ def reconcile_support_document(doc: SupportDocument) -> SupportDocument:
     )
     classification = q_res["classification"]
     extracted = q_res["extracted"]
-    data = extracted["primary"]
+    data = extracted.get("raw") or extracted.get("primary") or {}
+    last_att = doc.attempts.order_by("-attempt_number", "-created_at").first()
+
     if classification == "accepted":
         with transaction.atomic():
             locked = SupportDocument.objects.select_for_update().get(pk=doc.pk)
+            if locked.status == SupportDocument.STATUS_VALIDATED:
+                return locked
             locked.status = SupportDocument.STATUS_VALIDATED
             locked.remote_uuid = extracted["shipping_history_uuid"] or locked.remote_uuid
             locked.cuds = extracted["cufe"] or locked.cuds
@@ -279,17 +320,56 @@ def reconcile_support_document(doc: SupportDocument) -> SupportDocument:
             locked.issue_date = locked.issue_date or timezone.now()
             locked.last_error = ""
             locked.save(update_fields=["status", "remote_uuid", "cuds", "fiscal_number", "issue_date", "last_error", "updated_at"])
-            balance = _active_balance(locked.company)
-            if balance and balance.committed_documents > 0:
-                balance.committed_documents = max(0, balance.committed_documents - 1)
-                balance.consumed_documents += 1
-                balance.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
+            if last_att and not last_att.simulated and last_att.status in {"uncertain", "sending"}:
+                balance = _active_balance(locked.company)
+                if balance:
+                    balance.committed_documents = max(0, balance.committed_documents - 1)
+                    balance.consumed_documents += 1
+                    balance.save(update_fields=["committed_documents", "consumed_documents", "updated_at"])
+                last_att.status = "accepted"
+                last_att.response_payload = data
+                last_att.save(update_fields=["status", "response_payload"])
         persist_support_response_files(locked, data)
         return locked
+
     if classification == "rejected":
-        msg = str((extracted["fiscal"] or {}).get("StatusMessage") or data.get("message") or "Documento Soporte rechazado.")
-        doc.status = SupportDocument.STATUS_REJECTED
-        doc.remote_uuid = extracted["shipping_history_uuid"] or doc.remote_uuid
-        doc.last_error = msg
-        doc.save(update_fields=["status", "remote_uuid", "last_error", "updated_at"])
+        msg = extract_matias_error_message(extracted, response=q_res.get("response"), default="Documento Soporte rechazado.")
+        with transaction.atomic():
+            locked = SupportDocument.objects.select_for_update().get(pk=doc.pk)
+            locked.status = SupportDocument.STATUS_REJECTED
+            locked.remote_uuid = extracted["shipping_history_uuid"] or locked.remote_uuid
+            locked.last_error = msg
+            locked.save(update_fields=["status", "remote_uuid", "last_error", "updated_at"])
+            if last_att and not last_att.simulated and last_att.status in {"uncertain", "sending"}:
+                balance = _active_balance(locked.company)
+                if balance:
+                    balance.committed_documents = max(0, balance.committed_documents - 1)
+                    balance.save(update_fields=["committed_documents", "updated_at"])
+                last_att.status = "rejected"
+                last_att.error_message = msg
+                last_att.save(update_fields=["status", "error_message"])
+        return locked
+
+    # Ausencia explícita confirmada por el proveedor -> permite corregir y reintentar el mismo registro.
+    used_uuid_lookup = not bool(doc.cuds)
+    if (
+        doc.status == SupportDocument.STATUS_VERIFYING
+        and _response_confirms_not_found(q_res.get("response"), used_uuid_lookup=used_uuid_lookup)
+    ):
+        with transaction.atomic():
+            locked = SupportDocument.objects.select_for_update().get(pk=doc.pk)
+            if last_att and not last_att.simulated and last_att.status in {"uncertain", "sending"}:
+                balance = _active_balance(locked.company)
+                if balance:
+                    balance.committed_documents = max(0, balance.committed_documents - 1)
+                    balance.save(update_fields=["committed_documents", "updated_at"])
+                last_att.status = "rejected"
+                last_att.error_message = "Verificado en el servicio fiscal: el documento no existe. Habilitado para corrección y reintento."
+                last_att.save(update_fields=["status", "error_message"])
+            locked.status = SupportDocument.STATUS_REJECTED
+            locked.remote_uuid = ""
+            locked.last_error = "No existe registro en el servicio fiscal; puedes corregir y reintentar este mismo documento."
+            locked.save(update_fields=["status", "remote_uuid", "last_error", "updated_at"])
+        return locked
+
     return doc
