@@ -142,6 +142,54 @@ def classify_matias_response(response: dict[str, Any]) -> tuple[str, str, dict[s
     return "uncertain", code or "UNCONFIRMED", extracted
 
 
+def extract_matias_error_message(
+    extracted: dict[str, Any] | None,
+    *,
+    response: dict[str, Any] | None = None,
+    default: str = "Documento rechazado por el proveedor fiscal / DIAN.",
+) -> str:
+    """Extrae las reglas reales de rechazo (ErrorMessage.string / errors / StatusMessage) sin perder códigos DIAN."""
+    ext = extracted if isinstance(extracted, dict) else {}
+    data = ext.get("raw") if isinstance(ext.get("raw"), dict) else {}
+    fiscal = ext.get("fiscal") if isinstance(ext.get("fiscal"), dict) else {}
+    resp = response if isinstance(response, dict) else {}
+
+    parts: list[str] = []
+
+    def _add(val: Any) -> None:
+        if val is None:
+            return
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                _add(item)
+            return
+        if isinstance(val, dict):
+            for v in val.values():
+                _add(v)
+            return
+        txt = str(val).strip()
+        if txt and txt not in parts:
+            parts.append(txt)
+
+    err_obj = fiscal.get("ErrorMessage")
+    if isinstance(err_obj, dict) and err_obj.get("string"):
+        _add(err_obj.get("string"))
+    elif err_obj:
+        _add(err_obj)
+
+    if data.get("errors"):
+        _add(data.get("errors"))
+
+    if not parts:
+        _add(fiscal.get("StatusMessage"))
+    if not parts:
+        _add(data.get("message"))
+    if not parts:
+        _add(resp.get("error"))
+
+    return "; ".join(parts) if parts else default
+
+
 def query_matias_status(
     connection,
     *,

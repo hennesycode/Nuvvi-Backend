@@ -251,12 +251,16 @@ def _save_service_invoice(data: dict, *, company: Company, actor, instance: Sale
                     amount=tax["amount"],
                 )
 
+        from apps.dian.payment_means import resolve_payment_mean_name
+
         is_credit = invoice.payment_terms == SalesInvoice.PAYMENT_CREDIT
+        means_id = int(data.get("means_payment_id") or 47)
+        means_name = resolve_payment_mean_name(means_id) or "Transferencia débito bancaria"
         SalesInvoicePayment.objects.create(
             invoice=invoice,
             payment_method_id=2 if is_credit else 1,
-            means_payment_id=int(data.get("means_payment_id") or 47),
-            means_payment_name="Crédito" if is_credit else "Pago electrónico / transferencia",
+            means_payment_id=means_id,
+            means_payment_name=means_name,
             value_paid=computed["total"],
             reference=(data.get("payment_reference") or "").strip(),
             due_date=invoice.credit_due_date,

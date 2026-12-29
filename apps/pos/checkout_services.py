@@ -14,7 +14,7 @@ from django.utils import timezone
 from apps.audit.models import AuditLog
 from apps.billing.models import SubscriptionModuleBalance
 from apps.companies.models import Company
-from apps.dian.fiscal_engine import classify_matias_response, query_matias_status
+from apps.dian.fiscal_engine import classify_matias_response, extract_matias_error_message, query_matias_status
 from apps.dian.matias_service import decrypt_secret, matias_request
 from apps.inventory import stock_services
 from apps.inventory.models import ProductVariant, StockBalance, StockMovement
@@ -1210,7 +1210,7 @@ def process_pos_fiscal_attempt(attempt_id, actor=None) -> PosFiscalEmissionAttem
     if classification == "accepted":
         _apply_pos_accepted(sale, attempt, extracted, actor=actor)
     elif classification == "rejected":
-        msg = str(data.get("message") or response.get("error") or "Documento POS rechazado por MATIAS/DIAN.")
+        msg = extract_matias_error_message(extracted, response=response, default="Documento POS rechazado por el proveedor fiscal / DIAN.")
         PosFiscalEmissionAttempt.objects.filter(pk=attempt.pk).update(
             status=PosFiscalEmissionAttempt.STATUS_REJECTED,
             message=msg,
@@ -1224,7 +1224,7 @@ def process_pos_fiscal_attempt(attempt_id, actor=None) -> PosFiscalEmissionAttem
         _release_pos_quota(sale)
         PosSaleAudit.objects.create(sale=sale, actor=actor, action="pos.fiscal_rejected", details={"code": code, "message": msg})
     else:
-        msg = str(data.get("message") or response.get("error") or "Respuesta fiscal POS incierta; pendiente de conciliación.")
+        msg = extract_matias_error_message(extracted, response=response, default="Respuesta fiscal POS incierta; pendiente de conciliación.")
         PosFiscalEmissionAttempt.objects.filter(pk=attempt.pk).update(
             status=PosFiscalEmissionAttempt.STATUS_UNCERTAIN,
             message=msg,
@@ -1311,7 +1311,7 @@ def retry_or_reconcile_pos_fiscal(
             if classification == "accepted":
                 _apply_pos_accepted(sale, last_att, extracted, actor=user)
             elif classification == "rejected":
-                msg = str((extracted.get("raw") or {}).get("message") or "Rechazado en conciliación.")
+                msg = extract_matias_error_message(extracted, default="Rechazado en conciliación.")
                 PosFiscalEmissionAttempt.objects.filter(pk=last_att.pk).update(
                     status=PosFiscalEmissionAttempt.STATUS_REJECTED, provider_code=code, message=msg, updated_at=timezone.now()
                 )

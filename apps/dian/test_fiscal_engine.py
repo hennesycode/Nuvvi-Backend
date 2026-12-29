@@ -324,3 +324,55 @@ class FiscalEngineConsolidationTests(TestCase):
         self.assertGreater(len(build_support_zip_bytes(ds)), 50)
 
         call_command("diagnose_fiscal_integrity")
+
+    def test_extract_matias_error_message_preserves_dian_rules_and_payment_means_catalog(self):
+        from apps.dian.fiscal_engine import classify_matias_response, extract_matias_error_message
+        from apps.dian.payment_means import normalize_payment_means_catalog, resolve_payment_mean_name
+
+        resp = {
+            "ok": True,
+            "status_code": 200,
+            "data": {
+                "message": "Error genérico",
+                "response": {
+                    "IsValid": "false",
+                    "StatusCode": "99",
+                    "StatusMessage": "Validación contiene errores.",
+                    "ErrorMessage": {
+                        "string": [
+                            "Regla: FAD15, Rechazo: COP no catálogo",
+                            "Regla: FAJ43, Rechazo: emisor 13 no catálogo",
+                            "Regla: FAD15, Rechazo: COP no catálogo",
+                        ]
+                    },
+                },
+            },
+        }
+        classification, code, extracted = classify_matias_response(resp)
+        self.assertEqual(classification, "rejected")
+        self.assertEqual(code, "99")
+        msg = extract_matias_error_message(extracted, response=resp)
+        self.assertIn("FAD15", msg)
+        self.assertIn("FAJ43", msg)
+        self.assertEqual(msg.count("FAD15"), 1)
+
+        raw_means = [
+            {"id": 47, "code": "47", "name": "47"},
+            {"id": 10, "code": "10", "name": "Efectivo"},
+            {"id": 10, "code": "10", "name": "Duplicado"},
+            {"id": 42, "code": "42", "name": "Código 42"},
+            {"id": 48, "code": "48", "name": ""},
+            {"id": 49, "code": "49", "name": "Medio de pago 49"},
+            {"id": 999, "code": "999", "name": "999"},
+        ]
+        normalized = normalize_payment_means_catalog(raw_means)
+        ids = [item["id"] for item in normalized]
+        self.assertEqual(ids, [10, 47, 49, 48, 42])
+        names = {item["id"]: item["name"] for item in normalized}
+        self.assertEqual(names[10], "Efectivo")
+        self.assertEqual(names[47], "Transferencia débito bancaria")
+        self.assertEqual(names[49], "Tarjeta débito")
+        self.assertEqual(names[48], "Tarjeta de crédito")
+        self.assertEqual(names[42], "Consignación bancaria")
+        self.assertEqual(resolve_payment_mean_name(47, "47"), "Transferencia débito bancaria")
+        self.assertEqual(resolve_payment_mean_name(20, "Código 20"), "Cheque")

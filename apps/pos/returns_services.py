@@ -12,7 +12,7 @@ from django.utils import timezone
 from apps.audit.models import AuditLog
 from apps.billing.models import SubscriptionModuleBalance
 from apps.companies.models import Company
-from apps.dian.fiscal_engine import classify_matias_response, query_matias_status
+from apps.dian.fiscal_engine import classify_matias_response, extract_matias_error_message, query_matias_status
 from apps.dian.matias_service import decrypt_secret, matias_request
 from apps.inventory import stock_services
 from apps.inventory.models import StockMovement, StorageLocation
@@ -1114,12 +1114,12 @@ def process_pos_return_fiscal_attempt(attempt_id, actor=None) -> PosReturnFiscal
     if classification == "accepted":
         _apply_return_accepted(ret, attempt, extracted, actor=actor)
     elif classification == "rejected":
-        msg = str(data.get("message") or response.get("error") or "Nota POS rechazada.")
+        msg = extract_matias_error_message(extracted, response=response, default="Nota POS rechazada por el proveedor fiscal / DIAN.")
         PosReturnFiscalAttempt.objects.filter(pk=attempt.pk).update(status=PosFiscalEmissionAttempt.STATUS_REJECTED, message=msg)
         PosReturn.objects.filter(id=ret.id).update(fiscal_status=PosSale.FISCAL_REJECTED, last_fiscal_error=msg)
         _release_pos_return_quota(ret)
     else:
-        msg = str(data.get("message") or response.get("error") or "Respuesta incierta en nota POS; pendiente de conciliación.")
+        msg = extract_matias_error_message(extracted, response=response, default="Respuesta incierta en nota POS; pendiente de conciliación.")
         PosReturnFiscalAttempt.objects.filter(pk=attempt.pk).update(status=PosFiscalEmissionAttempt.STATUS_UNCERTAIN, message=msg)
         PosReturn.objects.filter(id=ret.id).update(fiscal_status=PosSale.FISCAL_UNCERTAIN, last_fiscal_error=msg)
 
@@ -1202,7 +1202,7 @@ def retry_or_reconcile_pos_return_fiscal(
                 _apply_return_accepted(ret, last_att, extracted, actor=user)
                 return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
             if classification == "rejected":
-                msg = str((extracted.get("raw") or {}).get("message") or "Rechazado en conciliación.")
+                msg = extract_matias_error_message(extracted, default="Rechazado en conciliación.")
                 PosReturnFiscalAttempt.objects.filter(pk=last_att.pk).update(status=PosFiscalEmissionAttempt.STATUS_REJECTED, provider_code=code, message=msg)
                 PosReturn.objects.filter(id=ret.id).update(fiscal_status=PosSale.FISCAL_REJECTED, last_fiscal_error=msg)
                 _release_pos_return_quota(ret)
@@ -1224,7 +1224,7 @@ def retry_or_reconcile_pos_return_fiscal(
                         _apply_return_accepted(ret, last_att, extra_res.get("extracted") or {}, actor=user)
                         return PosReturn.objects.prefetch_related("lines", "refunds", "fiscal_attempts").get(id=ret.id)
                     if extra_res.get("classification") == "rejected":
-                        msg = str(((extra_res.get("extracted") or {}).get("raw") or {}).get("message") or "Rechazado en conciliación.")
+                        msg = extract_matias_error_message(extra_res.get("extracted") or {}, default="Rechazado en conciliación.")
                         PosReturnFiscalAttempt.objects.filter(pk=last_att.pk).update(
                             status=PosFiscalEmissionAttempt.STATUS_REJECTED,
                             provider_code=str(extra_res.get("code") or ""),
