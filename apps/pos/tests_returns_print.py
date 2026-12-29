@@ -860,3 +860,66 @@ class PosReturnsAndPrintTests(TestCase):
         self.assertEqual(reconciled.fiscal_number, "NCPE9")
         self.assertEqual(reconciled.cude, "cude-extra-uuid")
         mock_no_emit.assert_not_called()
+
+    def test_untaxed_pos_return_note_sets_tax_exclusive_amount_zero(self):
+        self._seed_resolutions(
+            self.company,
+            "sandbox",
+            [{"type_document_id": 94, "resolution_number": "18760009401", "prefix": "NCPE", "active": True}],
+            doc_type=94,
+        )
+        prod_nt = Product.objects.create(company=self.company, name="QA CUADERNO PRUEBA", unit=self.unit, tax_behavior=Product.TAX_EXCLUDED)
+        var_nt = ProductVariant.objects.create(
+            company=self.company,
+            product=prod_nt,
+            sku="CUA-RET",
+            base_price=Decimal("10000.0000"),
+            final_price=Decimal("10000.0000"),
+            price_includes_tax=False,
+            is_default=True,
+        )
+        StockBalance.objects.create(company=self.company, variant=var_nt, location=self.loc, quantity=Decimal("10.000"))
+        sale_nt = confirm_pos_checkout(
+            company=self.company,
+            register_id=str(self.reg.id),
+            user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "20000.00"}],
+            document_mode="pos_equivalent",
+            cart_payload={
+                "register_id": str(self.reg.id),
+                "customer_name": "Consumidor final",
+                "customer_dni": "222222222222",
+                "document_mode": "pos_equivalent",
+                "lines": [
+                    {
+                        "product_id": prod_nt.id,
+                        "variant_id": var_nt.id,
+                        "quantity": "2",
+                        "unit_price": "10000.0000",
+                        "price_includes_tax": False,
+                    }
+                ],
+            },
+            simulate=True,
+            simulation_scenario="success",
+        )["sale"]
+        ret_nt = confirm_pos_return(
+            company=self.company,
+            sale_id=str(sale_nt.id),
+            register_id=str(self.reg.id),
+            user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            operation_kind=PosReturn.OP_PARTIAL_RETURN,
+            lines_input=[{"original_line_id": str(sale_nt.lines.first().id), "quantity": "1"}],
+            return_to_inventory=False,
+            confirm_refund_now=False,
+            simulate=True,
+        )["pos_return"]
+        payload = build_pos_note_payload(ret_nt)
+        self.assertEqual(payload["type_document_id"], 94)
+        self.assertEqual(payload["prefix"], "NCPE")
+        self.assertEqual(payload["legal_monetary_totals"]["line_extension_amount"], "10000.00")
+        self.assertEqual(payload["legal_monetary_totals"]["tax_exclusive_amount"], "0.00")
+        self.assertEqual(payload["legal_monetary_totals"]["tax_inclusive_amount"], "10000.00")
+        self.assertNotIn("tax_totals", payload)

@@ -389,6 +389,13 @@ def build_pos_note_payload(
     orig_date = (sale.fiscal_validated_at or sale.confirmed_at or sale.created_at).date().isoformat()
     orig_num = pos_return.original_fiscal_number or sale.fiscal_number or sale.sale_number
 
+    # FAU02 / contrato MATIAS: tax_exclusive_amount es la suma de bases gravables
+    # (cada línea con impuestos contada una sola vez; "0.00" cuando no hay impuestos).
+    tax_exclusive_amount = sum(
+        (Decimal(str(lp["line_extension_amount"])) for lp in matias_lines if lp.get("tax_totals")),
+        Decimal("0.00"),
+    )
+
     payload: dict[str, Any] = {
         "uuid": str(pos_return.document_uuid),
         "type_document_id": type_doc_id,
@@ -415,7 +422,7 @@ def build_pos_note_payload(
         "lines": matias_lines,
         "legal_monetary_totals": {
             "line_extension_amount": f"{_q2(pos_return.subtotal_net):.2f}",
-            "tax_exclusive_amount": f"{_q2(pos_return.subtotal_net):.2f}",
+            "tax_exclusive_amount": f"{_q2(tax_exclusive_amount):.2f}",
             "tax_inclusive_amount": f"{_q2(pos_return.total):.2f}",
             "payable_amount": float(_q2(pos_return.total)),
         },

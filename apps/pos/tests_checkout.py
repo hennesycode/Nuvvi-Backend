@@ -496,3 +496,177 @@ class PosCheckoutAndFiscalTests(TestCase):
         inv = SalesInvoice.objects.prefetch_related("lines__taxes").get(pk=sale_fev.sales_invoice_id)
         self.assertTrue(all(not line.price_includes_tax for line in inv.lines.all()))
         _validate_totals(inv)
+
+    def test_fau02_untaxed_and_mixed_pos_tax_exclusive_amount_and_patch_recovery(self):
+        # Producto sin impuestos (similar a QA CUADERNO PRUEBA x 2 = $20.000)
+        prod_no_tax = Product.objects.create(
+            company=self.company, name="QA CUADERNO PRUEBA", unit=self.unit, tax_behavior=Product.TAX_EXCLUDED
+        )
+        var_no_tax = ProductVariant.objects.create(
+            company=self.company,
+            product=prod_no_tax,
+            sku="CUA-01",
+            base_price=Decimal("10000.0000"),
+            final_price=Decimal("10000.0000"),
+            price_includes_tax=False,
+            is_default=True,
+        )
+        StockBalance.objects.create(company=self.company, variant=var_no_tax, location=self.loc, quantity=Decimal("13.000"))
+
+        self.shift.refresh_from_db()
+        cash_before = self.shift.expected_cash_amount
+        balance_before = SubscriptionModuleBalance.objects.get(subscription=self.sub, company=self.company)
+        consumed_before = balance_before.consumed_documents
+        committed_before = balance_before.committed_documents
+
+        # Venta rechazada como DPOS5 (UUID remoto ya creado por MATIAS)
+        dpos5_uuid = "c6ddec16-03b7-11f2-a6fe-d843ae899220"
+        res_rej = confirm_pos_checkout(
+            company=self.company,
+            register_id=str(self.reg.id),
+            user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "20000.00"}],
+            document_mode="pos_equivalent",
+            cart_payload={
+                "register_id": str(self.reg.id),
+                "customer_name": "Consumidor final",
+                "customer_dni": "222222222222",
+                "document_mode": "pos_equivalent",
+                "lines": [
+                    {
+                        "product_id": prod_no_tax.id,
+                        "variant_id": var_no_tax.id,
+                        "quantity": "2",
+                        "unit_price": "10000.0000",
+                        "price_includes_tax": False,
+                    }
+                ],
+            },
+            simulate=True,
+            simulation_scenario="rejected",
+        )
+        sale = res_rej["sale"]
+        att1 = sale.fiscal_attempts.first()
+        PosFiscalEmissionAttempt.objects.filter(pk=att1.pk).update(matias_uuid=dpos5_uuid)
+        original_doc_uuid = sale.document_uuid
+
+        cfg = self.company.pos_configs.first()
+        payload_untaxed = build_pos_document_payload(sale, pos_config=cfg)
+        self.assertEqual(payload_untaxed["legal_monetary_totals"]["line_extension_amount"], "20000.00")
+        self.assertEqual(payload_untaxed["legal_monetary_totals"]["tax_exclusive_amount"], "0.00")
+        self.assertEqual(payload_untaxed["legal_monetary_totals"]["tax_inclusive_amount"], "20000.00")
+        self.assertEqual(payload_untaxed["legal_monetary_totals"]["payable_amount"], 20000.0)
+        self.assertNotIn("tax_totals", payload_untaxed)
+
+        # Recuperación idempotente: PATCH al UUID existente sin duplicar venta, cobro ni stock
+        fake_conn = MatiasConnection(environment="sandbox", enabled=True, base_url="https://sandbox.example", encrypted_access_token="enc")
+        fake_link = CompanyProviderLink(company=self.company, matias_client_uuid="cli-pos", environment="sandbox")
+        with patch("apps.invoicing.emission.emission_enabled_for", return_value=True), patch(
+            "apps.invoicing.emission._connection", return_value=(fake_conn, fake_link)
+        ), patch("apps.pos.checkout_services.decrypt_secret", return_value="tok"), patch(
+            "apps.pos.checkout_services.matias_request",
+            return_value={
+                "ok": True,
+                "status_code": 200,
+                "data": {
+                    "uuid": dpos5_uuid,
+                    "document_number": "DPOS5",
+                    "XmlDocumentKey": "cude-dpos5-ok",
+                    "response": {"IsValid": "true", "StatusCode": "00", "StatusMessage": "Autorizada"},
+                },
+            },
+        ) as mock_req:
+            recovered = retry_or_reconcile_pos_fiscal(company=self.company, sale_id=str(sale.id), user=self.owner)
+
+        self.assertEqual(recovered.fiscal_status, PosSale.FISCAL_ACCEPTED)
+        self.assertEqual(recovered.fiscal_number, "DPOS5")
+        self.assertEqual(recovered.document_uuid, original_doc_uuid)
+        self.assertEqual(mock_req.call_args.kwargs["method"], "PATCH")
+        self.assertIn(f"/auto-increment/pos-documents/{dpos5_uuid}", mock_req.call_args.args[1])
+        self.assertEqual(mock_req.call_args.kwargs["payload"]["legal_monetary_totals"]["tax_exclusive_amount"], "0.00")
+
+        # Sin duplicación de cobro, caja, movimiento de inventario ni cuota
+        self.shift.refresh_from_db()
+        self.assertEqual(self.shift.expected_cash_amount, cash_before + Decimal("20000.00"))
+        self.assertEqual(PosSalePayment.objects.filter(sale=sale).count(), 1)
+        self.assertEqual(StockMovement.objects.filter(company=self.company, movement_type=StockMovement.OUT).count(), 1)
+        self.assertEqual(StockBalance.objects.get(variant=var_no_tax, location=self.loc).quantity, Decimal("11.000"))
+        balance_after = SubscriptionModuleBalance.objects.get(subscription=self.sub, company=self.company)
+        self.assertEqual(balance_after.consumed_documents, consumed_before + 1)
+        self.assertEqual(balance_after.committed_documents, committed_before)
+
+        # Venta mixta (sin impuesto + doble impuesto en una sola línea): cuenta base gravada una sola vez
+        prod_multi = Product.objects.create(company=self.company, name="Bebida Gravada", unit=self.unit, tax_behavior=Product.TAX_TAXED)
+        ProductTax.objects.create(company=self.company, product=prod_multi, tax_id="1", code="01", name="IVA 19%", rate=Decimal("19.0000"))
+        ProductTax.objects.create(company=self.company, product=prod_multi, tax_id="4", code="04", name="INC 8%", rate=Decimal("8.0000"))
+        var_multi = ProductVariant.objects.create(
+            company=self.company,
+            product=prod_multi,
+            sku="BEB-01",
+            base_price=Decimal("10000.0000"),
+            final_price=Decimal("10000.0000"),
+            price_includes_tax=False,
+            is_default=True,
+        )
+        StockBalance.objects.create(company=self.company, variant=var_multi, location=self.loc, quantity=Decimal("10.000"))
+        res_mixed = confirm_pos_checkout(
+            company=self.company,
+            register_id=str(self.reg.id),
+            user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "22700.00"}],
+            document_mode="pos_equivalent",
+            cart_payload={
+                "register_id": str(self.reg.id),
+                "customer_name": "Consumidor final",
+                "customer_dni": "222222222222",
+                "document_mode": "pos_equivalent",
+                "lines": [
+                    {
+                        "product_id": prod_no_tax.id,
+                        "variant_id": var_no_tax.id,
+                        "quantity": "1",
+                        "unit_price": "10000.0000",
+                        "price_includes_tax": False,
+                    },
+                    {
+                        "product_id": prod_multi.id,
+                        "variant_id": var_multi.id,
+                        "quantity": "1",
+                        "unit_price": "10000.0000",
+                        "price_includes_tax": False,
+                    },
+                ],
+            },
+            simulate=True,
+            simulation_scenario="rejected",
+        )
+        payload_mixed = build_pos_document_payload(res_mixed["sale"], pos_config=cfg)
+        self.assertEqual(payload_mixed["legal_monetary_totals"]["line_extension_amount"], "20000.00")
+        self.assertEqual(payload_mixed["legal_monetary_totals"]["tax_exclusive_amount"], "10000.00")
+        self.assertEqual(payload_mixed["legal_monetary_totals"]["tax_inclusive_amount"], "22700.00")
+
+        # Conciliación de venta UNCERTAIN leyendo directamente la salida de query_matias_status
+        with patch("apps.invoicing.emission._connection", return_value=(fake_conn, fake_link)), patch(
+            "apps.pos.checkout_services.decrypt_secret", return_value="tok"
+        ), patch(
+            "apps.pos.checkout_services.query_matias_status",
+            return_value={
+                "response": {"ok": True, "status_code": 200, "data": {}},
+                "classification": "accepted",
+                "code": "00",
+                "extracted": {
+                    "raw": {"XmlDocumentKey": "cude-reconciled"},
+                    "fiscal": {"StatusCode": "00", "StatusMessage": "Validada"},
+                    "cufe": "cude-reconciled",
+                    "fiscal_number": "DPOS6",
+                },
+            },
+        ), patch("apps.pos.checkout_services.matias_request") as mock_no_post:
+            PosSale.objects.filter(id=res_mixed["sale"].id).update(fiscal_status=PosSale.FISCAL_UNCERTAIN)
+            reconciled = retry_or_reconcile_pos_fiscal(company=self.company, sale_id=str(res_mixed["sale"].id), user=self.owner)
+        self.assertEqual(reconciled.fiscal_status, PosSale.FISCAL_ACCEPTED)
+        self.assertEqual(reconciled.fiscal_number, "DPOS6")
+        self.assertEqual(reconciled.cude, "cude-reconciled")
+        mock_no_post.assert_not_called()

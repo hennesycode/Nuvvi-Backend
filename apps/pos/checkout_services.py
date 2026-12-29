@@ -390,6 +390,13 @@ def build_pos_document_payload(sale: PosSale, *, pos_config: PosConfig) -> dict[
         PosConfig.DOC_MODE_POS_EQUIVALENT,
     )
 
+    # FAU02 / contrato MATIAS: tax_exclusive_amount es la suma de bases gravables
+    # (cada línea con impuestos contada una sola vez; "0.00" cuando no hay impuestos).
+    tax_exclusive_amount = sum(
+        (Decimal(str(lp["line_extension_amount"])) for lp in lines if lp.get("tax_totals")),
+        Decimal("0.00"),
+    )
+
     payload: dict[str, Any] = {
         "uuid": str(sale.document_uuid),
         "type_document_id": 20,
@@ -418,7 +425,7 @@ def build_pos_document_payload(sale: PosSale, *, pos_config: PosConfig) -> dict[
         "lines": lines,
         "legal_monetary_totals": {
             "line_extension_amount": f"{_q2(sale.subtotal_net):.2f}",
-            "tax_exclusive_amount": f"{_q2(sale.subtotal_net):.2f}",
+            "tax_exclusive_amount": f"{_q2(tax_exclusive_amount):.2f}",
             "tax_inclusive_amount": f"{_q2(sale.total):.2f}",
             "payable_amount": float(_q2(sale.total)),
         },
@@ -1298,7 +1305,9 @@ def retry_or_reconcile_pos_fiscal(
                 lookup_uuid=last_att.matias_uuid or str(last_att.document_uuid),
                 zip_key=last_att.zip_key,
             )
-            classification, code, extracted = classify_matias_response(res)
+            classification = res.get("classification")
+            code = str(res.get("code") or "")
+            extracted = res.get("extracted") or {}
             if classification == "accepted":
                 _apply_pos_accepted(sale, last_att, extracted, actor=user)
             elif classification == "rejected":
