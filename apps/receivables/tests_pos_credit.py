@@ -322,3 +322,244 @@ class PosCreditCarteraIntegrationTests(TestCase):
         # Los abonos y reversos NO consumieron cupo fiscal (solo 3 ventas + 1 devolución = 4)
         self.balance.refresh_from_db()
         self.assertEqual(self.balance.consumed_documents, 4)
+
+    def test_resolve_note_resolution_ignores_newer_pos_or_fev_snapshot_and_caches_provider(self):
+        from unittest.mock import patch
+        from apps.invoicing.models import ElectronicNote, NumberingRangeSnapshot
+        from apps.invoicing.notes import resolve_note_resolution
+
+        # Snapshot más antiguo sí contiene NC (type_document_id=5)
+        NumberingRangeSnapshot.objects.create(
+            company=self.company,
+            environment="sandbox",
+            document_type=5,
+            kind=NumberingRangeSnapshot.KIND_RESOLUTIONS,
+            success=True,
+            payload={
+                "resolutions": [
+                    {
+                        "type_document_id": 5,
+                        "resolution_number": "18760005555",
+                        "prefix": "NCFE",
+                        "active": True,
+                    }
+                ]
+            },
+        )
+        # Snapshot más reciente es de POS (type_document_id=20) -> NO debe ocultar la resolución NC
+        NumberingRangeSnapshot.objects.create(
+            company=self.company,
+            environment="sandbox",
+            document_type=20,
+            kind=NumberingRangeSnapshot.KIND_RESOLUTIONS,
+            success=True,
+            payload={
+                "resolutions": [
+                    {
+                        "type_document_id": 20,
+                        "resolution_number": "18760009999",
+                        "prefix": "DPOS",
+                        "active": True,
+                    }
+                ]
+            },
+        )
+        res = resolve_note_resolution(self.company, ElectronicNote.TYPE_CREDIT, allow_remote=False)
+        self.assertEqual(res["resolution_number"], "18760005555")
+        self.assertEqual(res["prefix"], "NCFE")
+
+        # Si no hay snapshot NC, consulta /resolutions?active=1&limit=100 y cachea
+        NumberingRangeSnapshot.objects.filter(company=self.company, document_type=5).delete()
+        fake_conn = type("Conn", (), {"enabled": True, "encrypted_access_token": "tok"})()
+        fake_link = type("Link", (), {"matias_client_uuid": "cli-123"})()
+        with patch("apps.invoicing.notes._connection", return_value=(fake_conn, fake_link)), \
+             patch("apps.invoicing.notes.decrypt_secret", return_value="plain"), \
+             patch("apps.invoicing.notes.matias_request", return_value={
+                 "ok": True,
+                 "data": {"dataRecords": {"data": [
+                     {"type_document_id": 5, "resolution_number": "18760007777", "prefix": "NC", "active": 1}
+                 ]}},
+             }) as mock_req:
+            live = resolve_note_resolution(self.company, ElectronicNote.TYPE_CREDIT, allow_remote=True)
+            self.assertEqual(live["resolution_number"], "18760007777")
+            self.assertEqual(live["prefix"], "NC")
+            called_ep = mock_req.call_args.args[1]
+            self.assertIn("limit=100", called_ep)
+            self.assertIn("active=1", called_ep)
+            self.assertTrue(
+                NumberingRangeSnapshot.objects.filter(
+                    company=self.company, document_type=5, kind=NumberingRangeSnapshot.KIND_RESOLUTIONS, success=True
+                ).exists()
+            )
+
+    def test_get_note_catalogs_never_returns_blank_reason_names(self):
+        from unittest.mock import patch
+        from apps.invoicing.notes import get_note_catalogs
+
+        fake_conn = type("Conn", (), {"enabled": True, "encrypted_access_token": "tok"})()
+        fake_link = type("Link", (), {"matias_client_uuid": "cli-123"})()
+        with patch("apps.invoicing.notes._connection", return_value=(fake_conn, fake_link)), \
+             patch("apps.invoicing.notes.decrypt_secret", return_value="plain"), \
+             patch("apps.invoicing.notes.matias_request", return_value={
+                 "ok": True,
+                 "data": {"dataRecords": {"data": [
+                     {"id": 1, "code": "1", "name": "", "type_document_id": 5},
+                     {"id": 2, "code": "2", "description": "", "type_document_id": 5},
+                     {"id": 3, "code": "3", "name": "Rebaja comercial", "type_document_id": 5},
+                 ]}},
+             }):
+            cats = get_note_catalogs(self.company)
+        for item in cats["credit_reasons"]:
+            self.assertTrue(bool(str(item["name"]).strip()), f"Motivo sin nombre: {item}")
+        names_by_code = {i["code"]: i["name"] for i in cats["credit_reasons"]}
+        self.assertIn("Devolución parcial", names_by_code["1"])
+        self.assertIn("Anulación", names_by_code["2"])
+        self.assertEqual(names_by_code["3"], "Rebaja comercial")
+
+    def test_fev_pos_return_blocks_when_nc_resolution_missing_without_side_effects(self):
+        from unittest.mock import patch
+        from apps.pos.models import PosReturn
+
+        res_mix = confirm_pos_checkout(
+            company=self.company, register_id=str(self.reg.id), user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "5000.00"}],
+            document_mode=PosConfig.DOC_MODE_FEV,
+            credit_amount="15000.00", credit_due_date=bogota_today() + timedelta(days=30),
+            cart_payload=self._cart(), simulate=True,
+        )
+        sale_mix = res_mix["sale"]
+        cash_before = PosShift.objects.get(pk=self.shift1.pk).expected_cash_amount
+        stock_before = StockBalance.objects.get(variant=self.variant, location=self.loc).quantity
+        consumed_before = SubscriptionModuleBalance.objects.get(pk=self.balance.pk).consumed_documents
+
+        with patch("apps.invoicing.notes.resolve_note_resolution", return_value={"resolution_number": "", "prefix": ""}):
+            with self.assertRaises(PosError) as ctx:
+                confirm_pos_return(
+                    company=self.company, sale_id=str(sale_mix.id), register_id=str(self.reg.id), user=self.owner,
+                    idempotency_key=str(uuid.uuid4()), operation_kind="partial_return", reason_code="1",
+                    reason_label="Devolución parcial", notes="", lines_input=[],
+                    return_to_inventory=True, item_condition="good", confirm_refund_now=False,
+                    refunds_input=[], simulate=False,
+                )
+        self.assertEqual(ctx.exception.code, "note_resolution_missing")
+        self.assertEqual(PosReturn.objects.filter(original_sale=sale_mix).count(), 0)
+        self.assertEqual(PosShift.objects.get(pk=self.shift1.pk).expected_cash_amount, cash_before)
+        self.assertEqual(StockBalance.objects.get(variant=self.variant, location=self.loc).quantity, stock_before)
+        self.assertEqual(SubscriptionModuleBalance.objects.get(pk=self.balance.pk).consumed_documents, consumed_before)
+
+    def test_recover_uncertain_fev_pos_return_and_partial_then_remaining_return(self):
+        from unittest.mock import patch
+        from apps.invoicing.models import ElectronicNote, ElectronicNoteEmissionAttempt
+        from apps.pos.models import PosReturn
+        from apps.pos.returns_services import retry_or_reconcile_pos_return_fiscal
+
+        # Venta mixta de 2 unidades x $10.000 ($5.000 efectivo + $15.000 cartera)
+        cart_2u = {
+            "register_id": str(self.reg.id),
+            "customer_id": str(self.customer.id),
+            "customer_name": self.customer.company_name,
+            "customer_dni": self.customer.dni,
+            "lines": [{"product_id": self.product.id, "variant_id": self.variant.id, "quantity": "2", "unit_price": "10000"}],
+        }
+        res_mix = confirm_pos_checkout(
+            company=self.company, register_id=str(self.reg.id), user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "5000.00"}],
+            document_mode=PosConfig.DOC_MODE_FEV,
+            credit_amount="15000.00", credit_due_date=bogota_today() + timedelta(days=30),
+            cart_payload=cart_2u, simulate=True,
+        )
+        sale_mix = res_mix["sale"]
+        orig_line = sale_mix.lines.first()
+        stock_after_sale = StockBalance.objects.get(variant=self.variant, location=self.loc).quantity
+        self.assertEqual(stock_after_sale, Decimal("48.000"))
+
+        # Devolución parcial 1 unidad ($10.000) que queda inicialmente INCIERTA (como DEV-000003)
+        ret1_res = confirm_pos_return(
+            company=self.company, sale_id=str(sale_mix.id), register_id=str(self.reg.id), user=self.owner,
+            idempotency_key=str(uuid.uuid4()), operation_kind="partial_return", reason_code="1",
+            reason_label="Devolución parcial", notes="Prueba DEV-000003",
+            lines_input=[{"original_line_id": str(orig_line.id), "quantity": "1"}],
+            return_to_inventory=True, item_condition="good", confirm_refund_now=False,
+            refunds_input=[], simulate=True,
+        )
+        ret1 = ret1_res["pos_return"]
+        note1 = ret1.electronic_note
+        self.assertIsNotNone(note1)
+        self.assertEqual(note1.correction_code, "1")
+        self.assertEqual(note1.adjustment_kind, ElectronicNote.ADJUSTMENT_RETURN)
+
+        # Simular estado histórico DEV-000003: incierta sin resolution_number y sin reintegro ni stock aplicado
+        ElectronicNote.objects.filter(pk=note1.pk).update(
+            status=ElectronicNote.STATUS_UNCERTAIN, fiscal_number="", cude="", prefix="",
+            quota_state=ElectronicNote.QUOTA_RESERVED, validated_at=None,
+            last_error="No se encontró una resolución de facturación activa para los datos proporcionados",
+        )
+        ElectronicNoteEmissionAttempt.objects.filter(note=note1).update(
+            status=ElectronicNoteEmissionAttempt.STATUS_UNCERTAIN,
+            message="No se encontró una resolución de facturación activa para los datos proporcionados",
+            request_payload={"uuid": str(note1.client_uuid)},
+        )
+        PosReturn.objects.filter(pk=ret1.pk).update(
+            fiscal_status=PosSale.FISCAL_UNCERTAIN, fiscal_number="", cude="",
+            inventory_status=PosReturn.INV_PENDING, refund_status=PosReturn.REFUND_PENDING,
+        )
+        # Limpiar ajuste y movimiento previos para probar recuperación desde cero en estado incierto
+        ReceivableAdjustment.objects.filter(source_key=f"note:{note1.id}").delete()
+        from apps.receivables.services import recompute_account_balances
+        acc = ReceivableAccount.objects.get(invoice_id=sale_mix.sales_invoice_id)
+        recompute_account_balances(acc)
+        self.assertEqual(acc.balance_due, Decimal("15000.00"))
+        self.assertEqual(PosReturn.objects.filter(original_sale=sale_mix).count(), 1)
+        self.assertEqual(ElectronicNote.objects.filter(source_invoice=sale_mix.sales_invoice).count(), 1)
+
+        # Recuperar el MISMO DEV-000003 cuando el proveedor confirma ausencia -> reintenta con resolution_number + prefix
+        with patch(
+            "apps.invoicing.notes_emission.check_note_absent_upstream",
+            return_value={"state": "absent", "lookups": [str(note1.client_uuid)], "message": "No existe en proveedor."},
+        ):
+            recovered = retry_or_reconcile_pos_return_fiscal(
+                company=self.company, return_id=str(ret1.id), user=self.owner, simulate=True,
+            )
+
+        # NO se clonó PosReturn ni ElectronicNote
+        self.assertEqual(PosReturn.objects.filter(original_sale=sale_mix).count(), 1)
+        self.assertEqual(ElectronicNote.objects.filter(source_invoice=sale_mix.sales_invoice).count(), 1)
+        self.assertEqual(recovered.id, ret1.id)
+        self.assertEqual(recovered.fiscal_status, PosSale.FISCAL_ACCEPTED)
+        self.assertEqual(recovered.refund_status, PosReturn.REFUND_NONE)
+        note1.refresh_from_db()
+        self.assertEqual(note1.prefix, "NC")
+        last_attempt = note1.emission_attempts.order_by("-attempt_number").first()
+        self.assertEqual(last_attempt.attempt_number, 2)
+        self.assertEqual(last_attempt.request_payload.get("resolution_number"), "18760000001")
+        self.assertEqual(last_attempt.request_payload.get("prefix"), "NC")
+
+        # Saldo FEV6 baja $15.000 -> $5.000 sin retirar efectivo
+        acc.refresh_from_db()
+        self.assertEqual(acc.balance_due, Decimal("5000.00"))
+        self.shift1.refresh_from_db()
+        self.assertEqual(self.shift1.expected_cash_amount, Decimal("55000.00"))
+
+        # Segunda devolución por la unidad restante ($10.000): máximo reintegrable es $5.000, saldo final $0
+        avail2 = get_sale_return_availability(sale_mix)
+        self.assertEqual(avail2["receivable_balance_due"], "5000.00")
+        self.assertEqual(avail2["real_paid_total"], "5000.00")
+
+        ret2_res = confirm_pos_return(
+            company=self.company, sale_id=str(sale_mix.id), register_id=str(self.reg.id), user=self.owner,
+            idempotency_key=str(uuid.uuid4()), operation_kind="partial_return", reason_code="1",
+            reason_label="Devolución restante", notes="",
+            lines_input=[{"original_line_id": str(orig_line.id), "quantity": "1"}],
+            return_to_inventory=True, item_condition="good", confirm_refund_now=True,
+            refunds_input=[{"payment_method_id": str(self.methods["CASH"].id), "amount": "5000.00"}],
+            simulate=True,
+        )
+        self.assertEqual(ret2_res["pos_return"].fiscal_status, PosSale.FISCAL_ACCEPTED)
+        acc.refresh_from_db()
+        self.assertEqual(acc.balance_due, Decimal("0.00"))
+        self.assertEqual(acc.credit_balance, Decimal("0.00"))
+        self.shift1.refresh_from_db()
+        self.assertEqual(self.shift1.expected_cash_amount, Decimal("50000.00"))
+

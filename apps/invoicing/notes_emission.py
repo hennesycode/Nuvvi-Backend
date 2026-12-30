@@ -291,7 +291,7 @@ def process_note_attempt(attempt_id, actor=None):
     if not connection or not connection.enabled:
         release_note_quota(note)
         attempt.status = ElectronicNoteEmissionAttempt.STATUS_FAILED
-        attempt.message = "No hay conexión MATIAS activa para el ambiente de la empresa."
+        attempt.message = "No hay conexión fiscal activa para el ambiente de la empresa."
         attempt.save(update_fields=["status", "message", "updated_at"])
         ElectronicNote.objects.filter(pk=note.pk).update(status=ElectronicNote.STATUS_REJECTED, last_error=attempt.message, updated_at=timezone.now())
         return attempt
@@ -468,6 +468,95 @@ def reconcile_note_attempt(attempt_id, actor=None):
     return attempt
 
 
+def check_note_absent_upstream(note: ElectronicNote, attempt: ElectronicNoteEmissionAttempt | None = None) -> dict:
+    """Consulta el estado remoto de una nota incierta y confirma explícitamente si NO existe.
+
+    Retorna dict con:
+      - ``state``: ``"accepted" | "rejected" | "absent" | "uncertain"``
+      - ``lookups``: lista de identificadores verificados
+      - ``message``: detalle legible
+    """
+    from apps.dian.fiscal_engine import query_matias_status
+    from .emission import _response_confirms_not_found
+
+    if note.status == ElectronicNote.STATUS_VALIDATED:
+        return {"state": "accepted", "lookups": [], "message": "La nota ya está validada."}
+    if attempt and attempt.simulated:
+        return {"state": "absent", "lookups": [str(note.client_uuid)], "message": "Simulación local."}
+
+    connection, link = _connection(note.company)
+    if not connection or not connection.enabled:
+        return {"state": "uncertain", "lookups": [], "message": "No hay conexión fiscal activa para verificar el documento."}
+
+    token = decrypt_secret(connection.encrypted_access_token)
+    client_uuid = (link.matias_client_uuid if link else "") or ""
+    lookups: list[str] = []
+    for cand in (
+        note.matias_uuid,
+        attempt.matias_uuid if attempt else "",
+        str(attempt.idempotency_key) if attempt and attempt.idempotency_key else "",
+        str((attempt.request_payload or {}).get("uuid") or "") if attempt else "",
+        str(note.client_uuid or ""),
+        str(note.id),
+    ):
+        c = str(cand or "").strip()
+        if c and c not in lookups:
+            lookups.append(c)
+
+    if not lookups:
+        return {"state": "uncertain", "lookups": [], "message": "Sin identificadores para consultar."}
+
+    zip_key = (note.zip_key or (attempt.zip_key if attempt else "")) or ""
+    track_id = note.cude if attempt and attempt.dian_status_code == "98" and note.cude else ""
+    all_absent = True
+    for idx, lookup in enumerate(lookups):
+        q_res = query_matias_status(
+            connection,
+            token=token,
+            client_uuid=client_uuid,
+            lookup_uuid=lookup,
+            track_id=track_id if idx == 0 else "",
+            zip_key=zip_key if idx == 0 else "",
+        )
+        classification = q_res.get("classification")
+        extracted = q_res.get("extracted") or {}
+        parsed = extracted.get("primary") or {}
+        res = q_res.get("response") or {}
+        msg = str(
+            (extracted.get("fiscal") or {}).get("StatusMessage")
+            or parsed.get("message")
+            or res.get("error")
+            or ""
+        )
+        if classification == "accepted" and attempt:
+            _apply_note_accepted(note, attempt, parsed)
+            return {"state": "accepted", "lookups": lookups, "message": msg or "Validada en conciliación."}
+        if classification == "rejected" and attempt:
+            release_note_quota(note)
+            attempt.status = ElectronicNoteEmissionAttempt.STATUS_REJECTED
+            attempt.message = msg[:500]
+            attempt.save(update_fields=["status", "message", "updated_at"])
+            ElectronicNote.objects.filter(pk=note.pk).update(
+                status=ElectronicNote.STATUS_REJECTED,
+                rejection_reason=msg[:500],
+                last_error=msg[:500],
+                updated_at=timezone.now(),
+            )
+            return {"state": "rejected", "lookups": lookups, "message": msg or "Rechazada en conciliación."}
+        used_uuid_lookup = not (idx == 0 and (zip_key or track_id))
+        if not _response_confirms_not_found(res, used_uuid_lookup=used_uuid_lookup):
+            all_absent = False
+            break
+
+    if all_absent:
+        return {
+            "state": "absent",
+            "lookups": lookups,
+            "message": f"Verificado en proveedor fiscal por identificador ({', '.join(lookups)}): no existe.",
+        }
+    return {"state": "uncertain", "lookups": lookups, "message": "Respuesta ambigua al consultar el proveedor fiscal."}
+
+
 def start_note_emission(note: ElectronicNote, *, actor=None, simulate: bool = False):
     try:
         if note.source_invoice_id:
@@ -502,7 +591,7 @@ def start_note_emission(note: ElectronicNote, *, actor=None, simulate: bool = Fa
         res_info = resolve_note_resolution(note.company, note.note_type)
         if not res_info.get("resolution_number"):
             raise FiscalError(
-                "No hay resolución activa en MATIAS para notas crédito/débito en este ambiente.",
+                "No hay resolución activa para notas crédito/débito en este ambiente.",
                 code="note_resolution_missing",
                 status_code=422,
             )

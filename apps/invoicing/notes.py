@@ -101,13 +101,17 @@ def _is_positive_iva_tax(tax: dict) -> bool:
     return rate > Decimal("0") or fixed > Decimal("0")
 
 
-def _dedupe_note_reasons(rows: list[dict]) -> list[dict]:
+def _dedupe_note_reasons(rows: list[dict], *, fallback_map: dict[str, str] | None = None) -> list[dict]:
     seen: set[tuple[str, str]] = set()
     unique: list[dict] = []
     for row in rows:
         code = str(row.get("code") or "").strip()
         name = str(row.get("name") or "").strip()
+        if not name and fallback_map and code in fallback_map:
+            name = fallback_map[code]
         if not code and not name:
+            continue
+        if not name:
             continue
         key = (code, name.lower())
         if key in seen:
@@ -117,8 +121,19 @@ def _dedupe_note_reasons(rows: list[dict]) -> list[dict]:
     return unique
 
 
+def _extract_reason_name(raw: dict, fallback_map: dict[str, str]) -> str:
+    for key in ("name", "description", "concept", "label", "title"):
+        val = str(raw.get(key) or "").strip()
+        if val:
+            return val
+    code = str(raw.get("code") or raw.get("id") or "").strip()
+    return fallback_map.get(code, "")
+
+
 def get_note_catalogs(company) -> dict:
-    """Consulta catálogos oficiales de MATIAS (/correction-notes y /operation-type) con respaldo DIAN."""
+    """Consulta catálogos oficiales (/correction-notes y /operation-type) con respaldo DIAN."""
+    credit_fallback_map = {r["code"]: r["name"] for r in CREDIT_CORRECTION_FALLBACK}
+    debit_fallback_map = {r["code"]: r["name"] for r in DEBIT_CORRECTION_FALLBACK}
     credit_reasons = list(CREDIT_CORRECTION_FALLBACK)
     debit_reasons = list(DEBIT_CORRECTION_FALLBACK)
     operation_types = list(OPERATION_TYPES_FALLBACK)
@@ -142,25 +157,35 @@ def get_note_catalogs(company) -> dict:
                 )
                 if isinstance(rows, list) and rows:
                     parsed_credit = [
-                        {"id": str(r.get("id") or r.get("code")), "code": str(r.get("code") or r.get("id")), "name": str(r.get("name") or "")}
+                        {
+                            "id": str(r.get("id") or r.get("code")),
+                            "code": str(r.get("code") or r.get("id")),
+                            "name": _extract_reason_name(r, credit_fallback_map),
+                        }
                         for r in rows
                         if str(r.get("type_document_id") or r.get("document_type") or "5") in ("5", "91", "credit", "")
                     ]
                     parsed_debit = [
-                        {"id": str(r.get("id") or r.get("code")), "code": str(r.get("code") or r.get("id")), "name": str(r.get("name") or "")}
+                        {
+                            "id": str(r.get("id") or r.get("code")),
+                            "code": str(r.get("code") or r.get("id")),
+                            "name": _extract_reason_name(r, debit_fallback_map),
+                        }
                         for r in rows
                         if str(r.get("type_document_id") or r.get("document_type") or "") in ("4", "92", "debit")
                     ]
-                    if parsed_credit:
-                        credit_reasons = _dedupe_note_reasons(parsed_credit)
-                    if parsed_debit:
-                        debit_reasons = _dedupe_note_reasons(parsed_debit)
+                    deduped_credit = _dedupe_note_reasons(parsed_credit, fallback_map=credit_fallback_map)
+                    deduped_debit = _dedupe_note_reasons(parsed_debit, fallback_map=debit_fallback_map)
+                    if deduped_credit:
+                        credit_reasons = deduped_credit
+                    if deduped_debit:
+                        debit_reasons = deduped_debit
     except Exception:  # noqa: BLE001 - el fallback DIAN oficial mantiene operativa la UI
         pass
 
     return {
-        "credit_reasons": _dedupe_note_reasons(credit_reasons),
-        "debit_reasons": _dedupe_note_reasons(debit_reasons),
+        "credit_reasons": _dedupe_note_reasons(credit_reasons, fallback_map=credit_fallback_map),
+        "debit_reasons": _dedupe_note_reasons(debit_reasons, fallback_map=debit_fallback_map),
         "operation_types": operation_types,
     }
 
@@ -609,42 +634,133 @@ def save_note_draft(*, company, invoice: SalesInvoice, data: dict, instance: Ele
     return note
 
 
-def resolve_note_resolution(company, note_type: str) -> dict:
-    """Obtiene resolution_number y prefix activos en MATIAS para Nota Crédito (5) o Nota Débito (4)."""
+def _is_note_resolution_active(item: dict) -> bool:
+    for key in ("active", "is_active"):
+        if key in item:
+            val = item.get(key)
+            if isinstance(val, bool):
+                return val
+            if val in (0, "0", "false", "False", None, ""):
+                return False
+            try:
+                return int(val) != 0
+            except (TypeError, ValueError):
+                return str(val).strip().lower() in ("true", "yes", "active", "activa")
+    return True
+
+
+def _is_note_resolution_usable(item: dict, *, target_type_id: int, today) -> bool:
+    from .fiscal import _parse_date
+
+    if not isinstance(item, dict) or not _is_note_resolution_active(item):
+        return False
+    try:
+        doc_type = int(item.get("type_document_id") or item.get("document_type_id") or 0)
+    except (TypeError, ValueError):
+        doc_type = 0
+    if doc_type != target_type_id:
+        return False
+    res_num = str(item.get("resolution_number") or "").strip()
+    if not res_num:
+        return False
+    start = _parse_date(item.get("date_from"))
+    end = _parse_date(item.get("date_up"))
+    if start and today < start:
+        return False
+    if end and today > end:
+        return False
+    try:
+        range_up = int(item.get("range_up") or 0)
+        initial_number = int(item.get("initial_number") or 0)
+    except (TypeError, ValueError):
+        range_up, initial_number = 0, 0
+    if range_up > 0 and initial_number > range_up:
+        return False
+    return True
+
+
+def resolve_note_resolution(company, note_type: str, *, allow_remote: bool = True) -> dict:
+    """Obtiene resolution_number y prefix activos para Nota Crédito (5) o Nota Débito (4).
+
+    Revisa primero snapshots exitosos del tipo específico y luego cualquier snapshot de
+    resoluciones de la misma empresa y ambiente. Si no encuentra resolución vigente,
+    consulta `/resolutions` con paginación amplia (`limit=100`) y cachea el resultado.
+    """
+    from .fiscal import _normalize_resolution
     from .models import NumberingRangeSnapshot
 
     target_type_id = 5 if note_type == ElectronicNote.TYPE_CREDIT else 4
-    snapshot = (
-        NumberingRangeSnapshot.objects.filter(company=company, environment=company.environment)
-        .order_by("-fetched_at")
-        .first()
+    today = timezone.localdate()
+
+    # 1. Buscar en snapshots exitosos (primero los del tipo exacto, luego cualquier snapshot de resoluciones)
+    base_qs = NumberingRangeSnapshot.objects.filter(
+        company=company,
+        environment=company.environment,
+        kind=NumberingRangeSnapshot.KIND_RESOLUTIONS,
+        success=True,
     )
-    if snapshot and isinstance(snapshot.payload, dict):
+    typed_snaps = list(base_qs.filter(document_type=target_type_id).order_by("-fetched_at", "-id")[:5])
+    other_snaps = list(base_qs.exclude(document_type=target_type_id).order_by("-fetched_at", "-id")[:10])
+    for snapshot in [*typed_snaps, *other_snaps]:
+        if not isinstance(snapshot.payload, dict):
+            continue
         for item in snapshot.payload.get("resolutions") or []:
-            if int(item.get("type_document_id") or 0) == target_type_id and item.get("active", True):
-                res_num = str(item.get("resolution_number") or "").strip()
-                if res_num:
-                    return {"resolution_number": res_num, "prefix": str(item.get("prefix") or "").strip()}
+            if _is_note_resolution_usable(item, target_type_id=target_type_id, today=today):
+                return {
+                    "resolution_number": str(item.get("resolution_number") or "").strip(),
+                    "prefix": str(item.get("prefix") or "").strip(),
+                    "type_document_id": target_type_id,
+                    "source": "snapshot",
+                }
+
+    if not allow_remote:
+        return {"resolution_number": "", "prefix": "", "type_document_id": target_type_id, "source": "missing"}
 
     connection, link = _connection(company)
     if not connection or not connection.enabled:
-        return {"resolution_number": "", "prefix": ""}
+        return {"resolution_number": "", "prefix": "", "type_document_id": target_type_id, "source": "missing"}
     token = decrypt_secret(connection.encrypted_access_token)
     client_uuid = (link.matias_client_uuid if link else "") or ""
-    query = urlencode({"client_uuid": client_uuid}) if client_uuid else ""
-    ep = f"/resolutions?{query}" if query else "/resolutions"
-    resp = matias_request(connection, ep, method="GET", token=token, timeout=15)
-    rows = ((resp.get("data") or {}).get("dataRecords") or {}).get("data") or []
-    for item in rows:
-        try:
-            doc_type = int(item.get("type_document_id") or 0)
-        except (TypeError, ValueError):
-            doc_type = 0
-        active = bool(item.get("active"))
-        res_num = str(item.get("resolution_number") or "").strip()
-        if doc_type == target_type_id and active and res_num:
-            return {"resolution_number": res_num, "prefix": str(item.get("prefix") or "").strip()}
-    return {"resolution_number": "", "prefix": ""}
+
+    query_variants = [
+        {"active": 1, "limit": 100, **({"client_uuid": client_uuid} if client_uuid else {})},
+        {"limit": 100, **({"client_uuid": client_uuid} if client_uuid else {})},
+    ]
+    for params in query_variants:
+        ep = f"/resolutions?{urlencode(params)}"
+        resp = matias_request(connection, ep, method="GET", token=token, timeout=15)
+        if not resp.get("ok"):
+            continue
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        rows = (data.get("dataRecords") or {}).get("data") or data.get("data") or []
+        matching = [
+            item for item in rows
+            if _is_note_resolution_usable(item, target_type_id=target_type_id, today=today)
+        ]
+        if matching:
+            normalized_list = []
+            for item in matching:
+                norm = _normalize_resolution(item)
+                norm["active"] = True
+                if not norm.get("type_document_id"):
+                    norm["type_document_id"] = target_type_id
+                normalized_list.append(norm)
+            NumberingRangeSnapshot.objects.create(
+                company=company,
+                environment=company.environment,
+                document_type=target_type_id,
+                kind=NumberingRangeSnapshot.KIND_RESOLUTIONS,
+                payload={"resolutions": normalized_list},
+                success=True,
+            )
+            chosen = normalized_list[0]
+            return {
+                "resolution_number": str(chosen.get("resolution_number") or "").strip(),
+                "prefix": str(chosen.get("prefix") or "").strip(),
+                "type_document_id": target_type_id,
+                "source": "provider",
+            }
+    return {"resolution_number": "", "prefix": "", "type_document_id": target_type_id, "source": "missing"}
 
 
 def build_note_matias_payload(note: ElectronicNote, *, idempotency_key: str = "", resolution_number: str = "") -> dict:
