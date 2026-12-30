@@ -28,6 +28,13 @@ from apps.tenants.portal_access import TenantUser, resolve_portal_company
 
 
 def _serialize_sale(sale: PosSale) -> dict:
+    from apps.receivables.models import ReceivableAccount
+
+    rec_acc = None
+    if sale.sales_invoice_id:
+        rec_acc = ReceivableAccount.objects.filter(invoice_id=sale.sales_invoice_id).only("id", "balance_due", "credit_balance", "status", "due_date").first()
+    if not rec_acc:
+        rec_acc = ReceivableAccount.objects.filter(pos_sale_id=sale.id).only("id", "balance_due", "credit_balance", "status", "due_date").first()
     return {
         "id": str(sale.id),
         "sale_number": sale.sale_number,
@@ -60,6 +67,13 @@ def _serialize_sale(sale: PosSale) -> dict:
         "tax_total": f"{sale.tax_total:.2f}",
         "total": f"{sale.total:.2f}",
         "paid_total": f"{sale.paid_total:.2f}",
+        "credit_total": f"{sale.credit_total:.2f}",
+        "credit_due_date": sale.credit_due_date.isoformat() if sale.credit_due_date else None,
+        "credit_days": sale.credit_days,
+        "receivable_account_id": str(rec_acc.id) if rec_acc else None,
+        "receivable_balance_due": f"{rec_acc.balance_due:.2f}" if rec_acc else None,
+        "receivable_credit_balance": f"{rec_acc.credit_balance:.2f}" if rec_acc else None,
+        "receivable_status": rec_acc.status if rec_acc else None,
         "change_total": f"{sale.change_total:.2f}",
         "notes": sale.notes,
         "version": sale.version,
@@ -394,6 +408,9 @@ class PosCheckoutView(APIView):
                 sale_id=request.data.get("sale_id"),
                 version=request.data.get("version"),
                 cart_payload=request.data.get("cart") or request.data,
+                credit_amount=request.data.get("credit_amount", 0),
+                credit_due_date=request.data.get("credit_due_date"),
+                credit_days=request.data.get("credit_days"),
                 simulate=bool(request.data.get("simulate", False)),
                 simulation_scenario=str(request.data.get("simulation_scenario") or "success"),
             )

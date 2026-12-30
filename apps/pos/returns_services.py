@@ -97,11 +97,40 @@ def get_sale_return_availability(sale: PosSale) -> dict[str, Any]:
                 "unit_total": f"{(l.total / l.quantity) if l.quantity > 0 else l.total:.2f}",
             }
         )
+    from apps.receivables.models import ReceivableAccount
+
+    rec_acc = None
+    if sale.sales_invoice_id:
+        rec_acc = ReceivableAccount.objects.filter(invoice_id=sale.sales_invoice_id).first()
+    if not rec_acc:
+        rec_acc = ReceivableAccount.objects.filter(pos_sale_id=sale.id).first()
+
+    is_credit_sale = bool(rec_acc) or (sale.credit_total or Decimal("0.00")) > Decimal("0.00")
+    if rec_acc:
+        real_paid_total = rec_acc.initial_cash_paid + rec_acc.paid_total
+        receivable_balance_due = rec_acc.balance_due
+    else:
+        real_paid_total = sale.paid_total or Decimal("0.00")
+        receivable_balance_due = sale.credit_total or Decimal("0.00")
+
+    prior_refunded_total = (
+        prior_returns.filter(note_kind=PosReturn.NOTE_CREDIT)
+        .exclude(fiscal_status=PosSale.FISCAL_REJECTED)
+        .aggregate(t=Sum("refunded_total"))["t"]
+        or Decimal("0.00")
+    )
+    max_refundable_amount = max(Decimal("0.00"), real_paid_total - prior_refunded_total)
+
     return {
         "sale_id": str(sale.id),
         "sale_total": f"{sale.total:.2f}",
         "prior_credit_total": f"{prior_credit_total:.2f}",
         "available_credit_amount": f"{max(Decimal('0.00'), sale.total - prior_credit_total):.2f}",
+        "is_credit_sale": is_credit_sale,
+        "real_paid_total": f"{real_paid_total:.2f}",
+        "prior_refunded_total": f"{prior_refunded_total:.2f}",
+        "max_refundable_amount": f"{max_refundable_amount:.2f}",
+        "receivable_balance_due": f"{receivable_balance_due:.2f}",
         "lines": lines_avail,
     }
 
@@ -762,6 +791,18 @@ def confirm_pos_return(
 
                 if refunded_total > grand_total:
                     raise PosError("El reintegro supera el total de la devolución.", code="over_refund")
+                if avail_info.get("is_credit_sale"):
+                    max_paid_refund = Decimal(avail_info["max_refundable_amount"])
+                    curr_debt = Decimal(avail_info["receivable_balance_due"])
+                    excess_after_debt = max(Decimal("0.00"), grand_total - curr_debt)
+                    allowed_refund = min(max_paid_refund, excess_after_debt)
+                    if refunded_total > allowed_refund + Decimal("0.01"):
+                        raise PosError(
+                            f"En ventas a crédito o mixtas solo puedes reintegrar lo realmente pagado que exceda el saldo pendiente (máximo reintegrable: $ {allowed_refund:,.2f}). "
+                            "El resto se descuenta del saldo en cartera.",
+                            code="over_refund_paid",
+                            status_code=409,
+                        )
                 if cash_out_needed > shift.expected_cash_amount:
                     raise PosError(
                         f"Efectivo insuficiente en el turno actual (disponible: $ {shift.expected_cash_amount:,.2f}).",
@@ -885,20 +926,23 @@ def confirm_pos_return(
             pos_return.electronic_note = e_note
             pos_return.save(update_fields=["electronic_note"])
 
-            res_cfg = invoicing_notes.resolve_note_resolution(company, note_type)
+            if simulate:
+                res_cfg = {"resolution_number": "18760000001", "prefix": "NC" if note_type == ElectronicNote.TYPE_CREDIT else "ND"}
+            else:
+                res_cfg = invoicing_notes.resolve_note_resolution(company, note_type)
             e_payload = invoicing_notes.build_note_matias_payload(
                 e_note, idempotency_key=str(pos_return.document_uuid), resolution_number=res_cfg.get("resolution_number") or ""
             )
             e_att = ElectronicNoteEmissionAttempt.objects.create(
                 note=e_note,
                 company=company,
+                environment=company.environment,
                 created_by=user,
                 attempt_number=1,
-                document_uuid=pos_return.document_uuid,
+                idempotency_key=pos_return.document_uuid,
                 status=ElectronicNoteEmissionAttempt.STATUS_QUEUED,
-                payload=e_payload,
+                request_payload=e_payload,
                 simulated=simulate,
-                simulation_scenario=simulation_scenario,
             )
             fev_note_attempt_id = e_att.pk
         else:

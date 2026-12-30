@@ -424,6 +424,7 @@ class ReceivablePaymentCreateView(APIView):
                 reference=vd.get("reference", ""),
                 notes=vd.get("notes", ""),
                 idempotency_key=idem,
+                collection_shift_id=vd.get("collection_shift_id"),
                 actor=request.user,
             )
         except ReceivableError as exc:
@@ -455,6 +456,7 @@ class ReceivablePaymentReverseView(APIView):
                 company=company,
                 payment_id=payment_id,
                 reason=ser.validated_data["reason"],
+                reversal_shift_id=ser.validated_data.get("reversal_shift_id"),
                 actor=request.user,
             )
         except ReceivableError as exc:
