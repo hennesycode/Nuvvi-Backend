@@ -174,7 +174,7 @@ def save_pos_payment_method(
         fiscal_method = 1
     if fiscal_method != 1:
         raise PosError(
-            "Las ventas a crédito en POS aún no están habilitadas; usa pago de contado en POS o emite la factura a crédito desde Facturación Electrónica.",
+            "El crédito se activa directamente en el cobro de la venta POS (emite Factura Electrónica y registra el saldo en Cartera); no crees un medio de caja ficticio para crédito.",
             code="credit_reserved",
         )
 
@@ -631,7 +631,16 @@ def _validate_and_normalize_payments(
     return normalized, _q2(received_total), _q2(applied_total), _q2(change_total)
 
 
-def _create_linked_fev_invoice(*, sale: PosSale, user, pos_config: PosConfig, location_id: int) -> tuple[SalesInvoice, InvoiceEmissionAttempt]:
+def _create_linked_fev_invoice(
+    *,
+    sale: PosSale,
+    user,
+    pos_config: PosConfig,
+    location_id: int,
+    simulate: bool = False,
+    simulation_scenario: str = "success",
+) -> tuple[SalesInvoice, InvoiceEmissionAttempt]:
+    is_credit_sale = sale.credit_total > Decimal("0.00")
     inv = SalesInvoice.objects.create(
         company=sale.company,
         environment=sale.environment,
@@ -643,6 +652,9 @@ def _create_linked_fev_invoice(*, sale: PosSale, user, pos_config: PosConfig, lo
         customer_dni=sale.customer_dni,
         customer_snapshot={**(sale.customer_snapshot or {}), "pos_sale_id": str(sale.id)},
         status=SalesInvoice.STATUS_PREPARED,
+        payment_terms=SalesInvoice.PAYMENT_CREDIT if is_credit_sale else SalesInvoice.PAYMENT_CASH,
+        credit_due_date=sale.credit_due_date if is_credit_sale else None,
+        credit_days=sale.credit_days if is_credit_sale else None,
         document_uuid=sale.document_uuid,
         subtotal_gross=sale.subtotal_gross,
         line_discount_total=sale.discount_total,
@@ -693,13 +705,28 @@ def _create_linked_fev_invoice(*, sale: PosSale, user, pos_config: PosConfig, lo
                 position=t.position,
             )
 
+    pos_idx = 0
     for p in sale.payments.filter(status=PosSalePayment.STATUS_REGISTERED):
         SalesInvoicePayment.objects.create(
             invoice=inv,
+            position=pos_idx,
             payment_method_id=p.fiscal_payment_method_id,
             means_payment_id=p.means_payment_id,
             means_payment_name=p.payment_method_name,
             value_paid=p.applied_amount,
+        )
+        pos_idx += 1
+
+    if is_credit_sale:
+        SalesInvoicePayment.objects.create(
+            invoice=inv,
+            position=pos_idx,
+            payment_method_id=SalesInvoicePayment.METHOD_CREDIT,
+            means_payment_id=30,  # Instrumento no definido / Acuerdo mutuo para crédito DIAN
+            means_payment_name="Crédito",
+            value_paid=sale.credit_total,
+            due_date=sale.credit_due_date,
+            duration_days=sale.credit_days,
         )
 
     snap_res, snap_pref = _resolve_numbering_snapshot(
@@ -735,6 +762,8 @@ def _create_linked_fev_invoice(*, sale: PosSale, user, pos_config: PosConfig, lo
         attempt_number=1,
         document_uuid=sale.document_uuid,
         status=InvoiceEmissionAttempt.STATUS_QUEUED,
+        simulated=simulate,
+        simulation_scenario=simulation_scenario,
     )
     return inv, attempt
 
@@ -750,6 +779,9 @@ def confirm_pos_checkout(
     sale_id: str | None = None,
     version: int | None = None,
     cart_payload: dict[str, Any] | None = None,
+    credit_amount: Any = 0,
+    credit_due_date: Any = None,
+    credit_days: int | None = None,
     simulate: bool = False,
     simulation_scenario: str = "success",
 ) -> dict[str, Any]:
@@ -853,11 +885,81 @@ def confirm_pos_checkout(
         if not location_id:
             raise PosError("La caja no tiene una ubicación de inventario asignada.", code="location_required")
 
-        normalized_payments, received_total, applied_total, change_total = _validate_and_normalize_payments(
-            company=company,
-            sale_total=sale.total,
-            payments_input=payments_input,
-        )
+        try:
+            credit_dec = _q2(credit_amount or 0)
+        except Exception:
+            raise PosError("El valor financiado a crédito es inválido.", code="invalid_credit_amount")
+        if credit_dec < Decimal("0.00"):
+            raise PosError("El valor financiado a crédito no puede ser negativo.", code="invalid_credit_amount")
+        if credit_dec > sale.total:
+            raise PosError("El valor financiado a crédito no puede superar el total de la venta.", code="invalid_credit_amount")
+
+        is_credit_sale = credit_dec > Decimal("0.00")
+        due_dt = None
+        days_val = None
+        if is_credit_sale:
+            from datetime import date as _date, timedelta as _timedelta
+            from apps.receivables.services import bogota_today
+
+            if chosen_mode != PosConfig.DOC_MODE_FEV:
+                raise PosError(
+                    "Las ventas a crédito o mixtas en POS deben emitirse como Factura Electrónica de Venta (FEV).",
+                    code="credit_requires_fev",
+                    status_code=400,
+                )
+            clean_dni = str(sale.customer_dni or "").strip()
+            if not sale.customer_id or not clean_dni or clean_dni == "222222222222":
+                raise PosError(
+                    "Selecciona un cliente identificado (no Consumidor final) para ventas a crédito o mixtas.",
+                    code="credit_customer_required",
+                    status_code=400,
+                )
+            today_co = bogota_today()
+            if credit_due_date:
+                try:
+                    due_dt = credit_due_date if isinstance(credit_due_date, _date) else _date.fromisoformat(str(credit_due_date)[:10])
+                except ValueError:
+                    raise PosError("La fecha de vencimiento del crédito no es válida.", code="invalid_due_date")
+                if due_dt < today_co:
+                    raise PosError("La fecha de vencimiento del crédito no puede estar en el pasado.", code="invalid_due_date")
+                days_val = max(0, (due_dt - today_co).days)
+            else:
+                try:
+                    days_val = int(credit_days if credit_days is not None else 30)
+                except (TypeError, ValueError):
+                    raise PosError("El plazo de crédito en días no es válido.", code="invalid_due_date")
+                if days_val < 0 or days_val > 3650:
+                    raise PosError("El plazo de crédito debe estar entre 0 y 3650 días.", code="invalid_due_date")
+                due_dt = today_co + _timedelta(days=days_val)
+
+            cash_target = _q2(sale.total - credit_dec)
+            if cash_target == Decimal("0.00"):
+                # Venta 100% a crédito: no se permite registrar pagos ficticios en caja.
+                non_zero_inputs = [
+                    p for p in (payments_input or [])
+                    if _q2(p.get("received_amount") if p.get("received_amount") is not None else (p.get("amount") or 0)) > Decimal("0.00")
+                ]
+                if non_zero_inputs:
+                    raise PosError(
+                        "Una venta totalmente a crédito no debe incluir pagos recibidos en caja.",
+                        code="credit_payment_mismatch",
+                    )
+                normalized_payments = []
+                received_total = Decimal("0.00")
+                applied_total = Decimal("0.00")
+                change_total = Decimal("0.00")
+            else:
+                normalized_payments, received_total, applied_total, change_total = _validate_and_normalize_payments(
+                    company=company,
+                    sale_total=cash_target,
+                    payments_input=payments_input,
+                )
+        else:
+            normalized_payments, received_total, applied_total, change_total = _validate_and_normalize_payments(
+                company=company,
+                sale_total=sale.total,
+                payments_input=payments_input,
+            )
 
         sale.document_mode = chosen_mode
         sale.document_uuid = sale.document_uuid or uuid.uuid4()
@@ -915,11 +1017,17 @@ def confirm_pos_checkout(
         sale.establishment = register.establishment
         sale.shift = shift
         sale.commercial_status = PosSale.COMMERCIAL_CONFIRMED
-        sale.payment_status = PosSale.PAYMENT_PAID
+        if is_credit_sale:
+            sale.payment_status = PosSale.PAYMENT_CREDIT if applied_total == Decimal("0.00") else PosSale.PAYMENT_PARTIAL
+        else:
+            sale.payment_status = PosSale.PAYMENT_PAID
         sale.fiscal_status = PosSale.FISCAL_PROCESSING
         sale.inventory_status = PosSale.INVENTORY_RESERVED
         sale.delivery_status = PosSale.DELIVERY_COMPLETED
         sale.paid_total = applied_total
+        sale.credit_total = credit_dec
+        sale.credit_due_date = due_dt
+        sale.credit_days = days_val
         sale.change_total = change_total
         sale.quota_balance = quota_balance
         sale.quota_state = "reserved"
@@ -927,7 +1035,14 @@ def confirm_pos_checkout(
         sale.version += 1
 
         if chosen_mode == PosConfig.DOC_MODE_FEV:
-            inv, inv_attempt = _create_linked_fev_invoice(sale=sale, user=user, pos_config=pos_config, location_id=location_id)
+            inv, inv_attempt = _create_linked_fev_invoice(
+                sale=sale,
+                user=user,
+                pos_config=pos_config,
+                location_id=location_id,
+                simulate=simulate,
+                simulation_scenario=simulation_scenario,
+            )
             sale.sales_invoice = inv
             StockReservation.objects.filter(pos_sale=sale, status=StockReservation.STATUS_ACTIVE).update(invoice=inv)
             invoice_attempt_id = inv_attempt.pk
@@ -960,6 +1075,9 @@ def confirm_pos_checkout(
                 "sale_number": sale.sale_number,
                 "document_mode": chosen_mode,
                 "total": str(sale.total),
+                "paid_total": str(applied_total),
+                "credit_total": str(credit_dec),
+                "credit_due_date": due_dt.isoformat() if due_dt else None,
                 "change": str(change_total),
                 "cash_delta": str(cash_drawer_delta),
             },
@@ -1305,8 +1423,8 @@ def retry_or_reconcile_pos_fiscal(
     )
     if not sale:
         raise PosError("Venta POS no encontrada.", code="sale_not_found", status_code=404)
-    if sale.payment_status != PosSale.PAYMENT_PAID:
-        raise PosError("Solo puedes recuperar o reintentar ventas con cobro confirmado.", code="unpaid_sale", status_code=409)
+    if sale.payment_status not in {PosSale.PAYMENT_PAID, PosSale.PAYMENT_PARTIAL, PosSale.PAYMENT_CREDIT}:
+        raise PosError("Solo puedes recuperar o reintentar ventas con cobro o crédito confirmado.", code="unpaid_sale", status_code=409)
     if sale.fiscal_status == PosSale.FISCAL_ACCEPTED:
         return sale
 

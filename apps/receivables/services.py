@@ -164,15 +164,17 @@ def recompute_account_balances(account: ReceivableAccount, *, as_of: date | None
         ).aggregate(s=Sum("amount"))["s"]
         or ZERO
     )
+    refunded_sum = account.adjustments.aggregate(s=Sum("refunded_amount"))["s"] or ZERO
     paid_sum = account.applications.filter(is_reversed=False).aggregate(s=Sum("amount"))["s"] or ZERO
 
     debit_total = q2(debit_sum)
     credit_total = q2(credit_sum)
+    refunded_total = q2(refunded_sum)
     paid_total = q2(paid_sum)
     original_total = q2(account.original_amount)
 
     gross_claimable = q2(original_total + debit_total)
-    net = q2(gross_claimable - credit_total - paid_total)
+    net = q2(gross_claimable - credit_total - paid_total + refunded_total)
     if net > ZERO:
         balance_due = net
         credit_balance = ZERO
@@ -437,11 +439,17 @@ def sync_receivable_for_invoice(invoice: SalesInvoice, *, actor=None) -> Receiva
         return ReceivableSyncOutcome(SYNC_NOT_APPLICABLE, "La factura no es a crédito ni genera cartera.")
 
     idem_key = f"invoice:{invoice.id}"
+    from apps.pos.models import PosSale
+
+    linked_pos_sale = PosSale.objects.filter(sales_invoice_id=invoice.id, company_id=invoice.company_id).first()
     with transaction.atomic():
         # Bloqueo determinista de la empresa para evitar carreras en creación concurrente de la misma cuenta.
         Company.objects.select_for_update().get(pk=invoice.company_id)
         existing = ReceivableAccount.objects.select_for_update().filter(idempotency_key=idem_key).first()
         if existing:
+            if linked_pos_sale and existing.pos_sale_id is None:
+                existing.pos_sale_id = linked_pos_sale.id
+                existing.save(update_fields=["pos_sale", "updated_at"])
             resolve_receivable_sync_issue(idem_key)
             applied_pending = _apply_pending_adjustments_for_account(existing, actor=actor)
             if applied_pending:
@@ -471,6 +479,7 @@ def sync_receivable_for_invoice(invoice: SalesInvoice, *, actor=None) -> Receiva
                     customer_name=invoice.customer_name,
                     customer_dni=invoice.customer_dni,
                     invoice=invoice,
+                    pos_sale=linked_pos_sale,
                     source_number=invoice.fiscal_number or invoice.display_number,
                     currency=invoice.currency or "COP",
                     issue_date=issue_dt,
@@ -588,8 +597,19 @@ def sync_electronic_note_to_receivable(
                         "La cuenta por cobrar de la factura origen aún no existe.",
                     )
         else:
+            from apps.pos.models import PosReturn
+
+            linked_pos_return = PosReturn.objects.filter(
+                electronic_note_id=note.id, company=note.company, environment=note.environment
+            ).first()
+            linked_refunded = q2(linked_pos_return.refunded_total or ZERO) if linked_pos_return else ZERO
+
             existing = ReceivableAdjustment.objects.filter(source_key=source_key).first()
             if existing:
+                if linked_refunded > ZERO and existing.refunded_amount != linked_refunded:
+                    existing.refunded_amount = linked_refunded
+                    existing.save(update_fields=["refunded_amount"])
+                    recompute_account_balances(account)
                 resolve_receivable_sync_issue(source_key)
                 outcome = ReceivableSyncOutcome(
                     SYNC_ALREADY_APPLIED,
@@ -608,6 +628,7 @@ def sync_electronic_note_to_receivable(
                             source_key=source_key,
                             source_number=note.fiscal_number or note.display_number,
                             amount=amount,
+                            refunded_amount=linked_refunded,
                             effective_date=eff_date,
                             description=(note.correction_name or note.notes or adj_type)[:255],
                         )
@@ -780,6 +801,7 @@ def sync_pos_return_to_receivable(
                 else:
                     eff_date = to_bogota_date(pos_return.fiscal_validated_at or timezone.now())
                     amount = q2(pos_return.total)
+                    refunded_amt = q2(pos_return.refunded_total or ZERO)
                     try:
                         with transaction.atomic():
                             adj = ReceivableAdjustment.objects.create(
@@ -788,6 +810,7 @@ def sync_pos_return_to_receivable(
                                 source_key=source_key,
                                 source_number=pos_return.fiscal_number or pos_return.return_number,
                                 amount=amount,
+                                refunded_amount=refunded_amt,
                                 effective_date=eff_date,
                                 description=(pos_return.reason_label or "Devolución POS")[:255],
                             )
@@ -855,6 +878,7 @@ def register_payment(
     reference: str = "",
     notes: str = "",
     idempotency_key: str | None = None,
+    collection_shift_id=None,
     actor=None,
 ) -> tuple[CustomerPayment, ReceivableAccount, bool]:
     """Registra abono/pago con bloqueo concurrente, validación estricta Decimal e idempotencia.
@@ -949,7 +973,44 @@ def register_payment(
                 status_code=400,
             )
 
+        collection_shift = None
+        cash_movement = None
+        if collection_shift_id and mp_id == 10:
+            from apps.pos.models import PosCashMovement, PosShift
+
+            shift_uuid = _safe_uuid(collection_shift_id)
+            if not shift_uuid:
+                raise ReceivableError("El turno de caja seleccionado no es válido.", code="invalid_shift", status_code=400)
+            collection_shift = (
+                PosShift.objects.select_for_update()
+                .filter(id=shift_uuid, company=company, environment=company.environment)
+                .first()
+            )
+            if not collection_shift:
+                raise ReceivableError("Turno de caja no encontrado en esta empresa y ambiente.", code="shift_not_found", status_code=404)
+            if collection_shift.status != PosShift.STATUS_OPEN:
+                raise ReceivableError(
+                    "El turno seleccionado está cerrado. Abre un turno vigente para ingresar efectivo a caja.",
+                    code="shift_closed",
+                    status_code=409,
+                )
+
         receipt_number = _next_receipt_number(company, company.environment)
+        if collection_shift is not None:
+            from apps.pos.models import PosCashMovement
+
+            cash_movement = PosCashMovement.objects.create(
+                company=company,
+                shift=collection_shift,
+                movement_type=PosCashMovement.TYPE_CASH_IN,
+                amount=amount,
+                reason=f"Abono cartera {receipt_number} · {account.source_number}"[:255],
+                reference=clean_ref or receipt_number,
+                created_by=actor,
+            )
+            collection_shift.expected_cash_amount = q2(collection_shift.expected_cash_amount + amount)
+            collection_shift.save(update_fields=["expected_cash_amount"])
+
         payment = CustomerPayment.objects.create(
             company=company,
             environment=company.environment,
@@ -964,6 +1025,8 @@ def register_payment(
             reference=clean_ref,
             notes=clean_notes,
             status=CustomerPayment.STATUS_ACTIVE,
+            collection_shift=collection_shift,
+            cash_movement=cash_movement,
             idempotency_key=hashed_idem,
             request_fingerprint=fingerprint,
             created_by=actor,
@@ -983,6 +1046,8 @@ def register_payment(
                 "invoice_number": account.source_number,
                 "amount": str(amount),
                 "means_payment_name": mp_name,
+                "collection_shift_id": str(collection_shift.id) if collection_shift else None,
+                "sale_shift_id": str(account.pos_sale.shift_id) if account.pos_sale_id and account.pos_sale else None,
                 "balance_due_after": str(account.balance_due),
                 "status_after": account.status,
             },
@@ -995,6 +1060,7 @@ def reverse_payment(
     company: Company,
     payment_id,
     reason: str,
+    reversal_shift_id=None,
     actor=None,
 ) -> tuple[CustomerPayment, ReceivableAccount, ReceivableReversal]:
     """Reversa un pago conservando su historial y restaurando el saldo de forma atómica."""
@@ -1019,6 +1085,52 @@ def reverse_payment(
 
         account = ReceivableAccount.objects.select_for_update().get(pk=app.account_id)
         now = timezone.now()
+
+        historical_shift_closed = False
+        reversal_cash_shift_id = None
+        if payment.collection_shift_id and payment.means_payment_id == 10:
+            from apps.pos.models import PosCashMovement, PosShift
+
+            orig_shift = PosShift.objects.select_for_update().get(pk=payment.collection_shift_id)
+            target_shift = None
+            if orig_shift.status == PosShift.STATUS_OPEN:
+                target_shift = orig_shift
+            else:
+                historical_shift_closed = True
+                if reversal_shift_id:
+                    rev_uuid = _safe_uuid(reversal_shift_id)
+                    if not rev_uuid:
+                        raise ReceivableError("El turno de caja para el reverso no es válido.", code="invalid_shift", status_code=400)
+                    target_shift = (
+                        PosShift.objects.select_for_update()
+                        .filter(id=rev_uuid, company=company, environment=company.environment, status=PosShift.STATUS_OPEN)
+                        .first()
+                    )
+                    if not target_shift:
+                        raise ReceivableError(
+                            "El turno seleccionado para registrar la salida de efectivo no está abierto.",
+                            code="shift_closed",
+                            status_code=409,
+                        )
+            if target_shift is not None:
+                if target_shift.expected_cash_amount < payment.amount:
+                    raise ReceivableError(
+                        f"Efectivo insuficiente en el turno actual (disponible: $ {target_shift.expected_cash_amount:,.2f}).",
+                        code="insufficient_cash",
+                        status_code=409,
+                    )
+                PosCashMovement.objects.create(
+                    company=company,
+                    shift=target_shift,
+                    movement_type=PosCashMovement.TYPE_CASH_OUT,
+                    amount=payment.amount,
+                    reason=f"Reverso abono cartera {payment.receipt_number}: {clean_reason}"[:255],
+                    reference=payment.receipt_number,
+                    created_by=actor,
+                )
+                target_shift.expected_cash_amount = q2(target_shift.expected_cash_amount - payment.amount)
+                target_shift.save(update_fields=["expected_cash_amount"])
+                reversal_cash_shift_id = str(target_shift.id)
 
         app.is_reversed = True
         app.reversed_at = now
@@ -1053,6 +1165,9 @@ def reverse_payment(
                 "reversal_id": str(rev.id),
                 "reversed_amount": str(payment.amount),
                 "reason": clean_reason,
+                "collection_shift_id": str(payment.collection_shift_id) if payment.collection_shift_id else None,
+                "reversal_cash_shift_id": reversal_cash_shift_id,
+                "historical_shift_closed": historical_shift_closed,
                 "balance_due_after": str(account.balance_due),
                 "status_after": account.status,
             },

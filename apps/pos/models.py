@@ -284,10 +284,14 @@ class PosSale(models.Model):
     ]
 
     PAYMENT_UNPAID = "unpaid"
+    PAYMENT_PARTIAL = "partial"
+    PAYMENT_CREDIT = "credit"
     PAYMENT_PAID = "paid"
     PAYMENT_REVERSED = "reversed"
     PAYMENT_STATUSES = [
         (PAYMENT_UNPAID, "Pendiente"),
+        (PAYMENT_PARTIAL, "Pago parcial / Mixto"),
+        (PAYMENT_CREDIT, "A crédito"),
         (PAYMENT_PAID, "Registrado"),
         (PAYMENT_REVERSED, "Reversado"),
     ]
@@ -364,6 +368,9 @@ class PosSale(models.Model):
     rounding_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
     total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
     paid_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    credit_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    credit_due_date = models.DateField(null=True, blank=True)
+    credit_days = models.PositiveIntegerField(null=True, blank=True)
     change_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
     quota_balance = models.ForeignKey(
         "billing.SubscriptionModuleBalance", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"

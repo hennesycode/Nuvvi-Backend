@@ -124,6 +124,12 @@ class CustomerPayment(models.Model):
     notes = models.TextField(blank=True, default="")
 
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_ACTIVE, db_index=True)
+    collection_shift = models.ForeignKey(
+        "pos.PosShift", on_delete=models.PROTECT, null=True, blank=True, related_name="receivable_payments"
+    )
+    cash_movement = models.ForeignKey(
+        "pos.PosCashMovement", on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
     # Hash SHA-256 (64 chars) de empresa+ambiente+clave para evitar colisiones por truncamiento en MySQL 8.4.
     idempotency_key = models.CharField(max_length=64, null=True, blank=True, unique=True)
     # Huella SHA-256 canónica de todos los datos relevantes de la solicitud de pago.
@@ -195,6 +201,7 @@ class ReceivableAdjustment(models.Model):
     source_key = models.CharField(max_length=140, unique=True)
     source_number = models.CharField(max_length=60, blank=True, default="")
     amount = models.DecimalField(max_digits=18, decimal_places=2)
+    refunded_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
     effective_date = models.DateField()
     description = models.CharField(max_length=255, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)

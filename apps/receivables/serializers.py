@@ -23,6 +23,7 @@ class ReceivableAdjustmentSerializer(serializers.ModelSerializer):
             "adjustment_type_label",
             "source_number",
             "amount",
+            "refunded_amount",
             "effective_date",
             "description",
             "created_at",
@@ -35,6 +36,10 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
     reversed_by_name = serializers.SerializerMethodField()
     account_id = serializers.SerializerMethodField()
     invoice_number = serializers.SerializerMethodField()
+    collection_shift_id = serializers.SerializerMethodField()
+    collection_shift_number = serializers.SerializerMethodField()
+    sale_shift_id = serializers.SerializerMethodField()
+    sale_shift_number = serializers.SerializerMethodField()
 
     class Meta:
         model = CustomerPayment
@@ -54,6 +59,10 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
             "status_label",
             "account_id",
             "invoice_number",
+            "collection_shift_id",
+            "collection_shift_number",
+            "sale_shift_id",
+            "sale_shift_number",
             "created_by_name",
             "reversed_at",
             "reversed_by_name",
@@ -76,6 +85,24 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
     def get_invoice_number(self, obj: CustomerPayment) -> str:
         app = obj.applications.select_related("account").first()
         return app.account.source_number if app and app.account else ""
+
+    def get_collection_shift_id(self, obj: CustomerPayment) -> str | None:
+        return str(obj.collection_shift_id) if obj.collection_shift_id else None
+
+    def get_collection_shift_number(self, obj: CustomerPayment) -> str:
+        return (obj.collection_shift.shift_number or str(obj.collection_shift_id)[:8]) if obj.collection_shift_id else ""
+
+    def get_sale_shift_id(self, obj: CustomerPayment) -> str | None:
+        app = obj.applications.select_related("account__pos_sale").first()
+        sale = app.account.pos_sale if app and app.account and app.account.pos_sale_id else None
+        return str(sale.shift_id) if sale and sale.shift_id else None
+
+    def get_sale_shift_number(self, obj: CustomerPayment) -> str:
+        app = obj.applications.select_related("account__pos_sale__shift").first()
+        sale = app.account.pos_sale if app and app.account and app.account.pos_sale_id else None
+        if not sale or not sale.shift_id:
+            return ""
+        return sale.shift.shift_number or str(sale.shift_id)[:8]
 
 
 class ReceivableAccountSerializer(serializers.ModelSerializer):
@@ -222,6 +249,7 @@ class ReceivablePaymentCreateInputSerializer(serializers.Serializer):
     reference = serializers.CharField(max_length=120, required=False, allow_blank=True, default="")
     notes = serializers.CharField(required=False, allow_blank=True, default="")
     idempotency_key = serializers.CharField(required=False, allow_blank=True, default="")
+    collection_shift_id = serializers.UUIDField(required=False, allow_null=True)
 
     def validate_amount(self, value):
         if value <= 0:
@@ -231,3 +259,4 @@ class ReceivablePaymentCreateInputSerializer(serializers.Serializer):
 
 class ReceivablePaymentReverseInputSerializer(serializers.Serializer):
     reason = serializers.CharField(min_length=4, max_length=500, trim_whitespace=True)
+    reversal_shift_id = serializers.UUIDField(required=False, allow_null=True)
