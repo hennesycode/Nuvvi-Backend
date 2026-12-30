@@ -1204,3 +1204,60 @@ def retry_pending_sync_issues(*, company: Company | None = None, environment: st
         "failed": failed,
         "details": details,
     }
+
+
+def reconcile_historical_credit_invoices(
+    *, company: Company | None = None, environment: str | None = None, actor=None
+) -> dict[str, Any]:
+    """Concilia de forma automática, segura e idempotente facturas históricas validadas a crédito.
+
+    No inventa abonos ni altera documentos fiscales (SalesInvoicePayment, XML, CUFE, inventario o cupos).
+    """
+    from apps.pos.models import PosReturn
+
+    invoices = SalesInvoice.objects.filter(status=SalesInvoice.STATUS_VALIDATED).prefetch_related("payments")
+    if company is not None:
+        invoices = invoices.filter(company=company)
+    if environment:
+        invoices = invoices.filter(environment=environment)
+    invoices = invoices.order_by("issued_at", "created_at")
+
+    stats = {
+        "created": 0,
+        "already_existed": 0,
+        "not_credit": 0,
+        "notes_applied": 0,
+        "pos_returns_applied": 0,
+    }
+    for inv in invoices:
+        outcome = sync_receivable_for_invoice(inv, actor=actor)
+        if outcome.status == SYNC_APPLIED:
+            stats["created"] += 1
+        elif outcome.status == SYNC_ALREADY_APPLIED:
+            stats["already_existed"] += 1
+        else:
+            stats["not_credit"] += 1
+            continue
+
+        if outcome.account:
+            for note in ElectronicNote.objects.filter(
+                company=inv.company,
+                environment=inv.environment,
+                source_invoice=inv,
+                status=ElectronicNote.STATUS_VALIDATED,
+            ):
+                note_out = sync_electronic_note_to_receivable(note, actor=actor, record_pending=False)
+                if note_out.status == SYNC_APPLIED:
+                    stats["notes_applied"] += 1
+            for ret in PosReturn.objects.filter(
+                company=inv.company,
+                environment=inv.environment,
+                original_sale__sales_invoice=inv,
+                electronic_note__isnull=True,
+                fiscal_status="accepted",
+            ):
+                ret_out = sync_pos_return_to_receivable(ret, actor=actor, record_pending=False)
+                if ret_out.status == SYNC_APPLIED:
+                    stats["pos_returns_applied"] += 1
+
+    return stats

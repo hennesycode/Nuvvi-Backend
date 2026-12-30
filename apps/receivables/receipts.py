@@ -51,7 +51,7 @@ def render_collection_receipt_html(payment: CustomerPayment) -> str:
         f"<p style='margin:0;font-size:12px;color:#526E85;'>NIT {html.escape(payment.company.nit)}</p></div>"
         f"<div style='text-align:right;'><p style='margin:0;font-size:11px;color:#526E85;'>COMPROBANTE N.º</p>"
         f"<p style='margin:2px 0 0;font-size:18px;font-weight:800;'>{html.escape(payment.receipt_number)}</p>"
-        f"<p style='margin:4px 0 0;font-size:12px;color:#526E85;'>Fecha de pago: {payment.payment_date.isoformat()}</p></div>"
+        f"<p style='margin:4px 0 0;font-size:12px;color:#526E85;'>Fecha de pago: {payment.payment_date.strftime('%d/%m/%Y')}</p></div>"
         "</div>"
         f"{rev_banner}"
         "<div style='margin-top:18px;padding:16px;border-radius:10px;background:#F4FBF8;border:1px solid #C6EEDF;'>"

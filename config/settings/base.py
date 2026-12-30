@@ -327,8 +327,8 @@ CSRF_TRUSTED_ORIGINS = env.list(
     default=["http://localhost:5174", "http://127.0.0.1:5174"],
 )
 CORS_ALLOW_CREDENTIALS = True
-# NuvviPay envía X-Company-ID (además de company_id) para resolver la empresa autorizada.
-CORS_ALLOW_HEADERS = (*default_headers, "x-company-id")
+# NuvviPay envía X-Company-ID; Cartera exige Idempotency-Key en el registro de abonos.
+CORS_ALLOW_HEADERS = (*default_headers, "x-company-id", "idempotency-key")
 
 # Security headers
 SECURE_BROWSER_XSS_FILTER = True
