@@ -130,8 +130,66 @@ def _extract_reason_name(raw: dict, fallback_map: dict[str, str]) -> str:
     return fallback_map.get(code, "")
 
 
+_VALID_FEV_CREDIT_CODES = {"1", "2", "3", "4", "5"}
+_VALID_FEV_DEBIT_CODES = {"1", "2", "3", "4"}
+_FEV_CREDIT_FORBIDDEN_TERMS = (
+    "interes",
+    "interés",
+    "gastos por cobrar",
+    "cambio del valor",
+    "documento soporte",
+    "no obligado",
+    "pos",
+    "equivalente",
+    "proveedor",
+)
+_FEV_DEBIT_FORBIDDEN_TERMS = (
+    "devolucion",
+    "devolución",
+    "anulacion",
+    "anulación",
+    "rebaja",
+    "descuento",
+    "documento soporte",
+    "no obligado",
+    "pos",
+    "equivalente",
+    "proveedor",
+)
+
+
+def _extract_reason_doc_type(raw: dict) -> str:
+    for key in ("type_document_id", "document_type_id", "document_type", "type"):
+        val = raw.get(key)
+        if val is not None and str(val).strip() != "":
+            return str(val).strip().lower()
+    return ""
+
+
+def _is_valid_fev_credit_reason(raw: dict, name: str) -> bool:
+    doc_type = _extract_reason_doc_type(raw)
+    if doc_type not in ("5", "91", "credit", "credit_note"):
+        return False
+    code = str(raw.get("code") or raw.get("id") or "").strip()
+    if code not in _VALID_FEV_CREDIT_CODES:
+        return False
+    low = name.lower()
+    return not any(term in low for term in _FEV_CREDIT_FORBIDDEN_TERMS)
+
+
+def _is_valid_fev_debit_reason(raw: dict, name: str) -> bool:
+    doc_type = _extract_reason_doc_type(raw)
+    if doc_type not in ("4", "92", "debit", "debit_note"):
+        return False
+    code = str(raw.get("code") or raw.get("id") or "").strip()
+    if code not in _VALID_FEV_DEBIT_CODES:
+        return False
+    low = name.lower()
+    return not any(term in low for term in _FEV_DEBIT_FORBIDDEN_TERMS)
+
+
 def get_note_catalogs(company) -> dict:
-    """Consulta catálogos oficiales (/correction-notes y /operation-type) con respaldo DIAN."""
+    """Consulta catálogos oficiales (/correction-notes y /operation-type) con respaldo DIAN estricto."""
     credit_fallback_map = {r["code"]: r["name"] for r in CREDIT_CORRECTION_FALLBACK}
     debit_fallback_map = {r["code"]: r["name"] for r in DEBIT_CORRECTION_FALLBACK}
     credit_reasons = list(CREDIT_CORRECTION_FALLBACK)
@@ -156,24 +214,18 @@ def get_note_catalogs(company) -> dict:
                     or []
                 )
                 if isinstance(rows, list) and rows:
-                    parsed_credit = [
-                        {
-                            "id": str(r.get("id") or r.get("code")),
-                            "code": str(r.get("code") or r.get("id")),
-                            "name": _extract_reason_name(r, credit_fallback_map),
-                        }
-                        for r in rows
-                        if str(r.get("type_document_id") or r.get("document_type") or "5") in ("5", "91", "credit", "")
-                    ]
-                    parsed_debit = [
-                        {
-                            "id": str(r.get("id") or r.get("code")),
-                            "code": str(r.get("code") or r.get("id")),
-                            "name": _extract_reason_name(r, debit_fallback_map),
-                        }
-                        for r in rows
-                        if str(r.get("type_document_id") or r.get("document_type") or "") in ("4", "92", "debit")
-                    ]
+                    parsed_credit = []
+                    parsed_debit = []
+                    for r in rows:
+                        if not isinstance(r, dict):
+                            continue
+                        code = str(r.get("code") or r.get("id") or "").strip()
+                        c_name = _extract_reason_name(r, credit_fallback_map)
+                        d_name = _extract_reason_name(r, debit_fallback_map)
+                        if _is_valid_fev_credit_reason(r, c_name):
+                            parsed_credit.append({"id": str(r.get("id") or code), "code": code, "name": c_name})
+                        if _is_valid_fev_debit_reason(r, d_name):
+                            parsed_debit.append({"id": str(r.get("id") or code), "code": code, "name": d_name})
                     deduped_credit = _dedupe_note_reasons(parsed_credit, fallback_map=credit_fallback_map)
                     deduped_debit = _dedupe_note_reasons(parsed_debit, fallback_map=debit_fallback_map)
                     if deduped_credit:

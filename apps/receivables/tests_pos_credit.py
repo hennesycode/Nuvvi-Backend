@@ -563,3 +563,181 @@ class PosCreditCarteraIntegrationTests(TestCase):
         self.shift1.refresh_from_db()
         self.assertEqual(self.shift1.expected_cash_amount, Decimal("50000.00"))
 
+    def test_fiscal_recover_endpoint_real_persisted_uncertain_note_no_attribute_error(self):
+        """Prueba el endpoint real POST /api/pos/returns/<id>/fiscal-recover/ sin mockear check_note_absent_upstream."""
+        from unittest.mock import patch
+        from rest_framework.test import APIClient
+        from apps.invoicing.models import ElectronicNote, ElectronicNoteEmissionAttempt
+        from apps.pos.models import PosReturn
+        from apps.receivables.services import recompute_account_balances
+
+        cart_2u = {
+            "register_id": str(self.reg.id),
+            "customer_id": str(self.customer.id),
+            "customer_name": self.customer.company_name,
+            "customer_dni": self.customer.dni,
+            "lines": [{"product_id": self.product.id, "variant_id": self.variant.id, "quantity": "2", "unit_price": "10000"}],
+        }
+        res_mix = confirm_pos_checkout(
+            company=self.company, register_id=str(self.reg.id), user=self.owner,
+            idempotency_key=str(uuid.uuid4()),
+            payments_input=[{"payment_method_id": str(self.methods["CASH"].id), "received_amount": "5000.00"}],
+            document_mode=PosConfig.DOC_MODE_FEV,
+            credit_amount="15000.00", credit_due_date=bogota_today() + timedelta(days=30),
+            cart_payload=cart_2u, simulate=True,
+        )
+        sale_mix = res_mix["sale"]
+        orig_line = sale_mix.lines.first()
+        ret1 = confirm_pos_return(
+            company=self.company, sale_id=str(sale_mix.id), register_id=str(self.reg.id), user=self.owner,
+            idempotency_key=str(uuid.uuid4()), operation_kind="partial_return", reason_code="1",
+            reason_label="Devolución parcial", notes="Caso real DEV-000003",
+            lines_input=[{"original_line_id": str(orig_line.id), "quantity": "1"}],
+            return_to_inventory=True, item_condition="good", confirm_refund_now=False,
+            refunds_input=[], simulate=True,
+        )["pos_return"]
+        note1 = ret1.electronic_note
+
+        # Dejar la instancia REAL en estado persistido UNCERTAIN (sin response_summary StatusCode ni cude)
+        ElectronicNote.objects.filter(pk=note1.pk).update(
+            status=ElectronicNote.STATUS_UNCERTAIN, fiscal_number="", cude="", prefix="",
+            quota_state=ElectronicNote.QUOTA_RESERVED, validated_at=None,
+            last_error="No se encontró una resolución de facturación activa para los datos proporcionados",
+        )
+        ElectronicNoteEmissionAttempt.objects.filter(note=note1).update(
+            status=ElectronicNoteEmissionAttempt.STATUS_UNCERTAIN,
+            simulated=False,
+            cude="",
+            zip_key="",
+            matias_uuid="",
+            response_summary={},
+            message="No se encontró una resolución de facturación activa para los datos proporcionados",
+        )
+        PosReturn.objects.filter(pk=ret1.pk).update(
+            fiscal_status=PosSale.FISCAL_UNCERTAIN, fiscal_number="", cude="",
+            inventory_status=PosReturn.INV_PENDING, refund_status=PosReturn.REFUND_PENDING,
+        )
+        ReceivableAdjustment.objects.filter(source_key=f"note:{note1.id}").delete()
+        acc = ReceivableAccount.objects.get(invoice_id=sale_mix.sales_invoice_id)
+        recompute_account_balances(acc)
+
+        client = APIClient()
+        client.force_authenticate(user=self.owner)
+        url = f"/api/pos/returns/{ret1.id}/fiscal-recover/"
+        fake_conn = type("Conn", (), {"enabled": True, "encrypted_access_token": "tok"})()
+        fake_link = type("Link", (), {"matias_client_uuid": "cli-qa-2d"})()
+
+        # 1) Respuesta ambigua (503) -> permanece UNCERTAIN fail-closed sin AttributeError ni reemisión
+        with patch("apps.invoicing.notes_emission._connection", return_value=(fake_conn, fake_link)), \
+             patch("apps.invoicing.notes_emission.decrypt_secret", return_value="plain"), \
+             patch("apps.dian.fiscal_engine.matias_request", return_value={
+                 "ok": False, "status_code": 503, "data": {"message": "Temporal"}, "error": "Service Unavailable",
+             }):
+            resp_amb = client.post(url, {"company_id": str(self.company.id)}, format="json")
+        self.assertEqual(resp_amb.status_code, 200)
+        self.assertEqual(resp_amb.json()["pos_return"]["fiscal_status"], PosSale.FISCAL_UNCERTAIN)
+        self.assertEqual(note1.emission_attempts.count(), 1)
+
+        # 2) response_summary={"StatusCode": "98"} con cude persistido -> consulta /status/document/{cude} sin AttributeError
+        ElectronicNote.objects.filter(pk=note1.pk).update(cude="track-cude-98")
+        ElectronicNoteEmissionAttempt.objects.filter(note=note1).update(
+            cude="track-cude-98", response_summary={"StatusCode": "98"},
+        )
+        called_endpoints = []
+
+        def fake_req_98(_conn, ep, method="GET", **_kw):
+            called_endpoints.append((method, ep))
+            return {"ok": False, "status_code": 503, "data": {}, "error": "Pendiente DIAN"}
+
+        with patch("apps.invoicing.notes_emission._connection", return_value=(fake_conn, fake_link)), \
+             patch("apps.invoicing.notes_emission.decrypt_secret", return_value="plain"), \
+             patch("apps.dian.fiscal_engine.matias_request", side_effect=fake_req_98):
+            resp_98 = client.post(url, {"company_id": str(self.company.id)}, format="json")
+        self.assertEqual(resp_98.status_code, 200)
+        self.assertTrue(any("/status/document/track-cude-98" in ep for _m, ep in called_endpoints))
+        self.assertEqual(resp_98.json()["pos_return"]["fiscal_status"], PosSale.FISCAL_UNCERTAIN)
+
+        # 3) Ausencia confirmada en TODOS los UUID -> recupera el MISMO DEV-000003 con nuevo intento seguro (simulado)
+        ElectronicNote.objects.filter(pk=note1.pk).update(cude="")
+        ElectronicNoteEmissionAttempt.objects.filter(note=note1).update(cude="", response_summary={})
+        with patch("apps.invoicing.notes_emission._connection", return_value=(fake_conn, fake_link)), \
+             patch("apps.invoicing.notes_emission.decrypt_secret", return_value="plain"), \
+             patch("apps.dian.fiscal_engine.matias_request", return_value={
+                 "ok": True, "status_code": 200, "data": {"success": True, "dataRecord": None},
+             }):
+            resp_rec = client.post(url, {"company_id": str(self.company.id), "simulate": True}, format="json")
+        self.assertEqual(resp_rec.status_code, 200)
+        self.assertEqual(resp_rec.json()["pos_return"]["fiscal_status"], PosSale.FISCAL_ACCEPTED)
+        self.assertEqual(resp_rec.json()["pos_return"]["id"], str(ret1.id))
+        self.assertEqual(PosReturn.objects.filter(original_sale=sale_mix).count(), 1)
+        self.assertEqual(ElectronicNote.objects.filter(source_invoice=sale_mix.sales_invoice).count(), 1)
+        acc.refresh_from_db()
+        self.assertEqual(acc.balance_due, Decimal("5000.00"))
+        self.assertEqual(StockBalance.objects.get(variant=self.variant, location=self.loc).quantity, Decimal("49.000"))
+
+        # 4) Si upstream ya la aceptó -> concilia SIN reemitir (nunca llama POST /auto-increment/credit-notes)
+        ElectronicNote.objects.filter(pk=note1.pk).update(status=ElectronicNote.STATUS_UNCERTAIN, fiscal_number="", cude="")
+        PosReturn.objects.filter(pk=ret1.pk).update(fiscal_status=PosSale.FISCAL_UNCERTAIN, fiscal_number="", cude="")
+        ElectronicNoteEmissionAttempt.objects.filter(note=note1).order_by("-attempt_number").update(
+            status=ElectronicNoteEmissionAttempt.STATUS_UNCERTAIN, simulated=False,
+        )
+        post_calls = []
+
+        def fake_req_acc(_conn, ep, method="GET", **_kw):
+            if method == "POST" and "auto-increment" in ep:
+                post_calls.append(ep)
+            return {
+                "ok": True,
+                "status_code": 200,
+                "data": {
+                    "dataRecord": {
+                        "shipping_history": {
+                            "uuid": "ship-uuid-ok",
+                            "document_number": "NCFE2",
+                            "XmlDocumentKey": "cude-accepted-remote",
+                            "response": {"IsValid": "true", "StatusCode": "00", "StatusMessage": "Autorizada"},
+                        }
+                    }
+                },
+            }
+
+        with patch("apps.invoicing.notes_emission._connection", return_value=(fake_conn, fake_link)), \
+             patch("apps.invoicing.notes_emission.decrypt_secret", return_value="plain"), \
+             patch("apps.dian.fiscal_engine.matias_request", side_effect=fake_req_acc):
+            resp_acc = client.post(url, {"company_id": str(self.company.id)}, format="json")
+        self.assertEqual(resp_acc.status_code, 200)
+        self.assertEqual(resp_acc.json()["pos_return"]["fiscal_status"], PosSale.FISCAL_ACCEPTED)
+        self.assertEqual(resp_acc.json()["pos_return"]["cude"], "cude-accepted-remote")
+        self.assertEqual(post_calls, [])
+
+    def test_get_note_catalogs_excludes_nd_ds_pos_and_untyped_rows_from_nc_fev(self):
+        from unittest.mock import patch
+        from apps.invoicing.notes import get_note_catalogs
+
+        fake_conn = type("Conn", (), {"enabled": True, "encrypted_access_token": "tok"})()
+        fake_link = type("Link", (), {"matias_client_uuid": "cli-123"})()
+        with patch("apps.invoicing.notes._connection", return_value=(fake_conn, fake_link)), \
+             patch("apps.invoicing.notes.decrypt_secret", return_value="plain"), \
+             patch("apps.invoicing.notes.matias_request", return_value={
+                 "ok": True,
+                 "data": {"dataRecords": {"data": [
+                     {"id": 1, "code": "1", "name": "Intereses por mora"},  # sin type_document_id -> excluir
+                     {"id": 2, "code": "1", "name": "Intereses", "type_document_id": 4},  # ND -> excluir de NC
+                     {"id": 3, "code": "2", "name": "Gastos por cobrar", "type_document_id": 4},  # ND -> excluir de NC
+                     {"id": 4, "code": "1", "name": "Ajuste documento soporte", "type_document_id": 15},  # DS -> excluir
+                     {"id": 5, "code": "1", "name": "Devolución POS", "type_document_id": 94},  # POS -> excluir de FEV
+                     {"id": 6, "code": "1", "name": "Devolución parcial de bienes", "type_document_id": 5},
+                     {"id": 7, "code": "2", "name": "Anulación de factura electrónica", "type_document_id": 5},
+                     {"id": 8, "code": "3", "name": "Cambio del valor", "type_document_id": 5},  # término ND -> excluir
+                 ]}},
+             }):
+            cats = get_note_catalogs(self.company)
+        credit_names = [i["name"].lower() for i in cats["credit_reasons"]]
+        self.assertEqual(len(cats["credit_reasons"]), 2)
+        self.assertTrue(all("interes" not in n for n in credit_names))
+        self.assertTrue(all("gastos por cobrar" not in n for n in credit_names))
+        self.assertTrue(all("documento soporte" not in n for n in credit_names))
+        self.assertTrue(all("pos" not in n for n in credit_names))
+        self.assertTrue(all("cambio del valor" not in n for n in credit_names))
+
+

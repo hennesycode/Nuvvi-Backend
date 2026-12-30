@@ -350,8 +350,9 @@ def process_note_attempt(attempt_id, actor=None):
         or res.get("error")
         or ""
     )
-    if extracted["fiscal"] and extracted["fiscal"].get("StatusCode"):
-        attempt.dian_status_code = str(extracted["fiscal"].get("StatusCode"))[:10]
+    fiscal_status_code = ""
+    if extracted["fiscal"] and extracted["fiscal"].get("StatusCode") is not None:
+        fiscal_status_code = str(extracted["fiscal"].get("StatusCode")).strip()[:10]
     if classification == "accepted":
         _apply_note_accepted(note, attempt, parsed, actor=actor)
         if not attempt.simulated:
@@ -369,7 +370,10 @@ def process_note_attempt(attempt_id, actor=None):
         attempt.status = ElectronicNoteEmissionAttempt.STATUS_REJECTED
         attempt.matias_uuid = str(data.get("uuid") or attempt.matias_uuid or "")
         attempt.message = msg[:500]
-        attempt.response_summary = data.get("response") or data
+        summary = data.get("response") or data
+        if isinstance(summary, dict) and fiscal_status_code and "StatusCode" not in summary:
+            summary = {**summary, "StatusCode": fiscal_status_code}
+        attempt.response_summary = summary if isinstance(summary, dict) else {"raw": summary, "StatusCode": fiscal_status_code}
         attempt.save(update_fields=["status", "matias_uuid", "message", "response_summary", "updated_at"])
         ElectronicNote.objects.filter(pk=note.pk).update(
             status=ElectronicNote.STATUS_REJECTED,
@@ -384,7 +388,15 @@ def process_note_attempt(attempt_id, actor=None):
     attempt.status = ElectronicNoteEmissionAttempt.STATUS_UNCERTAIN
     attempt.matias_uuid = str(data.get("uuid") or attempt.matias_uuid or "")
     attempt.message = msg[:500]
-    attempt.save(update_fields=["status", "matias_uuid", "message", "updated_at"])
+    uncertain_summary = dict(attempt.response_summary) if isinstance(attempt.response_summary, dict) else {}
+    if isinstance(extracted["fiscal"], dict):
+        uncertain_summary = {**uncertain_summary, **extracted["fiscal"]}
+    if fiscal_status_code:
+        uncertain_summary["StatusCode"] = fiscal_status_code
+    attempt.response_summary = uncertain_summary
+    if extracted.get("cufe") and not attempt.cude:
+        attempt.cude = str(extracted["cufe"])[:128]
+    attempt.save(update_fields=["status", "matias_uuid", "cude", "message", "response_summary", "updated_at"])
     ElectronicNote.objects.filter(pk=note.pk).update(
         status=ElectronicNote.STATUS_UNCERTAIN,
         matias_uuid=attempt.matias_uuid,
@@ -422,6 +434,20 @@ def process_note_attempt(attempt_id, actor=None):
     return attempt
 
 
+def _extract_attempt_status_code(attempt: ElectronicNoteEmissionAttempt | None) -> str:
+    """Normaliza el código fiscal desde campos persistidos reales (`response_summary`)."""
+    if attempt is None:
+        return ""
+    summary = attempt.response_summary if isinstance(attempt.response_summary, dict) else {}
+    nested = summary.get("response") if isinstance(summary.get("response"), dict) else {}
+    for container in (summary, nested):
+        for key in ("StatusCode", "status_code"):
+            val = container.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+    return ""
+
+
 def reconcile_note_attempt(attempt_id, actor=None):
     attempt = ElectronicNoteEmissionAttempt.objects.select_related("note", "note__company").get(pk=attempt_id)
     note = attempt.note
@@ -436,12 +462,14 @@ def reconcile_note_attempt(attempt_id, actor=None):
 
     from apps.dian.fiscal_engine import query_matias_status
 
+    status_code_saved = _extract_attempt_status_code(attempt)
+    candidate_track_id = note.cude or attempt.cude
     q_res = query_matias_status(
         connection,
         token=token,
         client_uuid=client_uuid,
-        lookup_uuid=note.matias_uuid or attempt.matias_uuid or str(note.id),
-        track_id=note.cude if attempt.dian_status_code == "98" and note.cude else "",
+        lookup_uuid=note.matias_uuid or attempt.matias_uuid or str(note.client_uuid or note.id),
+        track_id=candidate_track_id if status_code_saved == "98" and candidate_track_id else "",
         zip_key=note.zip_key or attempt.zip_key,
     )
     res = q_res["response"]
@@ -507,16 +535,20 @@ def check_note_absent_upstream(note: ElectronicNote, attempt: ElectronicNoteEmis
         return {"state": "uncertain", "lookups": [], "message": "Sin identificadores para consultar."}
 
     zip_key = (note.zip_key or (attempt.zip_key if attempt else "")) or ""
-    track_id = note.cude if attempt and attempt.dian_status_code == "98" and note.cude else ""
+    status_code_saved = _extract_attempt_status_code(attempt)
+    candidate_track_id = (note.cude or (attempt.cude if attempt else "")) or ""
+    track_id = candidate_track_id if status_code_saved == "98" and candidate_track_id else ""
     all_absent = True
     for idx, lookup in enumerate(lookups):
+        use_track = track_id if idx == 0 else ""
+        use_zip = zip_key if idx == 0 else ""
         q_res = query_matias_status(
             connection,
             token=token,
             client_uuid=client_uuid,
             lookup_uuid=lookup,
-            track_id=track_id if idx == 0 else "",
-            zip_key=zip_key if idx == 0 else "",
+            track_id=use_track,
+            zip_key=use_zip,
         )
         classification = q_res.get("classification")
         extracted = q_res.get("extracted") or {}
@@ -543,10 +575,42 @@ def check_note_absent_upstream(note: ElectronicNote, attempt: ElectronicNoteEmis
                 updated_at=timezone.now(),
             )
             return {"state": "rejected", "lookups": lookups, "message": msg or "Rechazada en conciliación."}
-        used_uuid_lookup = not (idx == 0 and (zip_key or track_id))
+        used_uuid_lookup = not (idx == 0 and (use_zip or use_track))
         if not _response_confirms_not_found(res, used_uuid_lookup=used_uuid_lookup):
             all_absent = False
             break
+        # Si la primera consulta fue por zip_key/track_id y devolvió no encontrado, validar también por UUID
+        if not used_uuid_lookup:
+            uuid_res = query_matias_status(
+                connection,
+                token=token,
+                client_uuid=client_uuid,
+                lookup_uuid=lookup,
+            )
+            if uuid_res.get("classification") == "accepted" and attempt:
+                _apply_note_accepted(note, attempt, (uuid_res.get("extracted") or {}).get("primary") or {})
+                return {"state": "accepted", "lookups": lookups, "message": "Validada en conciliación por UUID."}
+            if uuid_res.get("classification") == "rejected" and attempt:
+                uuid_msg = str(
+                    ((uuid_res.get("extracted") or {}).get("fiscal") or {}).get("StatusMessage")
+                    or ((uuid_res.get("extracted") or {}).get("primary") or {}).get("message")
+                    or (uuid_res.get("response") or {}).get("error")
+                    or ""
+                )
+                release_note_quota(note)
+                attempt.status = ElectronicNoteEmissionAttempt.STATUS_REJECTED
+                attempt.message = uuid_msg[:500]
+                attempt.save(update_fields=["status", "message", "updated_at"])
+                ElectronicNote.objects.filter(pk=note.pk).update(
+                    status=ElectronicNote.STATUS_REJECTED,
+                    rejection_reason=uuid_msg[:500],
+                    last_error=uuid_msg[:500],
+                    updated_at=timezone.now(),
+                )
+                return {"state": "rejected", "lookups": lookups, "message": uuid_msg or "Rechazada en conciliación."}
+            if not _response_confirms_not_found(uuid_res.get("response"), used_uuid_lookup=True):
+                all_absent = False
+                break
 
     if all_absent:
         return {
