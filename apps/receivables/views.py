@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import uuid
 from datetime import date, timedelta
-from decimal import Decimal
 
 from django.db.models import Q, Sum
 from django.http import HttpResponse
@@ -11,18 +11,21 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.receivables.models import CustomerPayment, ReceivableAccount
+from apps.receivables.models import CustomerPayment, ReceivableAccount, ReceivableSyncIssue
 from apps.receivables.receipts import render_collection_receipt_bytes
 from apps.receivables.serializers import (
     CustomerPaymentSerializer,
     ReceivableAccountDetailSerializer,
     ReceivableAccountSerializer,
+    ReceivablePaymentCreateInputSerializer,
+    ReceivablePaymentReverseInputSerializer,
 )
 from apps.receivables.services import (
     ReceivableError,
     ZERO,
     get_payment_means_options,
     register_payment,
+    retry_pending_sync_issues,
     reverse_payment,
     sync_account_statuses_for_company,
 )
@@ -54,6 +57,58 @@ class ReceivablePaymentMeansView(APIView):
         return Response({"results": get_payment_means_options()})
 
 
+VALID_STATUSES = {c[0] for c in ReceivableAccount.STATUS_CHOICES}
+
+
+def _parse_iso_date(raw: str, field_name: str) -> date | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise ReceivableError(
+            f"El parámetro '{field_name}' debe tener formato de fecha válido (AAAA-MM-DD).",
+            code="invalid_date_filter",
+            status_code=400,
+        ) from exc
+
+
+def _parse_uuid_param(raw: str, field_name: str) -> uuid.UUID | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return uuid.UUID(text)
+    except ValueError as exc:
+        raise ReceivableError(
+            f"El parámetro '{field_name}' no es un identificador válido.",
+            code="invalid_uuid_filter",
+            status_code=400,
+        ) from exc
+
+
+def _parse_int_param(raw: str | None, field_name: str, *, default: int, min_val: int, max_val: int) -> int:
+    text = str(raw or "").strip()
+    if not text:
+        return default
+    try:
+        val = int(text)
+    except ValueError as exc:
+        raise ReceivableError(
+            f"El parámetro '{field_name}' debe ser un número entero.",
+            code="invalid_pagination",
+            status_code=400,
+        ) from exc
+    if val < min_val or val > max_val:
+        raise ReceivableError(
+            f"El parámetro '{field_name}' debe estar entre {min_val} y {max_val}.",
+            code="invalid_pagination",
+            status_code=400,
+        )
+    return val
+
+
 class ReceivableSummaryView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -63,13 +118,20 @@ class ReceivableSummaryView(APIView):
         today = timezone.localdate()
         soon = today + timedelta(days=7)
 
-        date_from_raw = str(request.query_params.get("date_from") or "").strip()
-        date_to_raw = str(request.query_params.get("date_to") or "").strip()
         try:
-            period_start = date.fromisoformat(date_from_raw[:10]) if date_from_raw else today.replace(day=1)
-            period_end = date.fromisoformat(date_to_raw[:10]) if date_to_raw else today
-        except ValueError:
-            period_start, period_end = today.replace(day=1), today
+            date_from = _parse_iso_date(request.query_params.get("date_from") or "", "date_from")
+            date_to = _parse_iso_date(request.query_params.get("date_to") or "", "date_to")
+            if date_from and date_to and date_from > date_to:
+                raise ReceivableError(
+                    "El rango de fechas es inválido: 'date_from' no puede ser posterior a 'date_to'.",
+                    code="invalid_date_range",
+                    status_code=400,
+                )
+        except ReceivableError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+
+        period_start = date_from or today.replace(day=1)
+        period_end = date_to or today
 
         qs = ReceivableAccount.objects.filter(company=company, environment=company.environment).exclude(
             status=ReceivableAccount.STATUS_CANCELLED
@@ -154,25 +216,46 @@ class ReceivableAccountListView(APIView):
             company=company, environment=company.environment
         )
 
-        status_filter = str(request.query_params.get("status") or "").strip().lower()
+        try:
+            status_filter = str(request.query_params.get("status") or "").strip().lower()
+            if status_filter and status_filter not in VALID_STATUSES:
+                raise ReceivableError(
+                    f"El estado '{status_filter}' no es válido.",
+                    code="invalid_status_filter",
+                    status_code=400,
+                )
+            customer_uuid = _parse_uuid_param(request.query_params.get("customer_id") or "", "customer_id")
+            location_uuid = _parse_uuid_param(request.query_params.get("location_id") or "", "location_id")
+            date_from = _parse_iso_date(request.query_params.get("date_from") or "", "date_from")
+            date_to = _parse_iso_date(request.query_params.get("date_to") or "", "date_to")
+            if date_from and date_to and date_from > date_to:
+                raise ReceivableError(
+                    "El rango de fechas es inválido: 'date_from' no puede ser posterior a 'date_to'.",
+                    code="invalid_date_range",
+                    status_code=400,
+                )
+            sort_key = str(request.query_params.get("sort") or "due_date").strip()
+            if sort_key not in SORT_MAP:
+                raise ReceivableError(
+                    f"El criterio de ordenamiento '{sort_key}' no es válido.",
+                    code="invalid_sort_filter",
+                    status_code=400,
+                )
+            page = _parse_int_param(request.query_params.get("page"), "page", default=1, min_val=1, max_val=100000)
+            page_size = _parse_int_param(request.query_params.get("page_size"), "page_size", default=20, min_val=1, max_val=100)
+        except ReceivableError as exc:
+            return Response({"detail": str(exc), "code": exc.code}, status=exc.status_code)
+
         if status_filter:
             qs = qs.filter(status=status_filter)
-
-        customer_id = str(request.query_params.get("customer_id") or "").strip()
-        if customer_id:
-            qs = qs.filter(customer_id=customer_id)
-
-        location_id = str(request.query_params.get("location_id") or "").strip()
-        if location_id:
-            qs = qs.filter(location_id=location_id)
-
-        date_from = str(request.query_params.get("date_from") or "").strip()
+        if customer_uuid:
+            qs = qs.filter(customer_id=customer_uuid)
+        if location_uuid:
+            qs = qs.filter(location_id=location_uuid)
         if date_from:
-            qs = qs.filter(due_date__gte=date_from[:10])
-
-        date_to = str(request.query_params.get("date_to") or "").strip()
+            qs = qs.filter(due_date__gte=date_from)
         if date_to:
-            qs = qs.filter(due_date__lte=date_to[:10])
+            qs = qs.filter(due_date__lte=date_to)
 
         search = str(request.query_params.get("query") or "").strip()
         if search:
@@ -182,14 +265,7 @@ class ReceivableAccountListView(APIView):
                 | Q(customer_dni__icontains=search)
             )
 
-        sort_key = str(request.query_params.get("sort") or "due_date").strip()
-        qs = qs.order_by(SORT_MAP.get(sort_key, "due_date"), "-created_at")
-
-        try:
-            page = max(1, int(request.query_params.get("page") or 1))
-            page_size = min(100, max(5, int(request.query_params.get("page_size") or 20)))
-        except ValueError:
-            page, page_size = 1, 20
+        qs = qs.order_by(SORT_MAP[sort_key], "-created_at")
 
         total = qs.count()
         offset = (page - 1) * page_size
@@ -244,16 +320,23 @@ class ReceivablePaymentCreateView(APIView):
 
     def post(self, request, account_id):
         company, _, _ = resolve_portal_company(request, allowed_roles=WRITE_ROLES)
-        idem = request.headers.get("Idempotency-Key") or request.data.get("idempotency_key")
+        ser = ReceivablePaymentCreateInputSerializer(data=request.data)
+        if not ser.is_valid():
+            return Response(
+                {"detail": "Datos de abono inválidos.", "code": "validation_error", "errors": ser.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        vd = ser.validated_data
+        idem = request.headers.get("Idempotency-Key") or vd.get("idempotency_key")
         try:
             payment, account, created = register_payment(
                 company=company,
                 account_id=account_id,
-                amount_raw=request.data.get("amount"),
-                payment_date_raw=request.data.get("payment_date"),
-                means_payment_id=request.data.get("means_payment_id", 10),
-                reference=str(request.data.get("reference") or ""),
-                notes=str(request.data.get("notes") or ""),
+                amount_raw=vd["amount"],
+                payment_date_raw=vd.get("payment_date") or timezone.localdate(),
+                means_payment_id=vd.get("means_payment_id", 10),
+                reference=vd.get("reference", ""),
+                notes=vd.get("notes", ""),
                 idempotency_key=str(idem) if idem else None,
                 actor=request.user,
             )
@@ -275,11 +358,17 @@ class ReceivablePaymentReverseView(APIView):
 
     def post(self, request, payment_id):
         company, _, _ = resolve_portal_company(request, allowed_roles=REVERSE_ROLES)
+        ser = ReceivablePaymentReverseInputSerializer(data=request.data)
+        if not ser.is_valid():
+            return Response(
+                {"detail": "Indica un motivo válido para reversar el pago (mínimo 4 caracteres).", "code": "validation_error", "errors": ser.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         try:
             payment, account, rev = reverse_payment(
                 company=company,
                 payment_id=payment_id,
-                reason=str(request.data.get("reason") or ""),
+                reason=ser.validated_data["reason"],
                 actor=request.user,
             )
         except ReceivableError as exc:
@@ -311,3 +400,39 @@ class ReceivablePaymentReceiptView(APIView):
         resp = HttpResponse(content, content_type=content_type)
         resp["Content-Disposition"] = f'attachment; filename="Comprobante_{payment.receipt_number}.{ext}"'
         return resp
+
+
+class ReceivableSyncIssuesView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        company, _, _ = resolve_portal_company(request, allowed_roles=REVERSE_ROLES)
+        rows = ReceivableSyncIssue.objects.filter(
+            company=company, environment=company.environment, status=ReceivableSyncIssue.STATUS_PENDING
+        )[:100]
+        return Response(
+            {
+                "count": rows.count(),
+                "results": [
+                    {
+                        "id": str(r.id),
+                        "event_type": r.event_type,
+                        "source_key": r.source_key,
+                        "source_number": r.source_number,
+                        "error_message": r.error_message,
+                        "attempts": r.attempts,
+                        "updated_at": r.updated_at.isoformat(),
+                    }
+                    for r in rows
+                ],
+            }
+        )
+
+
+class ReceivableSyncIssuesRetryView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        company, _, _ = resolve_portal_company(request, allowed_roles=REVERSE_ROLES)
+        result = retry_pending_sync_issues(company=company, environment=company.environment, actor=request.user)
+        return Response(result)

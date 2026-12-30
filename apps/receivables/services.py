@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
@@ -11,14 +14,17 @@ from django.utils import timezone
 from apps.audit.models import AuditLog
 from apps.companies.models import Company
 from apps.dian.payment_means import DIAN_PAYMENT_MEANS_NAMES, PRIORITY_PAYMENT_MEANS, resolve_payment_mean_name
-from apps.invoicing.models import ElectronicNote, SalesInvoice
+from apps.invoicing.models import ElectronicNote, SalesInvoice, SalesInvoicePayment
 from apps.receivables.models import (
     CustomerPayment,
     PaymentApplication,
     ReceivableAccount,
     ReceivableAdjustment,
     ReceivableReversal,
+    ReceivableSyncIssue,
 )
+
+logger = logging.getLogger(__name__)
 
 Q2 = Decimal("0.01")
 ZERO = Decimal("0.00")
@@ -156,27 +162,180 @@ def _next_receipt_number(company: Company, environment: str) -> str:
     return f"REC-{candidate_n:06d}"
 
 
+def compute_idempotency_key_hash(company_id, environment: str, raw_key: str) -> str:
+    """Hash SHA-256 sin truncar la clave original (elimina colisiones por prefijos largos)."""
+    material = f"{company_id}|{environment}|{raw_key}".encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+
+def compute_payment_fingerprint(
+    *,
+    account_id,
+    amount: Decimal,
+    payment_date: date,
+    means_payment_id: int,
+    reference: str,
+    notes: str,
+) -> str:
+    canonical = json.dumps(
+        {
+            "account_id": str(account_id),
+            "amount": f"{q2(amount):.2f}",
+            "payment_date": payment_date.isoformat(),
+            "means_payment_id": int(means_payment_id),
+            "reference": str(reference or "").strip(),
+            "notes": str(notes or "").strip(),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def compute_invoice_credit_breakdown(invoice: SalesInvoice) -> dict[str, Any]:
+    """Calcula el importe exigible real de una factura usando su snapshot SalesInvoicePayment (solo lectura)."""
+    invoice_total = q2(invoice.total)
+    payments = list(invoice.payments.all())
+    if not payments:
+        if invoice.payment_terms == SalesInvoice.PAYMENT_CREDIT and invoice_total > ZERO:
+            return {
+                "is_credit": True,
+                "original_invoice_total": invoice_total,
+                "initial_cash_paid": ZERO,
+                "credit_amount": invoice_total,
+                "credit_due_date": invoice.credit_due_date,
+                "credit_days": invoice.credit_days,
+            }
+        return {
+            "is_credit": False,
+            "original_invoice_total": invoice_total,
+            "initial_cash_paid": invoice_total,
+            "credit_amount": ZERO,
+            "credit_due_date": None,
+            "credit_days": None,
+        }
+
+    cash_total = q2(
+        sum((q2(p.value_paid) for p in payments if p.payment_method_id == SalesInvoicePayment.METHOD_CASH), ZERO)
+    )
+    credit_rows = [p for p in payments if p.payment_method_id == SalesInvoicePayment.METHOD_CREDIT]
+    credit_total = q2(sum((q2(p.value_paid) for p in credit_rows), ZERO))
+
+    # Pago totalmente de contado (incluso si payment_terms estuviera desalineado) no genera cartera.
+    remaining_after_cash = max(ZERO, q2(invoice_total - cash_total))
+    if credit_rows:
+        claimable = min(remaining_after_cash, credit_total) if cash_total > ZERO else min(invoice_total, credit_total)
+        # Si no hay pagos en efectivo y las filas de crédito cubren el total, respetar el crédito exacto.
+        if claimable <= ZERO:
+            return {
+                "is_credit": False,
+                "original_invoice_total": invoice_total,
+                "initial_cash_paid": cash_total,
+                "credit_amount": ZERO,
+                "credit_due_date": None,
+                "credit_days": None,
+            }
+        first_due = next((p.due_date for p in credit_rows if p.due_date), None) or invoice.credit_due_date
+        first_days = next((p.duration_days for p in credit_rows if p.duration_days is not None), None)
+        return {
+            "is_credit": True,
+            "original_invoice_total": invoice_total,
+            "initial_cash_paid": min(cash_total, invoice_total),
+            "credit_amount": claimable,
+            "credit_due_date": first_due,
+            "credit_days": first_days if first_days is not None else invoice.credit_days,
+        }
+
+    # Si no existen filas explícitas de crédito pero la factura es a crédito y no se pagó todo de contado:
+    if invoice.payment_terms == SalesInvoice.PAYMENT_CREDIT and remaining_after_cash > ZERO:
+        return {
+            "is_credit": True,
+            "original_invoice_total": invoice_total,
+            "initial_cash_paid": min(cash_total, invoice_total),
+            "credit_amount": remaining_after_cash,
+            "credit_due_date": invoice.credit_due_date,
+            "credit_days": invoice.credit_days,
+        }
+
+    return {
+        "is_credit": False,
+        "original_invoice_total": invoice_total,
+        "initial_cash_paid": min(cash_total, invoice_total),
+        "credit_amount": ZERO,
+        "credit_due_date": None,
+        "credit_days": None,
+    }
+
+
+def record_receivable_sync_issue(
+    *,
+    company: Company,
+    event_type: str,
+    source_key: str,
+    source_id: str,
+    source_number: str = "",
+    error: Exception | str,
+) -> ReceivableSyncIssue:
+    """Registra y deja recuperable cualquier fallo de sincronización hacia cartera."""
+    err_msg = str(error)[:2000]
+    logger.exception("Fallo sincronizando cartera event=%s source_key=%s: %s", event_type, source_key, err_msg)
+    existing = ReceivableSyncIssue.objects.filter(source_key=source_key).first()
+    if existing:
+        existing.attempts += 1
+        existing.error_message = err_msg
+        existing.status = ReceivableSyncIssue.STATUS_PENDING
+        existing.resolved_at = None
+        existing.save(update_fields=["attempts", "error_message", "status", "resolved_at", "updated_at"])
+        return existing
+    return ReceivableSyncIssue.objects.create(
+        company=company,
+        environment=company.environment,
+        event_type=event_type,
+        source_key=source_key,
+        source_id=str(source_id),
+        source_number=str(source_number or "")[:60],
+        error_message=err_msg,
+        status=ReceivableSyncIssue.STATUS_PENDING,
+        attempts=1,
+    )
+
+
+def resolve_receivable_sync_issue(source_key: str) -> None:
+    ReceivableSyncIssue.objects.filter(
+        source_key=source_key, status=ReceivableSyncIssue.STATUS_PENDING
+    ).update(status=ReceivableSyncIssue.STATUS_RESOLVED, resolved_at=timezone.now(), updated_at=timezone.now())
+
+
 def ensure_receivable_for_invoice(invoice: SalesInvoice, *, actor=None) -> ReceivableAccount | None:
-    """Crea de forma idempotente la cuenta por cobrar al validar una factura a crédito."""
+    """Crea de forma idempotente la cuenta por cobrar al validar una factura a crédito o mixta.
+
+    Usa exclusivamente el saldo a crédito real según SalesInvoicePayment (solo lectura) sin descontar
+    el pago inicial de contado dos veces.
+    """
     if invoice.status != SalesInvoice.STATUS_VALIDATED:
         return None
-    if invoice.payment_terms != SalesInvoice.PAYMENT_CREDIT:
+
+    breakdown = compute_invoice_credit_breakdown(invoice)
+    if not breakdown["is_credit"] or breakdown["credit_amount"] <= ZERO:
         return None
 
     idem_key = f"invoice:{invoice.id}"
     with transaction.atomic():
+        # Bloqueo determinista de la empresa para evitar carreras en creación concurrente de la misma cuenta.
+        Company.objects.select_for_update().get(pk=invoice.company_id)
         existing = ReceivableAccount.objects.select_for_update().filter(idempotency_key=idem_key).first()
         if existing:
+            resolve_receivable_sync_issue(idem_key)
             return existing
 
         issue_dt = (invoice.issued_at or invoice.validated_at or timezone.now()).date()
-        if invoice.credit_due_date:
-            due_dt = invoice.credit_due_date
+        if breakdown["credit_due_date"]:
+            due_dt = breakdown["credit_due_date"]
         else:
-            days = int(invoice.credit_days or 30)
+            days = int(breakdown["credit_days"] if breakdown["credit_days"] is not None else 30)
             due_dt = issue_dt + timedelta(days=max(days, 0))
 
-        total = q2(invoice.total)
+        credit_principal = breakdown["credit_amount"]
         try:
             account = ReceivableAccount.objects.create(
                 company=invoice.company,
@@ -190,14 +349,18 @@ def ensure_receivable_for_invoice(invoice: SalesInvoice, *, actor=None) -> Recei
                 currency=invoice.currency or "COP",
                 issue_date=issue_dt,
                 due_date=due_dt,
-                original_amount=total,
-                balance_due=total,
+                original_invoice_total=breakdown["original_invoice_total"],
+                initial_cash_paid=breakdown["initial_cash_paid"],
+                original_amount=credit_principal,
+                balance_due=credit_principal,
                 status=ReceivableAccount.STATUS_OVERDUE if due_dt < timezone.localdate() else ReceivableAccount.STATUS_PENDING,
                 idempotency_key=idem_key,
             )
         except IntegrityError:
+            resolve_receivable_sync_issue(idem_key)
             return ReceivableAccount.objects.get(idempotency_key=idem_key)
 
+        resolve_receivable_sync_issue(idem_key)
         _audit(
             invoice.company,
             actor,
@@ -205,7 +368,13 @@ def ensure_receivable_for_invoice(invoice: SalesInvoice, *, actor=None) -> Recei
             "ReceivableAccount",
             str(account.id),
             f"Cuenta por cobrar creada para factura {account.source_number}",
-            {"invoice_id": str(invoice.id), "amount": str(total), "due_date": due_dt.isoformat()},
+            {
+                "invoice_id": str(invoice.id),
+                "original_invoice_total": str(breakdown["original_invoice_total"]),
+                "initial_cash_paid": str(breakdown["initial_cash_paid"]),
+                "credit_principal": str(credit_principal),
+                "due_date": due_dt.isoformat(),
+            },
         )
         return account
 
@@ -347,27 +516,39 @@ def register_payment(
     if not mp_name or mp_name.isdigit():
         raise ReceivableError("Selecciona un medio de pago válido del catálogo.", code="invalid_payment_mean", status_code=400)
 
-    clean_idem = str(idempotency_key or "").strip()[:120] or None
-    scoped_idem = f"{company.id}:{company.environment}:{clean_idem}"[:120] if clean_idem else None
+    clean_ref = str(reference or "").strip()[:120]
+    clean_notes = str(notes or "").strip()
+    raw_idem = str(idempotency_key or "").strip()
+    hashed_idem = compute_idempotency_key_hash(company.id, company.environment, raw_idem) if raw_idem else None
+    fingerprint = compute_payment_fingerprint(
+        account_id=account_id,
+        amount=amount,
+        payment_date=pay_date,
+        means_payment_id=mp_id,
+        reference=clean_ref,
+        notes=clean_notes,
+    )
 
     with transaction.atomic():
         # Bloqueo determinista de la empresa para serializar numeración de recibo y evitar carreras concurrentes.
         Company.objects.select_for_update().get(pk=company.id)
 
-        if scoped_idem:
-            existing_pay = CustomerPayment.objects.select_for_update().filter(idempotency_key=scoped_idem).first()
+        if hashed_idem:
+            existing_pay = CustomerPayment.objects.select_for_update().filter(idempotency_key=hashed_idem).first()
             if existing_pay:
                 app = existing_pay.applications.select_related("account").first()
                 acc = app.account if app else ReceivableAccount.objects.filter(id=account_id, company=company).first()
-                if acc and str(acc.id) != str(account_id):
+                stored_fp = existing_pay.request_fingerprint or compute_payment_fingerprint(
+                    account_id=acc.id if acc else "",
+                    amount=existing_pay.amount,
+                    payment_date=existing_pay.payment_date,
+                    means_payment_id=existing_pay.means_payment_id,
+                    reference=existing_pay.reference,
+                    notes=existing_pay.notes,
+                )
+                if stored_fp != fingerprint:
                     raise ReceivableError(
-                        "La clave de idempotencia ya fue utilizada en otra cuenta por cobrar.",
-                        code="idempotency_conflict",
-                        status_code=409,
-                    )
-                if q2(existing_pay.amount) != amount:
-                    raise ReceivableError(
-                        "La clave de idempotencia ya fue utilizada con un valor diferente.",
+                        "La clave de idempotencia ya fue utilizada con datos diferentes (cuenta, monto, medio, fecha, referencia u observación).",
                         code="idempotency_conflict",
                         status_code=409,
                     )
@@ -408,10 +589,11 @@ def register_payment(
             amount=amount,
             means_payment_id=mp_id,
             means_payment_name=mp_name,
-            reference=str(reference or "").strip()[:120],
-            notes=str(notes or "").strip(),
+            reference=clean_ref,
+            notes=clean_notes,
             status=CustomerPayment.STATUS_ACTIVE,
-            idempotency_key=scoped_idem,
+            idempotency_key=hashed_idem,
+            request_fingerprint=fingerprint,
             created_by=actor,
         )
         PaymentApplication.objects.create(account=account, payment=payment, amount=amount)
@@ -507,19 +689,70 @@ def reverse_payment(
 
 
 def sync_account_statuses_for_company(company: Company) -> None:
-    """Actualiza estado vencido dinámicamente al consultar cartera si cambió la fecha."""
+    """Actualiza estado vencido dinámicamente de forma segura bajo transacción."""
     today = timezone.localdate()
-    overdue_ids = list(
-        ReceivableAccount.objects.filter(
-            company=company,
-            environment=company.environment,
-            balance_due__gt=ZERO,
-            due_date__lt=today,
+    with transaction.atomic():
+        overdue_ids = list(
+            ReceivableAccount.objects.select_for_update()
+            .filter(
+                company=company,
+                environment=company.environment,
+                balance_due__gt=ZERO,
+                due_date__lt=today,
+            )
+            .exclude(
+                status__in=[
+                    ReceivableAccount.STATUS_OVERDUE,
+                    ReceivableAccount.STATUS_CANCELLED,
+                    ReceivableAccount.STATUS_PAID,
+                ]
+            )
+            .values_list("id", flat=True)
         )
-        .exclude(status__in=[ReceivableAccount.STATUS_OVERDUE, ReceivableAccount.STATUS_CANCELLED, ReceivableAccount.STATUS_PAID])
-        .values_list("id", flat=True)
-    )
-    if overdue_ids:
-        ReceivableAccount.objects.filter(id__in=overdue_ids).update(
-            status=ReceivableAccount.STATUS_OVERDUE, updated_at=timezone.now()
-        )
+        if overdue_ids:
+            ReceivableAccount.objects.filter(id__in=overdue_ids, balance_due__gt=ZERO).update(
+                status=ReceivableAccount.STATUS_OVERDUE, updated_at=timezone.now()
+            )
+
+
+def retry_pending_sync_issues(*, company: Company | None = None, environment: str = "sandbox", actor=None) -> dict[str, Any]:
+    """Reintenta de forma idempotente todos los fallos pendientes de sincronización de cartera."""
+    from apps.pos.models import PosReturn
+
+    qs = ReceivableSyncIssue.objects.filter(status=ReceivableSyncIssue.STATUS_PENDING, environment=environment)
+    if company is not None:
+        qs = qs.filter(company=company)
+    resolved = 0
+    failed = 0
+    details: list[dict[str, Any]] = []
+    for issue in qs.select_related("company"):
+        try:
+            if issue.event_type == ReceivableSyncIssue.EVENT_INVOICE_CREATED:
+                inv = SalesInvoice.objects.filter(id=issue.source_id, company=issue.company).first()
+                if inv:
+                    ensure_receivable_for_invoice(inv, actor=actor)
+                resolve_receivable_sync_issue(issue.source_key)
+            elif issue.event_type in {ReceivableSyncIssue.EVENT_CREDIT_NOTE, ReceivableSyncIssue.EVENT_DEBIT_NOTE}:
+                note = ElectronicNote.objects.filter(id=issue.source_id, company=issue.company).first()
+                if note:
+                    apply_electronic_note_to_receivable(note, actor=actor)
+                resolve_receivable_sync_issue(issue.source_key)
+            elif issue.event_type == ReceivableSyncIssue.EVENT_POS_RETURN:
+                ret = PosReturn.objects.filter(id=issue.source_id, company=issue.company).first()
+                if ret:
+                    apply_pos_return_to_receivable(ret, actor=actor)
+                resolve_receivable_sync_issue(issue.source_key)
+            resolved += 1
+            details.append({"source_key": issue.source_key, "result": "resolved"})
+        except Exception as exc:
+            record_receivable_sync_issue(
+                company=issue.company,
+                event_type=issue.event_type,
+                source_key=issue.source_key,
+                source_id=issue.source_id,
+                source_number=issue.source_number,
+                error=exc,
+            )
+            failed += 1
+            details.append({"source_key": issue.source_key, "result": "failed", "error": str(exc)[:200]})
+    return {"resolved": resolved, "failed": failed, "details": details}

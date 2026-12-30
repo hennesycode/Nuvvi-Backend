@@ -100,6 +100,8 @@ class ReceivableAccountSerializer(serializers.ModelSerializer):
             "currency",
             "issue_date",
             "due_date",
+            "original_invoice_total",
+            "initial_cash_paid",
             "original_amount",
             "debit_adjustments_total",
             "credit_adjustments_total",
@@ -147,7 +149,13 @@ class ReceivableAccountDetailSerializer(ReceivableAccountSerializer):
                 "date": obj.issue_date.isoformat(),
                 "at": obj.created_at.isoformat(),
                 "title": f"Factura a crédito {obj.source_number}",
-                "detail": f"Saldo inicial por {obj.currency} {obj.original_amount:,.2f}",
+                "detail": (
+                    f"Total factura {obj.currency} {(obj.original_invoice_total or obj.original_amount):,.2f} · "
+                    f"Pago contado inicial {obj.currency} {obj.initial_cash_paid:,.2f} · "
+                    f"Saldo a crédito {obj.currency} {obj.original_amount:,.2f}"
+                    if obj.initial_cash_paid and obj.initial_cash_paid > 0
+                    else f"Saldo inicial por {obj.currency} {obj.original_amount:,.2f}"
+                ),
                 "amount": str(obj.original_amount),
                 "direction": "debit",
             }
@@ -198,3 +206,21 @@ class ReceivableAccountDetailSerializer(ReceivableAccountSerializer):
             )
         events.sort(key=lambda e: e["at"], reverse=True)
         return events
+
+
+class ReceivablePaymentCreateInputSerializer(serializers.Serializer):
+    amount = serializers.DecimalField(max_digits=18, decimal_places=2)
+    payment_date = serializers.DateField(required=False)
+    means_payment_id = serializers.IntegerField(min_value=1, default=10)
+    reference = serializers.CharField(max_length=120, required=False, allow_blank=True, default="")
+    notes = serializers.CharField(required=False, allow_blank=True, default="")
+    idempotency_key = serializers.CharField(required=False, allow_blank=True, default="")
+
+    def validate_amount(self, value):
+        if value <= 0:
+            raise serializers.ValidationError("El valor del abono debe ser mayor a $ 0.")
+        return value
+
+
+class ReceivablePaymentReverseInputSerializer(serializers.Serializer):
+    reason = serializers.CharField(min_length=4, max_length=500, trim_whitespace=True)

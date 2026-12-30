@@ -162,13 +162,14 @@ class ReceivablesModuleTests(TestCase):
         self.assertEqual(res1.data["account"]["status"], "partial")
         self.assertEqual(res1.data["payment"]["means_payment_name"], "Efectivo")
 
-        # 4) Reintento idempotente con misma clave -> 200 sin duplicar
+        # 4) Reintento idempotente con misma clave y EXACTAMENTE los mismos datos -> 200 sin duplicar
         res1_dup = self.client.post(
             f"/api/receivables/accounts/{acc1.id}/payments/?company_id={self.company.id}",
             {
                 "amount": "30000.00",
                 "payment_date": timezone.localdate().isoformat(),
                 "means_payment_id": 10,
+                "reference": "REC-EF-1",
                 "idempotency_key": "idem-30k",
             },
             format="json",
@@ -334,3 +335,190 @@ class ReceivablesModuleTests(TestCase):
             format="json",
         )
         self.assertEqual(r_ro.status_code, 403)
+
+    def test_mixed_payment_invoice_registers_only_credit_balance_without_double_discount(self):
+        # Factura $100.000: contado $30.000 + crédito $70.000 -> cartera $70.000
+        inv = SalesInvoice.objects.create(
+            company=self.company,
+            customer=self.customer,
+            customer_name=self.customer.company_name,
+            customer_dni=self.customer.dni,
+            location=self.loc,
+            environment="sandbox",
+            status=SalesInvoice.STATUS_VALIDATED,
+            payment_terms=SalesInvoice.PAYMENT_CREDIT,
+            credit_days=30,
+            credit_due_date=timezone.localdate() + timedelta(days=30),
+            fiscal_number="FEV-MIX-100",
+            cufe=f"cufe-{uuid.uuid4().hex}",
+            subtotal_gross=Decimal("100000.00"),
+            subtotal_net=Decimal("100000.00"),
+            total=Decimal("100000.00"),
+            issued_at=timezone.now(),
+            validated_at=timezone.now(),
+            created_by=self.owner,
+        )
+        SalesInvoicePayment.objects.create(
+            invoice=inv, payment_method_id=SalesInvoicePayment.METHOD_CASH,
+            means_payment_id=10, means_payment_name="Efectivo", value_paid=Decimal("30000.00"),
+        )
+        SalesInvoicePayment.objects.create(
+            invoice=inv, payment_method_id=SalesInvoicePayment.METHOD_CREDIT,
+            means_payment_id=47, means_payment_name="Transferencia débito bancaria", value_paid=Decimal("70000.00"),
+            due_date=timezone.localdate() + timedelta(days=15),
+        )
+        acc = ensure_receivable_for_invoice(inv, actor=self.owner)
+        self.assertIsNotNone(acc)
+        self.assertEqual(acc.original_invoice_total, Decimal("100000.00"))
+        self.assertEqual(acc.initial_cash_paid, Decimal("30000.00"))
+        self.assertEqual(acc.original_amount, Decimal("70000.00"))
+        self.assertEqual(acc.balance_due, Decimal("70000.00"))
+        self.assertEqual(acc.due_date, timezone.localdate() + timedelta(days=15))
+
+        # Abonar $20.000 deja saldo $50.000 (NO descuenta $30.000 de contado otra vez)
+        res = self.client.post(
+            f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}",
+            {"amount": "20000.00", "payment_date": timezone.localdate().isoformat(), "means_payment_id": 10},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(res.data["account"]["balance_due"], "50000.00")
+        self.assertEqual(inv.payments.count(), 2)  # SalesInvoicePayment intacto
+
+        # Factura totalmente pagada en efectivo NO genera cartera aunque payment_terms dijera credit
+        cash_only = SalesInvoice.objects.create(
+            company=self.company, customer=self.customer, customer_name=self.customer.company_name,
+            customer_dni=self.customer.dni, environment="sandbox", status=SalesInvoice.STATUS_VALIDATED,
+            payment_terms=SalesInvoice.PAYMENT_CREDIT, fiscal_number="FEV-CASH-MISLABELED",
+            total=Decimal("50000.00"), issued_at=timezone.now(), validated_at=timezone.now(),
+        )
+        SalesInvoicePayment.objects.create(
+            invoice=cash_only, payment_method_id=SalesInvoicePayment.METHOD_CASH,
+            means_payment_id=10, means_payment_name="Efectivo", value_paid=Decimal("50000.00"),
+        )
+        self.assertIsNone(ensure_receivable_for_invoice(cash_only))
+
+    def test_strict_filter_validation_returns_400_not_500(self):
+        bad_queries = [
+            "date_from=not-a-date",
+            "date_to=2026-99-99",
+            "date_from=2026-12-31&date_to=2026-01-01",
+            "customer_id=not-a-uuid",
+            "location_id=123",
+            "status=inventado",
+            "sort=drop_table",
+            "page=abc",
+            "page=0",
+            "page_size=500",
+        ]
+        for q in bad_queries:
+            res = self.client.get(f"/api/receivables/accounts/?company_id={self.company.id}&{q}")
+            self.assertEqual(res.status_code, 400, f"Debió devolver 400 para '{q}', obtuvo {res.status_code}: {res.data}")
+
+        # Summary también valida rango invertido y fecha inválida
+        self.assertEqual(
+            self.client.get(f"/api/receivables/summary/?company_id={self.company.id}&date_from=mal").status_code, 400
+        )
+        self.assertEqual(
+            self.client.get(
+                f"/api/receivables/summary/?company_id={self.company.id}&date_from=2026-12-31&date_to=2026-01-01"
+            ).status_code,
+            400,
+        )
+
+    def test_strict_idempotency_fingerprint_and_no_truncation_collisions(self):
+        inv = self._make_credit_invoice(total="100000.00", fiscal_number="FEV-IDEM-1")
+        acc = ensure_receivable_for_invoice(inv)
+        long_prefix = "k" * 200
+        key_a = f"{long_prefix}-A"
+        key_b = f"{long_prefix}-B"
+
+        base_payload = {
+            "amount": "20000.00",
+            "payment_date": timezone.localdate().isoformat(),
+            "means_payment_id": 10,
+            "reference": "REF-1",
+            "notes": "Obs 1",
+            "idempotency_key": key_a,
+        }
+        r1 = self.client.post(f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}", base_payload, format="json")
+        self.assertEqual(r1.status_code, 201)
+
+        # Misma clave, exactamente mismos datos -> 200 sin duplicar
+        r_same = self.client.post(f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}", base_payload, format="json")
+        self.assertEqual(r_same.status_code, 200)
+        self.assertFalse(r_same.data["created"])
+        self.assertEqual(r_same.data["payment"]["id"], r1.data["payment"]["id"])
+
+        # Misma clave cambiando referencia, nota, medio o fecha -> 409 conflicto
+        for mut in (
+            {"reference": "REF-2"},
+            {"notes": "Obs 2"},
+            {"means_payment_id": 47},
+            {"payment_date": (timezone.localdate() - timedelta(days=1)).isoformat()},
+            {"amount": "25000.00"},
+        ):
+            r_mut = self.client.post(
+                f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}",
+                {**base_payload, **mut},
+                format="json",
+            )
+            self.assertEqual(r_mut.status_code, 409, f"Debió devolver 409 al cambiar {mut}")
+
+        # Clave larga distinta solo después del carácter 200 NO colisiona (SHA-256)
+        r_b = self.client.post(
+            f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}",
+            {**base_payload, "idempotency_key": key_b},
+            format="json",
+        )
+        self.assertEqual(r_b.status_code, 201)
+        self.assertNotEqual(r_b.data["payment"]["id"], r1.data["payment"]["id"])
+
+    def test_sync_issue_recovery_and_reconcile_command_dry_run_and_historical_review(self):
+        import io
+        import json
+        from django.core.management import call_command
+        from apps.receivables.models import ReceivableSyncIssue
+        from apps.receivables.services import record_receivable_sync_issue, retry_pending_sync_issues
+
+        inv_hist = self._make_credit_invoice(total="80000.00", fiscal_number="FEV-HIST-1")
+        # 1) Dry-run reporta la factura histórica para revisión manual, NO la crea automáticamente
+        out_dry = io.StringIO()
+        call_command("reconcile_receivables", "--company-id", str(self.company.id), "--environment", "sandbox", stdout=out_dry)
+        rep_dry = json.loads(out_dry.getvalue())
+        self.assertEqual(rep_dry["mode"], "dry_run")
+        self.assertEqual(len(rep_dry["historical_review_required"]), 1)
+        self.assertFalse(ReceivableAccount.objects.filter(invoice=inv_hist).exists())
+
+        # 2) Registrar fallo de sincronización -> visible en API y recuperable idempotentemente
+        record_receivable_sync_issue(
+            company=self.company,
+            event_type=ReceivableSyncIssue.EVENT_INVOICE_CREATED,
+            source_key=f"invoice:{inv_hist.id}",
+            source_id=str(inv_hist.id),
+            source_number="FEV-HIST-1",
+            error="Fallo temporal simulado",
+        )
+        r_issues = self.client.get(f"/api/receivables/sync-issues/?company_id={self.company.id}")
+        self.assertEqual(r_issues.status_code, 200)
+        self.assertEqual(r_issues.data["count"], 1)
+
+        retry_res = retry_pending_sync_issues(company=self.company, environment="sandbox", actor=self.owner)
+        self.assertEqual(retry_res["resolved"], 1)
+        self.assertEqual(retry_res["failed"], 0)
+        self.assertTrue(ReceivableAccount.objects.filter(invoice=inv_hist).exists())
+        self.assertEqual(
+            ReceivableSyncIssue.objects.filter(company=self.company, status=ReceivableSyncIssue.STATUS_PENDING).count(),
+            0,
+        )
+
+    def test_pos_credit_payment_method_remains_explicitly_blocked(self):
+        from apps.pos.checkout_services import PosError, save_pos_payment_method
+
+        with self.assertRaises(PosError) as ctx:
+            save_pos_payment_method(
+                company=self.company,
+                data={"name": "Crédito POS", "code": "CRED", "payment_method_id": 2, "means_payment_id": 10},
+            )
+        self.assertEqual(ctx.exception.code, "credit_reserved")
+

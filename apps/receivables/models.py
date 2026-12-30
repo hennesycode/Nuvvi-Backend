@@ -63,6 +63,8 @@ class ReceivableAccount(models.Model):
     issue_date = models.DateField()
     due_date = models.DateField(db_index=True)
 
+    original_invoice_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
+    initial_cash_paid = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
     original_amount = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
     debit_adjustments_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
     credit_adjustments_total = models.DecimalField(max_digits=18, decimal_places=2, default=Decimal("0.00"))
@@ -122,8 +124,10 @@ class CustomerPayment(models.Model):
     notes = models.TextField(blank=True, default="")
 
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_ACTIVE, db_index=True)
-    # Clave de idempotencia única (MySQL 8.4 permite múltiples NULL).
-    idempotency_key = models.CharField(max_length=120, null=True, blank=True, unique=True)
+    # Hash SHA-256 (64 chars) de empresa+ambiente+clave para evitar colisiones por truncamiento en MySQL 8.4.
+    idempotency_key = models.CharField(max_length=64, null=True, blank=True, unique=True)
+    # Huella SHA-256 canónica de todos los datos relevantes de la solicitud de pago.
+    request_fingerprint = models.CharField(max_length=64, blank=True, default="")
 
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
@@ -218,3 +222,46 @@ class ReceivableReversal(models.Model):
     class Meta:
         db_table = "receivables_reversal"
         ordering = ["-created_at"]
+
+
+class ReceivableSyncIssue(models.Model):
+    """Registro auditable de fallos al sincronizar eventos fiscales con cartera (nunca silenciados)."""
+
+    EVENT_INVOICE_CREATED = "invoice_created"
+    EVENT_CREDIT_NOTE = "credit_note"
+    EVENT_DEBIT_NOTE = "debit_note"
+    EVENT_POS_RETURN = "pos_return"
+    EVENT_CHOICES = [
+        (EVENT_INVOICE_CREATED, "Creación de cuenta desde factura"),
+        (EVENT_CREDIT_NOTE, "Aplicación de nota crédito"),
+        (EVENT_DEBIT_NOTE, "Aplicación de nota débito"),
+        (EVENT_POS_RETURN, "Aplicación de devolución POS"),
+    ]
+
+    STATUS_PENDING = "pending"
+    STATUS_RESOLVED = "resolved"
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pendiente de conciliación"),
+        (STATUS_RESOLVED, "Resuelto"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey("companies.Company", on_delete=models.PROTECT, related_name="receivable_sync_issues")
+    environment = models.CharField(max_length=20, default="sandbox", db_index=True)
+    event_type = models.CharField(max_length=32, choices=EVENT_CHOICES)
+    source_key = models.CharField(max_length=160, unique=True)
+    source_id = models.CharField(max_length=80)
+    source_number = models.CharField(max_length=60, blank=True, default="")
+    error_message = models.TextField(blank=True, default="")
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True)
+    attempts = models.PositiveIntegerField(default=1)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "receivables_sync_issue"
+        ordering = ["-updated_at"]
+        indexes = [
+            models.Index(fields=["company", "environment", "status"], name="rcv_sync_comp_env_st_idx"),
+        ]

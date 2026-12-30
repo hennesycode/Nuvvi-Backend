@@ -10,6 +10,8 @@ from .views import (
     ReceivablePaymentReceiptView,
     ReceivablePaymentReverseView,
     ReceivableSummaryView,
+    ReceivableSyncIssuesRetryView,
+    ReceivableSyncIssuesView,
 )
 
 urlpatterns = [
@@ -22,4 +24,6 @@ urlpatterns = [
     path("by-invoice/<uuid:invoice_id>/", ReceivableByInvoiceView.as_view(), name="receivables-by-invoice"),
     path("payments/<uuid:payment_id>/reverse/", ReceivablePaymentReverseView.as_view(), name="receivables-payment-reverse"),
     path("payments/<uuid:payment_id>/receipt/", ReceivablePaymentReceiptView.as_view(), name="receivables-payment-receipt"),
+    path("sync-issues/", ReceivableSyncIssuesView.as_view(), name="receivables-sync-issues"),
+    path("sync-issues/retry/", ReceivableSyncIssuesRetryView.as_view(), name="receivables-sync-issues-retry"),
 ]

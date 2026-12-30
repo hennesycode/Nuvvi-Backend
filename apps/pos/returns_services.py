@@ -1039,8 +1039,18 @@ def _apply_return_accepted(ret: PosReturn, attempt: PosReturnFiscalAttempt, extr
         from apps.receivables.services import apply_pos_return_to_receivable
 
         apply_pos_return_to_receivable(PosReturn.objects.get(pk=ret.pk), actor=actor)
-    except Exception:
-        pass
+    except Exception as exc:
+        from apps.receivables.models import ReceivableSyncIssue
+        from apps.receivables.services import record_receivable_sync_issue
+
+        record_receivable_sync_issue(
+            company=ret.company,
+            event_type=ReceivableSyncIssue.EVENT_POS_RETURN,
+            source_key=f"pos_return:{ret.id}",
+            source_id=str(ret.id),
+            source_number=ret.fiscal_number or ret.return_number,
+            error=exc,
+        )
 
 
 def process_pos_return_fiscal_attempt(attempt_id, actor=None) -> PosReturnFiscalAttempt:

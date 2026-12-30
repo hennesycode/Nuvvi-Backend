@@ -219,8 +219,23 @@ def _apply_note_accepted(note: ElectronicNote, attempt: ElectronicNoteEmissionAt
         from apps.receivables.services import apply_electronic_note_to_receivable
 
         apply_electronic_note_to_receivable(locked, actor=actor)
-    except Exception:
-        pass
+    except Exception as exc:
+        from apps.receivables.models import ReceivableSyncIssue
+        from apps.receivables.services import record_receivable_sync_issue
+
+        ev_type = (
+            ReceivableSyncIssue.EVENT_CREDIT_NOTE
+            if locked.note_type == ElectronicNote.TYPE_CREDIT
+            else ReceivableSyncIssue.EVENT_DEBIT_NOTE
+        )
+        record_receivable_sync_issue(
+            company=locked.company,
+            event_type=ev_type,
+            source_key=f"note:{locked.id}",
+            source_id=str(locked.id),
+            source_number=locked.fiscal_number or locked.display_number,
+            error=exc,
+        )
 
     if not attempt.simulated:
         try:
