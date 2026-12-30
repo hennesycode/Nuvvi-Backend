@@ -358,6 +358,23 @@ def _apply_accepted(invoice, attempt, data, actor=None):
     except Exception:
         # La recuperación documental nunca altera el estado fiscal.
         pass
+    try:
+        from apps.receivables.services import ensure_receivable_for_invoice
+
+        ensure_receivable_for_invoice(final_invoice, actor=actor)
+    except Exception as exc:
+        # La aceptación fiscal nunca se revierte, pero el fallo queda registrado y recuperable.
+        from apps.receivables.models import ReceivableSyncIssue
+        from apps.receivables.services import record_receivable_sync_issue
+
+        record_receivable_sync_issue(
+            company=final_invoice.company,
+            event_type=ReceivableSyncIssue.EVENT_INVOICE_CREATED,
+            source_key=f"invoice:{final_invoice.id}",
+            source_id=str(final_invoice.id),
+            source_number=final_invoice.fiscal_number or final_invoice.display_number,
+            error=exc,
+        )
     return final_invoice
 
 

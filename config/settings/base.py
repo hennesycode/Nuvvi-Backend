@@ -52,6 +52,7 @@ INSTALLED_APPS = [
     "apps.suppliers",
     "apps.support_documents",
     "apps.pos",
+    "apps.receivables",
     "apps.leads",
     "apps.audit",
     "apps.core",

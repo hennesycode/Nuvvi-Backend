@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from django.db.models import OuterRef, Q, Subquery, Sum, Value
+from django.db.models import Exists, OuterRef, Q, Subquery, Sum, Value
 from django.db.models.functions import Coalesce
 from django.http import HttpResponse
 from rest_framework import status
@@ -114,12 +114,26 @@ class SupportDocumentListCreateView(APIView):
             .order_by("-attempt_number", "-created_at")
             .values("simulated")[:1]
         )
+        has_real_accepted_attempt = Exists(
+            SupportDocumentEmissionAttempt.objects.filter(
+                document_id=OuterRef("pk"), status="accepted", simulated=False
+            )
+        )
         base_qs = (
             SupportDocument.objects.select_related("supplier", "supplier__contact")
-            .annotate(latest_accepted_simulated=Coalesce(Subquery(last_accepted_sim), Value(False)))
+            .annotate(
+                latest_accepted_simulated=Coalesce(Subquery(last_accepted_sim), Value(False)),
+                has_real_accepted=has_real_accepted_attempt,
+            )
             .filter(company=company, environment=company.environment)
         )
         sim_filter = Q(is_simulated=True) | Q(latest_accepted_simulated=True)
+        real_accepted_qs = base_qs.filter(
+            status=SupportDocument.STATUS_VALIDATED,
+            is_simulated=False,
+            latest_accepted_simulated=False,
+            has_real_accepted=True,
+        )
         real_base_qs = base_qs.exclude(sim_filter)
         sim_base_qs = base_qs.filter(sim_filter)
 
@@ -151,8 +165,9 @@ class SupportDocumentListCreateView(APIView):
             )
 
         kpis = {
-            "total_count": real_base_qs.count(),
-            "total_value": str(real_base_qs.filter(status=SupportDocument.STATUS_VALIDATED).aggregate(s=Sum("total_fiscal"))["s"] or 0),
+            # Solo documentos reales con aceptación fiscal confirmada (excluye borradores, rechazados y simulados).
+            "total_count": real_accepted_qs.count(),
+            "total_value": str(real_accepted_qs.aggregate(s=Sum("total_fiscal"))["s"] or 0),
             "pending_count": real_base_qs.filter(
                 status__in=[
                     SupportDocument.STATUS_DRAFT,
@@ -161,7 +176,10 @@ class SupportDocumentListCreateView(APIView):
                     SupportDocument.STATUS_VERIFYING,
                 ]
             ).count(),
-            "adjusted_count": real_base_qs.filter(
+            "draft_or_rejected_count": real_base_qs.filter(
+                status__in=[SupportDocument.STATUS_DRAFT, SupportDocument.STATUS_REJECTED]
+            ).count(),
+            "adjusted_count": real_accepted_qs.filter(
                 commercial_status__in=[SupportDocument.COMMERCIAL_ADJUSTED, SupportDocument.COMMERCIAL_CANCELLED]
             ).count(),
             "simulated_count": sim_base_qs.count(),
@@ -420,15 +438,28 @@ class AdjustmentNoteListCreateView(APIView):
             .order_by("-attempt_number", "-created_at")
             .values("simulated")[:1]
         )
+        has_real_accepted_attempt = Exists(
+            SupportAdjustmentNoteEmissionAttempt.objects.filter(
+                note_id=OuterRef("pk"), status="accepted", simulated=False
+            )
+        )
         base_qs = (
             SupportAdjustmentNote.objects.select_related(
                 "source_document", "source_document__supplier", "source_document__supplier__contact"
             )
-            .annotate(latest_accepted_simulated=Coalesce(Subquery(last_accepted_sim), Value(False)))
+            .annotate(
+                latest_accepted_simulated=Coalesce(Subquery(last_accepted_sim), Value(False)),
+                has_real_accepted=has_real_accepted_attempt,
+            )
             .filter(company=company, environment=company.environment)
         )
         sim_filter = Q(is_simulated=True) | Q(latest_accepted_simulated=True)
-        real_base_qs = base_qs.exclude(sim_filter)
+        real_accepted_qs = base_qs.filter(
+            status=SupportDocument.STATUS_VALIDATED,
+            is_simulated=False,
+            latest_accepted_simulated=False,
+            has_real_accepted=True,
+        )
         sim_base_qs = base_qs.filter(sim_filter)
 
         scope = str(request.query_params.get("scope") or "all").strip().lower()
@@ -439,9 +470,9 @@ class AdjustmentNoteListCreateView(APIView):
             qs = qs.filter(sim_filter)
 
         kpis = {
-            "total_count": real_base_qs.count(),
-            "validated_count": real_base_qs.filter(status=SupportDocument.STATUS_VALIDATED).count(),
-            "total_value": str(real_base_qs.filter(status=SupportDocument.STATUS_VALIDATED).aggregate(s=Sum("total_fiscal"))["s"] or 0),
+            "total_count": real_accepted_qs.count(),
+            "validated_count": real_accepted_qs.count(),
+            "total_value": str(real_accepted_qs.aggregate(s=Sum("total_fiscal"))["s"] or 0),
             "simulated_count": sim_base_qs.count(),
         }
         return Response({"kpis": kpis, "results": SupportAdjustmentNoteSerializer(qs[:100], many=True).data})

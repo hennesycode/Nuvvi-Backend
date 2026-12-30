@@ -174,7 +174,7 @@ def save_pos_payment_method(
         fiscal_method = 1
     if fiscal_method != 1:
         raise PosError(
-            "Las ventas a crédito se habilitarán con el módulo de cartera; usa pago de contado (1).",
+            "Las ventas a crédito en POS aún no están habilitadas; usa pago de contado en POS o emite la factura a crédito desde Facturación Electrónica.",
             code="credit_reserved",
         )
 
