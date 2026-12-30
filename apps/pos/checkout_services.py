@@ -164,9 +164,9 @@ def save_pos_payment_method(
     try:
         means_payment_id = int(data.get("means_payment_id") or 10)
     except (TypeError, ValueError):
-        raise PosError("El medio de pago fiscal MATIAS es inválido.", code="invalid_means_payment")
+        raise PosError("El medio de pago seleccionado es inválido.", code="invalid_means_payment")
     if means_payment_id <= 0:
-        raise PosError("El medio de pago fiscal MATIAS es inválido.", code="invalid_means_payment")
+        raise PosError("El medio de pago seleccionado es inválido.", code="invalid_means_payment")
 
     try:
         fiscal_method = int(data.get("payment_method_id") or 1)

@@ -23,6 +23,7 @@ from apps.receivables.serializers import (
 from apps.receivables.services import (
     ReceivableError,
     ZERO,
+    bogota_today,
     get_payment_means_options,
     register_payment,
     retry_pending_sync_issues,
@@ -116,7 +117,7 @@ class ReceivableSummaryView(APIView):
     def get(self, request):
         company, _, _ = resolve_portal_company(request)
         sync_account_statuses_for_company(company)
-        today = timezone.localdate()
+        today = bogota_today()
         soon = today + timedelta(days=7)
 
         try:
@@ -305,7 +306,7 @@ class ReceivableAccountDetailView(APIView):
         company, _, _ = resolve_portal_company(request)
         sync_account_statuses_for_company(company)
         account = (
-            ReceivableAccount.objects.select_related("location", "customer")
+            ReceivableAccount.objects.select_related("location", "customer", "invoice")
             .prefetch_related("adjustments", "applications__payment")
             .filter(id=account_id, company=company, environment=company.environment)
             .first()
@@ -322,7 +323,7 @@ class ReceivableByInvoiceView(APIView):
         company, _, _ = resolve_portal_company(request)
         sync_account_statuses_for_company(company)
         account = (
-            ReceivableAccount.objects.select_related("location", "customer")
+            ReceivableAccount.objects.select_related("location", "customer", "invoice")
             .prefetch_related("adjustments", "applications__payment")
             .filter(invoice_id=invoice_id, company=company, environment=company.environment)
             .first()
@@ -375,7 +376,7 @@ class ReceivableByInvoiceSyncView(APIView):
             ):
                 sync_pos_return_to_receivable(ret, actor=request.user, record_pending=False)
             account = (
-                ReceivableAccount.objects.select_related("location", "customer")
+                ReceivableAccount.objects.select_related("location", "customer", "invoice")
                 .prefetch_related("adjustments", "applications__payment")
                 .get(pk=account.pk)
             )
@@ -418,7 +419,7 @@ class ReceivablePaymentCreateView(APIView):
                 company=company,
                 account_id=account_id,
                 amount_raw=vd["amount"],
-                payment_date_raw=vd.get("payment_date") or timezone.localdate(),
+                payment_date_raw=vd.get("payment_date") or bogota_today(),
                 means_payment_id=vd.get("means_payment_id", 10),
                 reference=vd.get("reference", ""),
                 notes=vd.get("notes", ""),

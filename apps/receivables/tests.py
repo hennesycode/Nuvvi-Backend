@@ -1126,3 +1126,150 @@ class ReceivablesModuleTests(TestCase):
         self.balance.refresh_from_db()
         self.assertEqual(self.balance.consumed_documents, 1)
 
+    def test_colombia_boundaries_timeline_and_migration_0004_repair(self):
+        from datetime import datetime, timezone as dt_timezone
+        from importlib import import_module
+        from django.apps import apps
+        from apps.receivables.services import to_bogota_date
+
+        # Límites exactos America/Bogota (UTC-5):
+        # 18:59 Bogota = 23:59 UTC (29/12)
+        # 19:00 Bogota = 00:00 UTC del 30/12 -> DEBE seguir siendo 29/12
+        # 23:59 Bogota = 04:59 UTC del 30/12 -> DEBE seguir siendo 29/12
+        # 00:00 Bogota = 05:00 UTC del 30/12 -> DEBE pasar a 30/12
+        self.assertEqual(to_bogota_date(datetime(2026, 12, 29, 23, 59, 0, tzinfo=dt_timezone.utc)), date(2026, 12, 29))
+        self.assertEqual(to_bogota_date(datetime(2026, 12, 30, 0, 0, 0, tzinfo=dt_timezone.utc)), date(2026, 12, 29))
+        self.assertEqual(to_bogota_date(datetime(2026, 12, 30, 4, 59, 59, tzinfo=dt_timezone.utc)), date(2026, 12, 29))
+        self.assertEqual(to_bogota_date(datetime(2026, 12, 30, 5, 0, 0, tzinfo=dt_timezone.utc)), date(2026, 12, 30))
+
+        # Factura emitida 29/12 20:30 Bogota (30/12 01:30 UTC) y reverso 29/12 22:43 Bogota (30/12 03:43 UTC)
+        inv = self._make_credit_invoice(total="10000.00", fiscal_number="FEV-BOG-1")
+        issued_utc = datetime(2026, 12, 30, 1, 30, 0, tzinfo=dt_timezone.utc)
+        SalesInvoice.objects.filter(pk=inv.pk).update(issued_at=issued_utc, validated_at=issued_utc)
+        inv.refresh_from_db()
+
+        acc = ensure_receivable_for_invoice(inv, actor=self.owner)
+        self.assertEqual(acc.issue_date, date(2026, 12, 29))
+
+        # Simular registro histórico que se guardó erróneamente como 30/12 UTC
+        ReceivableAccount.objects.filter(pk=acc.pk).update(issue_date=date(2026, 12, 30))
+
+        pay, acc, _ = register_payment(
+            company=self.company,
+            account_id=acc.id,
+            amount_raw="5000.00",
+            payment_date_raw=date(2026, 12, 29),
+            means_payment_id=10,
+            idempotency_key="bog-pay-1",
+            actor=self.owner,
+        )
+        pay, acc, rev = reverse_payment(
+            company=self.company,
+            payment_id=pay.id,
+            reason="Reverso nocturno Colombia",
+            actor=self.owner,
+        )
+        rev_utc = datetime(2026, 12, 30, 3, 43, 0, tzinfo=dt_timezone.utc)
+        ReceivableReversal.objects.filter(pk=rev.pk).update(created_at=rev_utc)
+        CustomerPayment.objects.filter(pk=pay.pk).update(reversed_at=rev_utc)
+
+        # Reverso duplicado bloqueado -> 409
+        r_dup_rev = self.client.post(
+            f"/api/receivables/payments/{pay.id}/reverse/?company_id={self.company.id}",
+            {"reason": "Segundo intento de reverso"},
+            format="json",
+        )
+        self.assertEqual(r_dup_rev.status_code, 409)
+
+        # Recibo de pago reversado muestra hora Colombia 29/12/2026 22:43
+        pay.refresh_from_db()
+        html_rev = render_collection_receipt_html(pay)
+        self.assertIn("29/12/2026 22:43", html_rev)
+
+        # API detail timeline devuelve 2026-12-29 para saldo inicial, abono y reverso (conservando UTC en `at`)
+        detail_res = self.client.get(f"/api/receivables/accounts/{acc.id}/?company_id={self.company.id}")
+        self.assertEqual(detail_res.status_code, 200)
+        by_type = {ev["type"]: ev for ev in detail_res.data["timeline"]}
+        self.assertEqual(by_type["invoice_issued"]["date"], "2026-12-29")
+        self.assertEqual(by_type["payment"]["date"], "2026-12-29")
+        self.assertEqual(by_type["reversal"]["date"], "2026-12-29")
+        self.assertIn("2026-12-30T03:43", by_type["reversal"]["at"])
+
+        # Migración 0004 repara issue_date desplazado sin tocar payment_date elegido ni documentos fiscales
+        mig = import_module("apps.receivables.migrations.0004_fix_bogota_business_dates")
+        mig.fix_bogota_business_dates(apps, None)
+        acc.refresh_from_db()
+        pay.refresh_from_db()
+        self.assertEqual(acc.issue_date, date(2026, 12, 29))
+        self.assertEqual(pay.payment_date, date(2026, 12, 29))
+
+    def test_notes_after_prior_payments_never_produce_negative_balance(self):
+        inv = self._make_credit_invoice(total="100000.00", fiscal_number="FEV-NOTE-PAID")
+        acc = ensure_receivable_for_invoice(inv, actor=self.owner)
+        # Abono previo de $60.000 -> saldo $40.000
+        _, acc, _ = register_payment(
+            company=self.company,
+            account_id=acc.id,
+            amount_raw="60000.00",
+            payment_date_raw=date(2026, 12, 29),
+            means_payment_id=47,
+            idempotency_key="prior-pay-60k",
+            actor=self.owner,
+        )
+        self.assertEqual(acc.balance_due, Decimal("40000.00"))
+
+        # Nota crédito $50.000 -> saldo $0.00 y saldo a favor explícito $10.000 (nunca negativo)
+        nc = ElectronicNote.objects.create(
+            company=self.company,
+            environment="sandbox",
+            note_type=ElectronicNote.TYPE_CREDIT,
+            source_invoice=inv,
+            source_invoice_number=inv.fiscal_number,
+            source_invoice_cufe=inv.cufe,
+            source_invoice_date=date(2026, 12, 29),
+            correction_code="1",
+            correction_name="Descuento posterior",
+            customer=self.customer,
+            customer_name=self.customer.company_name,
+            customer_dni=self.customer.dni,
+            total=Decimal("50000.00"),
+            status=ElectronicNote.STATUS_VALIDATED,
+            fiscal_number="NC-PAID-1",
+            validated_at=timezone.now(),
+        )
+        apply_electronic_note_to_receivable(nc, actor=self.owner)
+        apply_electronic_note_to_receivable(nc, actor=self.owner)  # idempotente
+        acc.refresh_from_db()
+        self.assertEqual(acc.balance_due, Decimal("0.00"))
+        self.assertEqual(acc.credit_balance, Decimal("10000.00"))
+        self.assertEqual(acc.status, ReceivableAccount.STATUS_PAID)
+
+        # Nota débito posterior de $15.000 -> absorbe saldo a favor y deja saldo $5.000
+        nd = ElectronicNote.objects.create(
+            company=self.company,
+            environment="sandbox",
+            note_type=ElectronicNote.TYPE_DEBIT,
+            source_invoice=inv,
+            source_invoice_number=inv.fiscal_number,
+            source_invoice_cufe=inv.cufe,
+            source_invoice_date=date(2026, 12, 29),
+            correction_code="1",
+            correction_name="Cargo adicional",
+            customer=self.customer,
+            customer_name=self.customer.company_name,
+            customer_dni=self.customer.dni,
+            total=Decimal("15000.00"),
+            status=ElectronicNote.STATUS_VALIDATED,
+            fiscal_number="ND-PAID-1",
+            validated_at=timezone.now(),
+        )
+        apply_electronic_note_to_receivable(nd, actor=self.owner)
+        acc.refresh_from_db()
+        self.assertEqual(acc.balance_due, Decimal("5000.00"))
+        self.assertEqual(acc.credit_balance, Decimal("0.00"))
+        self.assertEqual(acc.status, ReceivableAccount.STATUS_PARTIAL)
+        # Snapshot fiscal y cuota intactos
+        self.assertEqual(inv.payments.first().value_paid, Decimal("100000.00"))
+        self.balance.refresh_from_db()
+        self.assertEqual(self.balance.consumed_documents, 1)
+
