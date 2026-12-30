@@ -22,16 +22,26 @@ from apps.receivables.models import (
     ReceivableAccount,
     ReceivableAdjustment,
     ReceivableReversal,
+    ReceivableSyncIssue,
 )
 from apps.receivables.receipts import render_collection_receipt_html
 from apps.receivables.services import (
     ReceivableError,
+    SYNC_ALREADY_APPLIED,
+    SYNC_APPLIED,
+    SYNC_NOT_APPLICABLE,
+    SYNC_PENDING_DEPENDENCY,
     apply_electronic_note_to_receivable,
     apply_pos_return_to_receivable,
     ensure_receivable_for_invoice,
     get_payment_means_options,
+    record_receivable_sync_issue,
     register_payment,
+    retry_pending_sync_issues,
     reverse_payment,
+    sync_electronic_note_to_receivable,
+    sync_pos_return_to_receivable,
+    sync_receivable_for_invoice,
 )
 from apps.subscriptions.models import Subscription
 from apps.tenants.models import Tenant, TenantUser
@@ -202,10 +212,15 @@ class ReceivablesModuleTests(TestCase):
         self.assertEqual(res2.data["payment"]["means_payment_name"], "Transferencia débito bancaria")
 
         # 7) Validaciones: cero, negativo y sobrepago bloqueados
-        for bad_amount in ("0", "-1000", "25000"):
+        for idx, bad_amount in enumerate(("0", "-1000", "25000")):
             r_bad = self.client.post(
                 f"/api/receivables/accounts/{acc1.id}/payments/?company_id={self.company.id}",
-                {"amount": bad_amount, "payment_date": timezone.localdate().isoformat(), "means_payment_id": 10},
+                {
+                    "amount": bad_amount,
+                    "payment_date": timezone.localdate().isoformat(),
+                    "means_payment_id": 10,
+                    "idempotency_key": f"bad-amount-{idx}",
+                },
                 format="json",
             )
             self.assertEqual(r_bad.status_code, 400, f"Debió bloquear monto {bad_amount}")
@@ -224,7 +239,12 @@ class ReceivablesModuleTests(TestCase):
         # 9) Pago adicional sobre factura ya pagada -> 409
         r_paid = self.client.post(
             f"/api/receivables/accounts/{acc1.id}/payments/?company_id={self.company.id}",
-            {"amount": "1000.00", "payment_date": timezone.localdate().isoformat(), "means_payment_id": 10},
+            {
+                "amount": "1000.00",
+                "payment_date": timezone.localdate().isoformat(),
+                "means_payment_id": 10,
+                "idempotency_key": "idem-after-paid",
+            },
             format="json",
         )
         self.assertEqual(r_paid.status_code, 409)
@@ -331,7 +351,12 @@ class ReceivablesModuleTests(TestCase):
         ro_client.force_authenticate(self.readonly)
         r_ro = ro_client.post(
             f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}",
-            {"amount": "1000.00", "payment_date": timezone.localdate().isoformat(), "means_payment_id": 10},
+            {
+                "amount": "1000.00",
+                "payment_date": timezone.localdate().isoformat(),
+                "means_payment_id": 10,
+                "idempotency_key": "idem-ro",
+            },
             format="json",
         )
         self.assertEqual(r_ro.status_code, 403)
@@ -378,7 +403,12 @@ class ReceivablesModuleTests(TestCase):
         # Abonar $20.000 deja saldo $50.000 (NO descuenta $30.000 de contado otra vez)
         res = self.client.post(
             f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}",
-            {"amount": "20000.00", "payment_date": timezone.localdate().isoformat(), "means_payment_id": 10},
+            {
+                "amount": "20000.00",
+                "payment_date": timezone.localdate().isoformat(),
+                "means_payment_id": 10,
+                "idempotency_key": "idem-mix-20k",
+            },
             format="json",
         )
         self.assertEqual(res.status_code, 201)
@@ -547,4 +577,341 @@ class ReceivablesModuleTests(TestCase):
                 data={"name": "Crédito POS", "code": "CRED", "payment_method_id": 2, "means_payment_id": 10},
             )
         self.assertEqual(ctx.exception.code, "credit_reserved")
+
+    def test_pos_credit_payment_method_remains_explicitly_blocked(self):
+        from apps.pos.checkout_services import PosError, save_pos_payment_method
+
+        with self.assertRaises(PosError) as ctx:
+            save_pos_payment_method(
+                company=self.company,
+                data={"name": "Crédito POS", "code": "CRED", "payment_method_id": 2, "means_payment_id": 10},
+            )
+        self.assertEqual(ctx.exception.code, "credit_reserved")
+
+    def test_payment_requires_idempotency_key(self):
+        inv = self._make_credit_invoice(total="100000.00", fiscal_number="FEV-IDEM-REQ")
+        acc = ensure_receivable_for_invoice(inv)
+
+        # Sin clave en body ni header -> 400
+        r_missing = self.client.post(
+            f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}",
+            {"amount": "10000.00", "payment_date": timezone.localdate().isoformat(), "means_payment_id": 10},
+            format="json",
+        )
+        self.assertEqual(r_missing.status_code, 400)
+        self.assertEqual(r_missing.data["code"], "idempotency_key_required")
+
+        # Clave solo espacios -> 400
+        r_blank = self.client.post(
+            f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}",
+            {
+                "amount": "10000.00",
+                "payment_date": timezone.localdate().isoformat(),
+                "means_payment_id": 10,
+                "idempotency_key": "   ",
+            },
+            format="json",
+        )
+        self.assertEqual(r_blank.status_code, 400)
+        self.assertEqual(r_blank.data["code"], "idempotency_key_required")
+
+        # Header y body diferentes -> 400
+        r_mismatch = self.client.post(
+            f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}",
+            {
+                "amount": "10000.00",
+                "payment_date": timezone.localdate().isoformat(),
+                "means_payment_id": 10,
+                "idempotency_key": "body-key",
+            },
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="header-key",
+        )
+        self.assertEqual(r_mismatch.status_code, 400)
+        self.assertEqual(r_mismatch.data["code"], "idempotency_key_mismatch")
+        self.assertEqual(CustomerPayment.objects.filter(company=self.company).count(), 0)
+
+        # Llamada directa al servicio sin clave -> ReceivableError
+        with self.assertRaises(ReceivableError) as ctx:
+            register_payment(
+                company=self.company,
+                account_id=acc.id,
+                amount_raw="10000.00",
+                payment_date_raw=timezone.localdate(),
+                means_payment_id=10,
+                idempotency_key=None,
+                actor=self.owner,
+            )
+        self.assertEqual(ctx.exception.code, "idempotency_key_required")
+
+        # Solo por header HTTP funciona e idempotencia evita duplicados
+        r_hdr1 = self.client.post(
+            f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}",
+            {"amount": "10000.00", "payment_date": timezone.localdate().isoformat(), "means_payment_id": 10},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="hdr-only-key",
+        )
+        r_hdr2 = self.client.post(
+            f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}",
+            {"amount": "10000.00", "payment_date": timezone.localdate().isoformat(), "means_payment_id": 10},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="hdr-only-key",
+        )
+        self.assertEqual(r_hdr1.status_code, 201)
+        self.assertEqual(r_hdr2.status_code, 200)
+        self.assertFalse(r_hdr2.data["created"])
+        self.assertEqual(CustomerPayment.objects.filter(company=self.company).count(), 1)
+
+    def test_reconciliation_pending_dependency_credit_note_exact_case(self):
+        # Caso reproducido: factura a crédito $100.000 sin ReceivableAccount y NC validada $20.000
+        inv = self._make_credit_invoice(total="100000.00", fiscal_number="FEV-DEP-NC")
+        nc = ElectronicNote.objects.create(
+            company=self.company,
+            environment="sandbox",
+            note_type=ElectronicNote.TYPE_CREDIT,
+            source_invoice=inv,
+            source_invoice_number=inv.fiscal_number,
+            source_invoice_cufe=inv.cufe,
+            source_invoice_date=date.today(),
+            correction_code="1",
+            correction_name="Devolución parcial",
+            customer=self.customer,
+            customer_name=self.customer.company_name,
+            customer_dni=self.customer.dni,
+            total=Decimal("20000.00"),
+            status=ElectronicNote.STATUS_VALIDATED,
+            fiscal_number="NC-DEP-1",
+            validated_at=timezone.now(),
+        )
+
+        # 1) Aplicar NC antes de que exista la cuenta: NO crea deuda histórica y deja dependencia pendiente
+        self.assertIsNone(apply_electronic_note_to_receivable(nc, actor=self.owner))
+        self.assertFalse(ReceivableAccount.objects.filter(invoice=inv).exists())
+        issue = ReceivableSyncIssue.objects.get(source_key=f"note:{nc.id}")
+        self.assertEqual(issue.status, ReceivableSyncIssue.STATUS_PENDING)
+
+        # 2) Reintentar mientras NO existe la cuenta: NO debe marcar la incidencia como resuelta
+        retry_before = retry_pending_sync_issues(company=self.company, environment="sandbox", actor=self.owner)
+        self.assertEqual(retry_before["resolved"], 0)
+        self.assertEqual(retry_before["pending_dependency"], 1)
+        self.assertEqual(retry_before["details"][0]["result"], SYNC_PENDING_DEPENDENCY)
+        issue.refresh_from_db()
+        self.assertEqual(issue.status, ReceivableSyncIssue.STATUS_PENDING)
+        self.assertEqual(issue.attempts, 2)
+        self.assertFalse(ReceivableAccount.objects.filter(invoice=inv).exists())
+
+        # 3) Recuperar la cuenta: aplica la NC pendiente una sola vez -> saldo $80.000 (NO $100.000)
+        acc = ensure_receivable_for_invoice(inv, actor=self.owner)
+        self.assertIsNotNone(acc)
+        acc.refresh_from_db()
+        self.assertEqual(acc.original_amount, Decimal("100000.00"))
+        self.assertEqual(acc.credit_adjustments_total, Decimal("20000.00"))
+        self.assertEqual(acc.balance_due, Decimal("80000.00"))
+        self.assertEqual(ReceivableAdjustment.objects.filter(account=acc).count(), 1)
+        issue.refresh_from_db()
+        self.assertEqual(issue.status, ReceivableSyncIssue.STATUS_RESOLVED)
+
+        # 4) Reintentos repetidos -> already_applied sin duplicar; saldo sigue $80.000
+        again = sync_electronic_note_to_receivable(nc, actor=self.owner)
+        self.assertEqual(again.status, SYNC_ALREADY_APPLIED)
+        retry_after = retry_pending_sync_issues(company=self.company, environment="sandbox", actor=self.owner)
+        self.assertEqual(retry_after["resolved"], 0)
+        self.assertEqual(ReceivableAdjustment.objects.filter(account=acc).count(), 1)
+        acc.refresh_from_db()
+        self.assertEqual(acc.balance_due, Decimal("80000.00"))
+        # Documento fiscal original intacto
+        self.assertEqual(inv.payments.count(), 1)
+        self.assertEqual(inv.payments.first().value_paid, Decimal("100000.00"))
+
+    def test_reconciliation_pending_dependency_debit_note_and_pos_return_and_inverted_order(self):
+        # Factura a crédito $100.000 sin cuenta inicial
+        inv = self._make_credit_invoice(total="100000.00", fiscal_number="FEV-DEP-ALL")
+        nd = ElectronicNote.objects.create(
+            company=self.company,
+            environment="sandbox",
+            note_type=ElectronicNote.TYPE_DEBIT,
+            source_invoice=inv,
+            source_invoice_number=inv.fiscal_number,
+            source_invoice_cufe=inv.cufe,
+            source_invoice_date=date.today(),
+            correction_code="1",
+            correction_name="Interés mora",
+            customer=self.customer,
+            customer_name=self.customer.company_name,
+            customer_dni=self.customer.dni,
+            total=Decimal("20000.00"),
+            status=ElectronicNote.STATUS_VALIDATED,
+            fiscal_number="ND-DEP-1",
+            validated_at=timezone.now(),
+        )
+        est = PosEstablishment.objects.create(
+            company=self.company, name="Sede Dep", code="EDEP", warehouse=self.wh, default_location=self.loc
+        )
+        reg = PosRegister.objects.create(
+            company=self.company, establishment=est, location=self.loc, name="Caja Dep", terminal_number="009"
+        )
+        shift = PosShift.objects.create(company=self.company, register=reg, cashier=self.owner)
+        sale = PosSale.objects.create(
+            company=self.company,
+            environment="sandbox",
+            establishment=est,
+            register=reg,
+            shift=shift,
+            cashier=self.owner,
+            sales_invoice=inv,
+            total=Decimal("100000.00"),
+            fiscal_status=PosSale.FISCAL_ACCEPTED,
+        )
+        pos_ret = PosReturn.objects.create(
+            company=self.company,
+            environment="sandbox",
+            original_sale=sale,
+            establishment=est,
+            register=reg,
+            shift=shift,
+            cashier=self.owner,
+            electronic_note=None,
+            fiscal_status=PosSale.FISCAL_ACCEPTED,
+            total=Decimal("15000.00"),
+            idempotency_key=uuid.uuid4(),
+            fiscal_validated_at=timezone.now(),
+        )
+
+        # Llegan primero ND y devolución POS -> ambas quedan pending_dependency sin crear cuenta
+        nd_out = sync_electronic_note_to_receivable(nd, actor=self.owner)
+        ret_out = sync_pos_return_to_receivable(pos_ret, actor=self.owner)
+        self.assertEqual(nd_out.status, SYNC_PENDING_DEPENDENCY)
+        self.assertEqual(ret_out.status, SYNC_PENDING_DEPENDENCY)
+        self.assertFalse(ReceivableAccount.objects.filter(invoice=inv).exists())
+
+        # Reintento antes de existir factura pendiente: siguen pendientes
+        r_wait = retry_pending_sync_issues(company=self.company, environment="sandbox", actor=self.owner)
+        self.assertEqual(r_wait["resolved"], 0)
+        self.assertEqual(r_wait["pending_dependency"], 2)
+
+        # Orden invertido: se agrega después la incidencia de la factura y se reintenta todo junto
+        record_receivable_sync_issue(
+            company=self.company,
+            event_type=ReceivableSyncIssue.EVENT_INVOICE_CREATED,
+            source_key=f"invoice:{inv.id}",
+            source_id=str(inv.id),
+            source_number=inv.fiscal_number,
+            error="Fallo temporal inicial",
+        )
+        r_recover = retry_pending_sync_issues(company=self.company, environment="sandbox", actor=self.owner)
+        self.assertEqual(r_recover["failed"], 0)
+        self.assertEqual(r_recover["pending_dependency"], 0)
+        self.assertEqual(r_recover["applied"], 3)
+        self.assertEqual(r_recover["resolved"], 3)
+
+        acc = ReceivableAccount.objects.get(invoice=inv)
+        # 100.000 + ND 20.000 - devolución POS 15.000 = 105.000
+        self.assertEqual(acc.debit_adjustments_total, Decimal("20000.00"))
+        self.assertEqual(acc.credit_adjustments_total, Decimal("15000.00"))
+        self.assertEqual(acc.balance_due, Decimal("105000.00"))
+        self.assertEqual(ReceivableAdjustment.objects.filter(account=acc).count(), 2)
+
+        # Repetir ND y devolución POS -> already_applied sin duplicar
+        self.assertEqual(sync_electronic_note_to_receivable(nd, actor=self.owner).status, SYNC_ALREADY_APPLIED)
+        self.assertEqual(sync_pos_return_to_receivable(pos_ret, actor=self.owner).status, SYNC_ALREADY_APPLIED)
+        self.assertEqual(ReceivableAdjustment.objects.filter(account=acc).count(), 2)
+        acc.refresh_from_db()
+        self.assertEqual(acc.balance_due, Decimal("105000.00"))
+
+    def test_reconciliation_missing_origin_not_applicable_and_company_isolation(self):
+        # 1) Origen inexistente y source_id inválido NO se marcan como resueltos
+        missing_inv_id = str(uuid.uuid4())
+        missing_note_id = str(uuid.uuid4())
+        missing_ret_id = str(uuid.uuid4())
+        record_receivable_sync_issue(
+            company=self.company,
+            event_type=ReceivableSyncIssue.EVENT_INVOICE_CREATED,
+            source_key=f"invoice:{missing_inv_id}",
+            source_id=missing_inv_id,
+            source_number="FEV-GHOST",
+            error="No existe aún",
+        )
+        record_receivable_sync_issue(
+            company=self.company,
+            event_type=ReceivableSyncIssue.EVENT_CREDIT_NOTE,
+            source_key=f"note:{missing_note_id}",
+            source_id=missing_note_id,
+            source_number="NC-GHOST",
+            error="No existe aún",
+        )
+        record_receivable_sync_issue(
+            company=self.company,
+            event_type=ReceivableSyncIssue.EVENT_POS_RETURN,
+            source_key=f"pos_return:{missing_ret_id}",
+            source_id=missing_ret_id,
+            source_number="DEV-GHOST",
+            error="No existe aún",
+        )
+        record_receivable_sync_issue(
+            company=self.company,
+            event_type=ReceivableSyncIssue.EVENT_CREDIT_NOTE,
+            source_key="note:bad-uuid",
+            source_id="no-es-uuid",
+            source_number="NC-BAD",
+            error="ID inválido",
+        )
+        r_missing = retry_pending_sync_issues(company=self.company, environment="sandbox", actor=self.owner)
+        self.assertEqual(r_missing["resolved"], 0)
+        self.assertEqual(r_missing["pending_dependency"], 4)
+        self.assertEqual(
+            ReceivableSyncIssue.objects.filter(company=self.company, status=ReceivableSyncIssue.STATUS_PENDING).count(),
+            4,
+        )
+
+        # 2) Nota crédito sobre factura 100% contado -> not_applicable (y resuelve si estaba pendiente)
+        cash_inv = self._make_credit_invoice(total="50000.00", payment_terms=SalesInvoice.PAYMENT_CASH, fiscal_number="FEV-CASH-NA")
+        self.assertEqual(sync_receivable_for_invoice(cash_inv).status, SYNC_NOT_APPLICABLE)
+        nc_cash = ElectronicNote.objects.create(
+            company=self.company,
+            environment="sandbox",
+            note_type=ElectronicNote.TYPE_CREDIT,
+            source_invoice=cash_inv,
+            source_invoice_number=cash_inv.fiscal_number,
+            source_invoice_cufe=cash_inv.cufe,
+            source_invoice_date=date.today(),
+            correction_code="1",
+            correction_name="Devolución contado",
+            customer=self.customer,
+            customer_name=self.customer.company_name,
+            customer_dni=self.customer.dni,
+            total=Decimal("10000.00"),
+            status=ElectronicNote.STATUS_VALIDATED,
+            fiscal_number="NC-CASH-1",
+        )
+        self.assertEqual(sync_electronic_note_to_receivable(nc_cash).status, SYNC_NOT_APPLICABLE)
+        self.assertFalse(ReceivableSyncIssue.objects.filter(source_key=f"note:{nc_cash.id}").exists())
+
+        # 3) Aislamiento entre empresas: NC de other_company apuntando a factura de self.company NO altera saldo ajeno
+        own_inv = self._make_credit_invoice(total="100000.00", fiscal_number="FEV-ISO-OWN")
+        own_acc = ensure_receivable_for_invoice(own_inv)
+        cross_nc = ElectronicNote.objects.create(
+            company=self.other_company,
+            environment="sandbox",
+            note_type=ElectronicNote.TYPE_CREDIT,
+            source_invoice=own_inv,
+            source_invoice_number=own_inv.fiscal_number,
+            source_invoice_cufe=own_inv.cufe,
+            source_invoice_date=date.today(),
+            correction_code="1",
+            correction_name="Cruce empresa",
+            customer_name="Otro",
+            customer_dni="999",
+            total=Decimal("50000.00"),
+            status=ElectronicNote.STATUS_VALIDATED,
+            fiscal_number="NC-CROSS-1",
+        )
+        cross_out = sync_electronic_note_to_receivable(cross_nc)
+        self.assertEqual(cross_out.status, SYNC_PENDING_DEPENDENCY)
+        own_acc.refresh_from_db()
+        self.assertEqual(own_acc.balance_due, Decimal("100000.00"))
+        self.assertEqual(ReceivableAdjustment.objects.filter(account=own_acc).count(), 0)
+        self.assertEqual(
+            ReceivableSyncIssue.objects.get(source_key=f"note:{cross_nc.id}").status,
+            ReceivableSyncIssue.STATUS_PENDING,
+        )
 

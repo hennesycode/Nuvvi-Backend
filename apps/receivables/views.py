@@ -327,7 +327,17 @@ class ReceivablePaymentCreateView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         vd = ser.validated_data
-        idem = request.headers.get("Idempotency-Key") or vd.get("idempotency_key")
+        header_idem = str(request.headers.get("Idempotency-Key") or "").strip()
+        body_idem = str(vd.get("idempotency_key") or "").strip()
+        if header_idem and body_idem and header_idem != body_idem:
+            return Response(
+                {
+                    "detail": "La clave de idempotencia del encabezado y del cuerpo no coinciden.",
+                    "code": "idempotency_key_mismatch",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        idem = header_idem or body_idem
         try:
             payment, account, created = register_payment(
                 company=company,
@@ -337,7 +347,7 @@ class ReceivablePaymentCreateView(APIView):
                 means_payment_id=vd.get("means_payment_id", 10),
                 reference=vd.get("reference", ""),
                 notes=vd.get("notes", ""),
-                idempotency_key=str(idem) if idem else None,
+                idempotency_key=idem,
                 actor=request.user,
             )
         except ReceivableError as exc:

@@ -3,9 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
+import uuid
 
 from django.db import IntegrityError, transaction
 from django.db.models import Sum
@@ -28,6 +30,29 @@ logger = logging.getLogger(__name__)
 
 Q2 = Decimal("0.01")
 ZERO = Decimal("0.00")
+
+SYNC_APPLIED = "applied"
+SYNC_ALREADY_APPLIED = "already_applied"
+SYNC_NOT_APPLICABLE = "not_applicable"
+SYNC_PENDING_DEPENDENCY = "pending_dependency"
+
+
+@dataclass(frozen=True)
+class ReceivableSyncOutcome:
+    """Resultado explícito de sincronización hacia cartera (sin usar None ambiguo)."""
+
+    status: str
+    reason: str = ""
+    account: ReceivableAccount | None = None
+    adjustment: ReceivableAdjustment | None = None
+    applied_pending: tuple[dict[str, Any], ...] = ()
+
+
+def _safe_uuid(value: Any) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(str(value or "").strip())
+    except (ValueError, TypeError, AttributeError):
+        return None
 
 
 class ReceivableError(Exception):
@@ -275,10 +300,14 @@ def record_receivable_sync_issue(
     source_id: str,
     source_number: str = "",
     error: Exception | str,
+    log_exception: bool = True,
 ) -> ReceivableSyncIssue:
-    """Registra y deja recuperable cualquier fallo de sincronización hacia cartera."""
+    """Registra y deja recuperable cualquier fallo o dependencia pendiente de cartera."""
     err_msg = str(error)[:2000]
-    logger.exception("Fallo sincronizando cartera event=%s source_key=%s: %s", event_type, source_key, err_msg)
+    if log_exception:
+        logger.exception("Fallo sincronizando cartera event=%s source_key=%s: %s", event_type, source_key, err_msg)
+    else:
+        logger.warning("Dependencia pendiente en cartera event=%s source_key=%s: %s", event_type, source_key, err_msg)
     existing = ReceivableSyncIssue.objects.filter(source_key=source_key).first()
     if existing:
         existing.attempts += 1
@@ -306,18 +335,82 @@ def resolve_receivable_sync_issue(source_key: str) -> None:
     ).update(status=ReceivableSyncIssue.STATUS_RESOLVED, resolved_at=timezone.now(), updated_at=timezone.now())
 
 
-def ensure_receivable_for_invoice(invoice: SalesInvoice, *, actor=None) -> ReceivableAccount | None:
-    """Crea de forma idempotente la cuenta por cobrar al validar una factura a crédito o mixta.
+def _apply_pending_adjustments_for_account(account: ReceivableAccount, *, actor=None) -> tuple[dict[str, Any], ...]:
+    """Aplica una sola vez los ajustes pendientes en ReceivableSyncIssue que ahora tienen cuenta."""
+    from apps.pos.models import PosReturn
 
-    Usa exclusivamente el saldo a crédito real según SalesInvoicePayment (solo lectura) sin descontar
-    el pago inicial de contado dos veces.
+    pending_issues = list(
+        ReceivableSyncIssue.objects.filter(
+            company=account.company,
+            environment=account.environment,
+            status=ReceivableSyncIssue.STATUS_PENDING,
+            event_type__in=[
+                ReceivableSyncIssue.EVENT_CREDIT_NOTE,
+                ReceivableSyncIssue.EVENT_DEBIT_NOTE,
+                ReceivableSyncIssue.EVENT_POS_RETURN,
+            ],
+        ).order_by("created_at")
+    )
+    if not pending_issues:
+        return ()
+
+    resolved_children: list[dict[str, Any]] = []
+    for issue in pending_issues:
+        source_uuid = _safe_uuid(issue.source_id)
+        if not source_uuid:
+            continue
+        outcome: ReceivableSyncOutcome | None = None
+        if issue.event_type in {ReceivableSyncIssue.EVENT_CREDIT_NOTE, ReceivableSyncIssue.EVENT_DEBIT_NOTE}:
+            if not account.invoice_id:
+                continue
+            note = ElectronicNote.objects.filter(
+                id=source_uuid,
+                company=account.company,
+                environment=account.environment,
+                source_invoice_id=account.invoice_id,
+            ).first()
+            if not note:
+                continue
+            outcome = sync_electronic_note_to_receivable(note, actor=actor, record_pending=False)
+        elif issue.event_type == ReceivableSyncIssue.EVENT_POS_RETURN:
+            ret = PosReturn.objects.select_related("original_sale").filter(
+                id=source_uuid,
+                company=account.company,
+                environment=account.environment,
+            ).first()
+            if not ret or not ret.original_sale_id:
+                continue
+            matches_invoice = bool(account.invoice_id and ret.original_sale.sales_invoice_id == account.invoice_id)
+            matches_pos = bool(account.pos_sale_id and ret.original_sale_id == account.pos_sale_id)
+            if not (matches_invoice or matches_pos):
+                continue
+            outcome = sync_pos_return_to_receivable(ret, actor=actor, record_pending=False)
+
+        if outcome and outcome.status in {SYNC_APPLIED, SYNC_ALREADY_APPLIED, SYNC_NOT_APPLICABLE}:
+            resolve_receivable_sync_issue(issue.source_key)
+            resolved_children.append(
+                {
+                    "source_key": issue.source_key,
+                    "result": outcome.status,
+                    "reason": outcome.reason,
+                }
+            )
+    return tuple(resolved_children)
+
+
+def sync_receivable_for_invoice(invoice: SalesInvoice, *, actor=None) -> ReceivableSyncOutcome:
+    """Crea o recupera idempotentemente la cuenta por cobrar y aplica sus ajustes pendientes.
+
+    Retorna siempre un resultado explícito (applied, already_applied, not_applicable o pending_dependency).
     """
+    if invoice.status == SalesInvoice.STATUS_REJECTED:
+        return ReceivableSyncOutcome(SYNC_NOT_APPLICABLE, "La factura fue rechazada.")
     if invoice.status != SalesInvoice.STATUS_VALIDATED:
-        return None
+        return ReceivableSyncOutcome(SYNC_PENDING_DEPENDENCY, "La factura origen aún no está validada.")
 
     breakdown = compute_invoice_credit_breakdown(invoice)
     if not breakdown["is_credit"] or breakdown["credit_amount"] <= ZERO:
-        return None
+        return ReceivableSyncOutcome(SYNC_NOT_APPLICABLE, "La factura no es a crédito ni genera cartera.")
 
     idem_key = f"invoice:{invoice.id}"
     with transaction.atomic():
@@ -326,7 +419,15 @@ def ensure_receivable_for_invoice(invoice: SalesInvoice, *, actor=None) -> Recei
         existing = ReceivableAccount.objects.select_for_update().filter(idempotency_key=idem_key).first()
         if existing:
             resolve_receivable_sync_issue(idem_key)
-            return existing
+            applied_pending = _apply_pending_adjustments_for_account(existing, actor=actor)
+            if applied_pending:
+                existing.refresh_from_db()
+            return ReceivableSyncOutcome(
+                SYNC_ALREADY_APPLIED,
+                "La cuenta por cobrar ya existe.",
+                account=existing,
+                applied_pending=applied_pending,
+            )
 
         issue_dt = (invoice.issued_at or invoice.validated_at or timezone.now()).date()
         if breakdown["credit_due_date"]:
@@ -337,28 +438,38 @@ def ensure_receivable_for_invoice(invoice: SalesInvoice, *, actor=None) -> Recei
 
         credit_principal = breakdown["credit_amount"]
         try:
-            account = ReceivableAccount.objects.create(
-                company=invoice.company,
-                environment=invoice.environment,
-                location_id=invoice.location_id,
-                customer_id=invoice.customer_id,
-                customer_name=invoice.customer_name,
-                customer_dni=invoice.customer_dni,
-                invoice=invoice,
-                source_number=invoice.fiscal_number or invoice.display_number,
-                currency=invoice.currency or "COP",
-                issue_date=issue_dt,
-                due_date=due_dt,
-                original_invoice_total=breakdown["original_invoice_total"],
-                initial_cash_paid=breakdown["initial_cash_paid"],
-                original_amount=credit_principal,
-                balance_due=credit_principal,
-                status=ReceivableAccount.STATUS_OVERDUE if due_dt < timezone.localdate() else ReceivableAccount.STATUS_PENDING,
-                idempotency_key=idem_key,
-            )
+            with transaction.atomic():
+                account = ReceivableAccount.objects.create(
+                    company=invoice.company,
+                    environment=invoice.environment,
+                    location_id=invoice.location_id,
+                    customer_id=invoice.customer_id,
+                    customer_name=invoice.customer_name,
+                    customer_dni=invoice.customer_dni,
+                    invoice=invoice,
+                    source_number=invoice.fiscal_number or invoice.display_number,
+                    currency=invoice.currency or "COP",
+                    issue_date=issue_dt,
+                    due_date=due_dt,
+                    original_invoice_total=breakdown["original_invoice_total"],
+                    initial_cash_paid=breakdown["initial_cash_paid"],
+                    original_amount=credit_principal,
+                    balance_due=credit_principal,
+                    status=ReceivableAccount.STATUS_OVERDUE if due_dt < timezone.localdate() else ReceivableAccount.STATUS_PENDING,
+                    idempotency_key=idem_key,
+                )
         except IntegrityError:
             resolve_receivable_sync_issue(idem_key)
-            return ReceivableAccount.objects.get(idempotency_key=idem_key)
+            existing = ReceivableAccount.objects.select_for_update().get(idempotency_key=idem_key)
+            applied_pending = _apply_pending_adjustments_for_account(existing, actor=actor)
+            if applied_pending:
+                existing.refresh_from_db()
+            return ReceivableSyncOutcome(
+                SYNC_ALREADY_APPLIED,
+                "La cuenta por cobrar ya fue creada concurrentemente.",
+                account=existing,
+                applied_pending=applied_pending,
+            )
 
         resolve_receivable_sync_issue(idem_key)
         _audit(
@@ -376,107 +487,338 @@ def ensure_receivable_for_invoice(invoice: SalesInvoice, *, actor=None) -> Recei
                 "due_date": due_dt.isoformat(),
             },
         )
-        return account
+        applied_pending = _apply_pending_adjustments_for_account(account, actor=actor)
+        if applied_pending:
+            account.refresh_from_db()
+        return ReceivableSyncOutcome(
+            SYNC_APPLIED,
+            "Cuenta por cobrar creada.",
+            account=account,
+            applied_pending=applied_pending,
+        )
 
 
-def apply_electronic_note_to_receivable(note: ElectronicNote, *, actor=None) -> ReceivableAdjustment | None:
-    """Aplica NC o ND validada sobre la cuenta por cobrar de la factura origen sin duplicar."""
-    if note.status != ElectronicNote.STATUS_VALIDATED or not note.source_invoice_id:
-        return None
+def ensure_receivable_for_invoice(invoice: SalesInvoice, *, actor=None) -> ReceivableAccount | None:
+    """Crea de forma idempotente la cuenta por cobrar al validar una factura a crédito o mixta."""
+    return sync_receivable_for_invoice(invoice, actor=actor).account
+
+
+def sync_electronic_note_to_receivable(
+    note: ElectronicNote, *, actor=None, record_pending: bool = True
+) -> ReceivableSyncOutcome:
+    """Aplica NC o ND validada con resultado explícito y registro de dependencia pendiente."""
+    if note.status == ElectronicNote.STATUS_REJECTED:
+        return ReceivableSyncOutcome(SYNC_NOT_APPLICABLE, "La nota electrónica fue rechazada.")
+    if note.status != ElectronicNote.STATUS_VALIDATED:
+        return ReceivableSyncOutcome(SYNC_NOT_APPLICABLE, "La nota electrónica aún no está validada.")
+    if not note.source_invoice_id:
+        return ReceivableSyncOutcome(SYNC_NOT_APPLICABLE, "La nota electrónica no tiene factura origen.")
+
     source_key = f"note:{note.id}"
     adj_type = (
         ReceivableAdjustment.TYPE_CREDIT_NOTE
         if note.note_type == ElectronicNote.TYPE_CREDIT
         else ReceivableAdjustment.TYPE_DEBIT_NOTE
     )
+    ev_type = (
+        ReceivableSyncIssue.EVENT_CREDIT_NOTE
+        if note.note_type == ElectronicNote.TYPE_CREDIT
+        else ReceivableSyncIssue.EVENT_DEBIT_NOTE
+    )
+
     with transaction.atomic():
-        account = ReceivableAccount.objects.select_for_update().filter(invoice_id=note.source_invoice_id).first()
+        account = (
+            ReceivableAccount.objects.select_for_update()
+            .filter(invoice_id=note.source_invoice_id, company=note.company, environment=note.environment)
+            .first()
+        )
         if not account:
-            return None
-        existing = ReceivableAdjustment.objects.filter(source_key=source_key).first()
-        if existing:
-            return existing
-        eff_date = (note.validated_at or timezone.now()).date()
-        amount = q2(note.total)
-        adj = ReceivableAdjustment.objects.create(
-            account=account,
-            adjustment_type=adj_type,
+            source_invoice = SalesInvoice.objects.filter(
+                id=note.source_invoice_id, company=note.company, environment=note.environment
+            ).first()
+            if not source_invoice:
+                outcome = ReceivableSyncOutcome(
+                    SYNC_PENDING_DEPENDENCY,
+                    "La factura origen no existe en esta empresa y ambiente.",
+                )
+            elif source_invoice.status == SalesInvoice.STATUS_REJECTED:
+                outcome = ReceivableSyncOutcome(
+                    SYNC_NOT_APPLICABLE,
+                    "La factura origen fue rechazada y no genera cartera.",
+                )
+            elif source_invoice.status != SalesInvoice.STATUS_VALIDATED:
+                outcome = ReceivableSyncOutcome(
+                    SYNC_PENDING_DEPENDENCY,
+                    "La factura origen aún no está validada.",
+                )
+            else:
+                breakdown = compute_invoice_credit_breakdown(source_invoice)
+                if not breakdown["is_credit"] or breakdown["credit_amount"] <= ZERO:
+                    outcome = ReceivableSyncOutcome(
+                        SYNC_NOT_APPLICABLE,
+                        "La factura origen es de contado y no genera cartera.",
+                    )
+                else:
+                    outcome = ReceivableSyncOutcome(
+                        SYNC_PENDING_DEPENDENCY,
+                        "La cuenta por cobrar de la factura origen aún no existe.",
+                    )
+        else:
+            existing = ReceivableAdjustment.objects.filter(source_key=source_key).first()
+            if existing:
+                resolve_receivable_sync_issue(source_key)
+                outcome = ReceivableSyncOutcome(
+                    SYNC_ALREADY_APPLIED,
+                    "La nota ya fue aplicada anteriormente.",
+                    account=account,
+                    adjustment=existing,
+                )
+            else:
+                eff_date = (note.validated_at or timezone.now()).date()
+                amount = q2(note.total)
+                try:
+                    with transaction.atomic():
+                        adj = ReceivableAdjustment.objects.create(
+                            account=account,
+                            adjustment_type=adj_type,
+                            source_key=source_key,
+                            source_number=note.fiscal_number or note.display_number,
+                            amount=amount,
+                            effective_date=eff_date,
+                            description=(note.correction_name or note.notes or adj_type)[:255],
+                        )
+                except IntegrityError:
+                    existing = ReceivableAdjustment.objects.get(source_key=source_key)
+                    resolve_receivable_sync_issue(source_key)
+                    outcome = ReceivableSyncOutcome(
+                        SYNC_ALREADY_APPLIED,
+                        "La nota ya fue aplicada concurrentemente.",
+                        account=account,
+                        adjustment=existing,
+                    )
+                else:
+                    recompute_account_balances(account)
+                    resolve_receivable_sync_issue(source_key)
+                    _audit(
+                        account.company,
+                        actor,
+                        f"receivable_{adj_type}_applied",
+                        "ReceivableAdjustment",
+                        str(adj.id),
+                        f"{adj.get_adjustment_type_display()} {adj.source_number} aplicada a {account.source_number}",
+                        {
+                            "account_id": str(account.id),
+                            "amount": str(amount),
+                            "balance_due": str(account.balance_due),
+                            "credit_balance": str(account.credit_balance),
+                        },
+                    )
+                    outcome = ReceivableSyncOutcome(
+                        SYNC_APPLIED,
+                        "Nota aplicada a cartera.",
+                        account=account,
+                        adjustment=adj,
+                    )
+
+    if outcome.status == SYNC_PENDING_DEPENDENCY and record_pending:
+        record_receivable_sync_issue(
+            company=note.company,
+            event_type=ev_type,
             source_key=source_key,
+            source_id=str(note.id),
             source_number=note.fiscal_number or note.display_number,
-            amount=amount,
-            effective_date=eff_date,
-            description=(note.correction_name or note.notes or adj_type)[:255],
+            error=outcome.reason,
+            log_exception=False,
         )
-        recompute_account_balances(account)
-        _audit(
-            account.company,
-            actor,
-            f"receivable_{adj_type}_applied",
-            "ReceivableAdjustment",
-            str(adj.id),
-            f"{adj.get_adjustment_type_display()} {adj.source_number} aplicada a {account.source_number}",
-            {
-                "account_id": str(account.id),
-                "amount": str(amount),
-                "balance_due": str(account.balance_due),
-                "credit_balance": str(account.credit_balance),
-            },
+    elif outcome.status == SYNC_NOT_APPLICABLE:
+        resolve_receivable_sync_issue(source_key)
+
+    return outcome
+
+
+def apply_electronic_note_to_receivable(note: ElectronicNote, *, actor=None) -> ReceivableAdjustment | None:
+    """Aplica NC o ND validada sobre la cuenta por cobrar de la factura origen sin duplicar."""
+    return sync_electronic_note_to_receivable(note, actor=actor, record_pending=True).adjustment
+
+
+def sync_pos_return_to_receivable(
+    pos_return, *, actor=None, record_pending: bool = True
+) -> ReceivableSyncOutcome:
+    """Aplica devolución POS validada con resultado explícito y registro de dependencia pendiente."""
+    from apps.pos.models import PosSale
+
+    source_key = f"pos_return:{pos_return.id}"
+    if pos_return.fiscal_status != PosSale.FISCAL_ACCEPTED:
+        outcome = ReceivableSyncOutcome(
+            SYNC_NOT_APPLICABLE,
+            "La devolución POS aún no tiene aceptación fiscal.",
         )
-        return adj
+        if outcome.status == SYNC_NOT_APPLICABLE:
+            resolve_receivable_sync_issue(source_key)
+        return outcome
+    # Evitar doble contabilización: si está ligada a ElectronicNote ya fue aplicada por apply_electronic_note_to_receivable.
+    if pos_return.electronic_note_id:
+        resolve_receivable_sync_issue(source_key)
+        return ReceivableSyncOutcome(
+            SYNC_NOT_APPLICABLE,
+            "La devolución POS está asociada a una nota electrónica.",
+        )
+    if not pos_return.original_sale_id:
+        resolve_receivable_sync_issue(source_key)
+        return ReceivableSyncOutcome(
+            SYNC_NOT_APPLICABLE,
+            "La devolución POS no tiene venta origen asociada.",
+        )
+
+    with transaction.atomic():
+        orig_sale = PosSale.objects.filter(
+            id=pos_return.original_sale_id,
+            company=pos_return.company,
+            environment=pos_return.environment,
+        ).first()
+        if not orig_sale:
+            outcome = ReceivableSyncOutcome(
+                SYNC_PENDING_DEPENDENCY,
+                "La venta POS origen no existe en esta empresa y ambiente.",
+            )
+        else:
+            account = None
+            if orig_sale.sales_invoice_id:
+                account = (
+                    ReceivableAccount.objects.select_for_update()
+                    .filter(
+                        invoice_id=orig_sale.sales_invoice_id,
+                        company=pos_return.company,
+                        environment=pos_return.environment,
+                    )
+                    .first()
+                )
+            if not account:
+                account = (
+                    ReceivableAccount.objects.select_for_update()
+                    .filter(
+                        pos_sale_id=orig_sale.id,
+                        company=pos_return.company,
+                        environment=pos_return.environment,
+                    )
+                    .first()
+                )
+
+            if not account:
+                if orig_sale.sales_invoice_id:
+                    source_invoice = SalesInvoice.objects.filter(
+                        id=orig_sale.sales_invoice_id,
+                        company=pos_return.company,
+                        environment=pos_return.environment,
+                    ).first()
+                    if not source_invoice:
+                        outcome = ReceivableSyncOutcome(
+                            SYNC_PENDING_DEPENDENCY,
+                            "La factura origen de la venta POS no existe en esta empresa y ambiente.",
+                        )
+                    elif source_invoice.status == SalesInvoice.STATUS_REJECTED:
+                        outcome = ReceivableSyncOutcome(
+                            SYNC_NOT_APPLICABLE,
+                            "La factura origen de la venta POS fue rechazada.",
+                        )
+                    elif source_invoice.status != SalesInvoice.STATUS_VALIDATED:
+                        outcome = ReceivableSyncOutcome(
+                            SYNC_PENDING_DEPENDENCY,
+                            "La factura origen de la venta POS aún no está validada.",
+                        )
+                    else:
+                        breakdown = compute_invoice_credit_breakdown(source_invoice)
+                        if not breakdown["is_credit"] or breakdown["credit_amount"] <= ZERO:
+                            outcome = ReceivableSyncOutcome(
+                                SYNC_NOT_APPLICABLE,
+                                "La factura origen de la venta POS es de contado y no genera cartera.",
+                            )
+                        else:
+                            outcome = ReceivableSyncOutcome(
+                                SYNC_PENDING_DEPENDENCY,
+                                "La cuenta por cobrar de la factura origen aún no existe.",
+                            )
+                else:
+                    outcome = ReceivableSyncOutcome(
+                        SYNC_NOT_APPLICABLE,
+                        "La venta POS origen no tiene factura a crédito ni cuenta por cobrar.",
+                    )
+            else:
+                existing = ReceivableAdjustment.objects.filter(source_key=source_key).first()
+                if existing:
+                    resolve_receivable_sync_issue(source_key)
+                    outcome = ReceivableSyncOutcome(
+                        SYNC_ALREADY_APPLIED,
+                        "La devolución POS ya fue aplicada anteriormente.",
+                        account=account,
+                        adjustment=existing,
+                    )
+                else:
+                    eff_date = (pos_return.fiscal_validated_at or timezone.now()).date()
+                    amount = q2(pos_return.total)
+                    try:
+                        with transaction.atomic():
+                            adj = ReceivableAdjustment.objects.create(
+                                account=account,
+                                adjustment_type=ReceivableAdjustment.TYPE_POS_RETURN,
+                                source_key=source_key,
+                                source_number=pos_return.fiscal_number or pos_return.return_number,
+                                amount=amount,
+                                effective_date=eff_date,
+                                description=(pos_return.reason_label or "Devolución POS")[:255],
+                            )
+                    except IntegrityError:
+                        existing = ReceivableAdjustment.objects.get(source_key=source_key)
+                        resolve_receivable_sync_issue(source_key)
+                        outcome = ReceivableSyncOutcome(
+                            SYNC_ALREADY_APPLIED,
+                            "La devolución POS ya fue aplicada concurrentemente.",
+                            account=account,
+                            adjustment=existing,
+                        )
+                    else:
+                        recompute_account_balances(account)
+                        resolve_receivable_sync_issue(source_key)
+                        _audit(
+                            account.company,
+                            actor,
+                            "receivable_pos_return_applied",
+                            "ReceivableAdjustment",
+                            str(adj.id),
+                            f"Devolución POS {adj.source_number} aplicada a {account.source_number}",
+                            {
+                                "account_id": str(account.id),
+                                "amount": str(amount),
+                                "balance_due": str(account.balance_due),
+                                "credit_balance": str(account.credit_balance),
+                            },
+                        )
+                        outcome = ReceivableSyncOutcome(
+                            SYNC_APPLIED,
+                            "Devolución POS aplicada a cartera.",
+                            account=account,
+                            adjustment=adj,
+                        )
+
+    if outcome.status == SYNC_PENDING_DEPENDENCY and record_pending:
+        record_receivable_sync_issue(
+            company=pos_return.company,
+            event_type=ReceivableSyncIssue.EVENT_POS_RETURN,
+            source_key=source_key,
+            source_id=str(pos_return.id),
+            source_number=pos_return.fiscal_number or pos_return.return_number,
+            error=outcome.reason,
+            log_exception=False,
+        )
+    elif outcome.status == SYNC_NOT_APPLICABLE:
+        resolve_receivable_sync_issue(source_key)
+
+    return outcome
 
 
 def apply_pos_return_to_receivable(pos_return, *, actor=None) -> ReceivableAdjustment | None:
     """Aplica devolución POS validada sobre la cuenta por cobrar (omite si ya tiene ElectronicNote)."""
-    from apps.pos.models import PosSale
-
-    if pos_return.fiscal_status != PosSale.FISCAL_ACCEPTED:
-        return None
-    # Evitar doble contabilización: si está ligada a ElectronicNote ya fue aplicada por apply_electronic_note_to_receivable.
-    if pos_return.electronic_note_id:
-        return None
-
-    orig_sale = pos_return.original_sale
-    if not orig_sale:
-        return None
-    source_key = f"pos_return:{pos_return.id}"
-    with transaction.atomic():
-        account = None
-        if orig_sale.sales_invoice_id:
-            account = ReceivableAccount.objects.select_for_update().filter(invoice_id=orig_sale.sales_invoice_id).first()
-        if not account:
-            account = ReceivableAccount.objects.select_for_update().filter(pos_sale_id=orig_sale.id).first()
-        if not account:
-            return None
-        existing = ReceivableAdjustment.objects.filter(source_key=source_key).first()
-        if existing:
-            return existing
-        eff_date = (pos_return.fiscal_validated_at or timezone.now()).date()
-        amount = q2(pos_return.total)
-        adj = ReceivableAdjustment.objects.create(
-            account=account,
-            adjustment_type=ReceivableAdjustment.TYPE_POS_RETURN,
-            source_key=source_key,
-            source_number=pos_return.fiscal_number or pos_return.return_number,
-            amount=amount,
-            effective_date=eff_date,
-            description=(pos_return.reason_label or "Devolución POS")[:255],
-        )
-        recompute_account_balances(account)
-        _audit(
-            account.company,
-            actor,
-            "receivable_pos_return_applied",
-            "ReceivableAdjustment",
-            str(adj.id),
-            f"Devolución POS {adj.source_number} aplicada a {account.source_number}",
-            {
-                "account_id": str(account.id),
-                "amount": str(amount),
-                "balance_due": str(account.balance_due),
-                "credit_balance": str(account.credit_balance),
-            },
-        )
-        return adj
+    return sync_pos_return_to_receivable(pos_return, actor=actor, record_pending=True).adjustment
 
 
 def register_payment(
@@ -519,7 +861,13 @@ def register_payment(
     clean_ref = str(reference or "").strip()[:120]
     clean_notes = str(notes or "").strip()
     raw_idem = str(idempotency_key or "").strip()
-    hashed_idem = compute_idempotency_key_hash(company.id, company.environment, raw_idem) if raw_idem else None
+    if not raw_idem:
+        raise ReceivableError(
+            "Se requiere una clave de idempotencia para registrar el pago.",
+            code="idempotency_key_required",
+            status_code=400,
+        )
+    hashed_idem = compute_idempotency_key_hash(company.id, company.environment, raw_idem)
     fingerprint = compute_payment_fingerprint(
         account_id=account_id,
         amount=amount,
@@ -716,34 +1064,125 @@ def sync_account_statuses_for_company(company: Company) -> None:
 
 
 def retry_pending_sync_issues(*, company: Company | None = None, environment: str = "sandbox", actor=None) -> dict[str, Any]:
-    """Reintenta de forma idempotente todos los fallos pendientes de sincronización de cartera."""
+    """Reintenta de forma idempotente los fallos pendientes respetando dependencias y orden de eventos."""
     from apps.pos.models import PosReturn
+
+    priority = {
+        ReceivableSyncIssue.EVENT_INVOICE_CREATED: 0,
+        ReceivableSyncIssue.EVENT_CREDIT_NOTE: 1,
+        ReceivableSyncIssue.EVENT_DEBIT_NOTE: 1,
+        ReceivableSyncIssue.EVENT_POS_RETURN: 2,
+    }
 
     qs = ReceivableSyncIssue.objects.filter(status=ReceivableSyncIssue.STATUS_PENDING, environment=environment)
     if company is not None:
         qs = qs.filter(company=company)
+    ordered_ids = [
+        row.id
+        for row in sorted(
+            qs.only("id", "event_type", "created_at"),
+            key=lambda r: (priority.get(r.event_type, 9), r.created_at),
+        )
+    ]
+
+    counts = {
+        SYNC_APPLIED: 0,
+        SYNC_ALREADY_APPLIED: 0,
+        SYNC_NOT_APPLICABLE: 0,
+        SYNC_PENDING_DEPENDENCY: 0,
+    }
     resolved = 0
     failed = 0
     details: list[dict[str, Any]] = []
-    for issue in qs.select_related("company"):
-        try:
-            if issue.event_type == ReceivableSyncIssue.EVENT_INVOICE_CREATED:
-                inv = SalesInvoice.objects.filter(id=issue.source_id, company=issue.company).first()
-                if inv:
-                    ensure_receivable_for_invoice(inv, actor=actor)
-                resolve_receivable_sync_issue(issue.source_key)
-            elif issue.event_type in {ReceivableSyncIssue.EVENT_CREDIT_NOTE, ReceivableSyncIssue.EVENT_DEBIT_NOTE}:
-                note = ElectronicNote.objects.filter(id=issue.source_id, company=issue.company).first()
-                if note:
-                    apply_electronic_note_to_receivable(note, actor=actor)
-                resolve_receivable_sync_issue(issue.source_key)
-            elif issue.event_type == ReceivableSyncIssue.EVENT_POS_RETURN:
-                ret = PosReturn.objects.filter(id=issue.source_id, company=issue.company).first()
-                if ret:
-                    apply_pos_return_to_receivable(ret, actor=actor)
-                resolve_receivable_sync_issue(issue.source_key)
+
+    def _record_outcome(source_key: str, status_val: str, reason: str) -> None:
+        nonlocal resolved
+        if status_val in counts:
+            counts[status_val] += 1
+        if status_val in {SYNC_APPLIED, SYNC_ALREADY_APPLIED, SYNC_NOT_APPLICABLE}:
             resolved += 1
-            details.append({"source_key": issue.source_key, "result": "resolved"})
+        details.append({"source_key": source_key, "result": status_val, "reason": reason})
+
+    for issue_id in ordered_ids:
+        issue = (
+            ReceivableSyncIssue.objects.select_related("company")
+            .filter(id=issue_id, status=ReceivableSyncIssue.STATUS_PENDING)
+            .first()
+        )
+        if not issue:
+            continue
+        try:
+            source_uuid = _safe_uuid(issue.source_id)
+            if not source_uuid:
+                reason = "El identificador del documento origen no es válido."
+                record_receivable_sync_issue(
+                    company=issue.company,
+                    event_type=issue.event_type,
+                    source_key=issue.source_key,
+                    source_id=issue.source_id,
+                    source_number=issue.source_number,
+                    error=reason,
+                    log_exception=False,
+                )
+                _record_outcome(issue.source_key, SYNC_PENDING_DEPENDENCY, reason)
+                continue
+
+            outcome: ReceivableSyncOutcome | None = None
+            if issue.event_type == ReceivableSyncIssue.EVENT_INVOICE_CREATED:
+                inv = SalesInvoice.objects.filter(
+                    id=source_uuid, company=issue.company, environment=issue.environment
+                ).first()
+                if not inv:
+                    outcome = ReceivableSyncOutcome(
+                        SYNC_PENDING_DEPENDENCY,
+                        "La factura origen no existe en esta empresa y ambiente.",
+                    )
+                else:
+                    outcome = sync_receivable_for_invoice(inv, actor=actor)
+            elif issue.event_type in {ReceivableSyncIssue.EVENT_CREDIT_NOTE, ReceivableSyncIssue.EVENT_DEBIT_NOTE}:
+                note = ElectronicNote.objects.filter(
+                    id=source_uuid, company=issue.company, environment=issue.environment
+                ).first()
+                if not note:
+                    outcome = ReceivableSyncOutcome(
+                        SYNC_PENDING_DEPENDENCY,
+                        "La nota electrónica origen no existe en esta empresa y ambiente.",
+                    )
+                else:
+                    outcome = sync_electronic_note_to_receivable(note, actor=actor, record_pending=False)
+            elif issue.event_type == ReceivableSyncIssue.EVENT_POS_RETURN:
+                ret = PosReturn.objects.filter(
+                    id=source_uuid, company=issue.company, environment=issue.environment
+                ).first()
+                if not ret:
+                    outcome = ReceivableSyncOutcome(
+                        SYNC_PENDING_DEPENDENCY,
+                        "La devolución POS origen no existe en esta empresa y ambiente.",
+                    )
+                else:
+                    outcome = sync_pos_return_to_receivable(ret, actor=actor, record_pending=False)
+            else:
+                outcome = ReceivableSyncOutcome(
+                    SYNC_PENDING_DEPENDENCY,
+                    f"Tipo de evento de sincronización no reconocido: {issue.event_type}.",
+                )
+
+            if outcome.status == SYNC_PENDING_DEPENDENCY:
+                record_receivable_sync_issue(
+                    company=issue.company,
+                    event_type=issue.event_type,
+                    source_key=issue.source_key,
+                    source_id=issue.source_id,
+                    source_number=issue.source_number,
+                    error=outcome.reason,
+                    log_exception=False,
+                )
+            else:
+                resolve_receivable_sync_issue(issue.source_key)
+
+            _record_outcome(issue.source_key, outcome.status, outcome.reason)
+            for child in outcome.applied_pending:
+                _record_outcome(child["source_key"], child["result"], child["reason"])
         except Exception as exc:
             record_receivable_sync_issue(
                 company=issue.company,
@@ -755,4 +1194,13 @@ def retry_pending_sync_issues(*, company: Company | None = None, environment: st
             )
             failed += 1
             details.append({"source_key": issue.source_key, "result": "failed", "error": str(exc)[:200]})
-    return {"resolved": resolved, "failed": failed, "details": details}
+
+    return {
+        "resolved": resolved,
+        "applied": counts[SYNC_APPLIED],
+        "already_applied": counts[SYNC_ALREADY_APPLIED],
+        "not_applicable": counts[SYNC_NOT_APPLICABLE],
+        "pending_dependency": counts[SYNC_PENDING_DEPENDENCY],
+        "failed": failed,
+        "details": details,
+    }
