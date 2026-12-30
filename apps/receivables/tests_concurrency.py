@@ -187,3 +187,40 @@ class ReceivablesMySQLConcurrencyTests(TransactionTestCase):
         self.assertEqual(acc.status, ReceivableAccount.STATUS_OVERDUE)
         receipts = list(CustomerPayment.objects.filter(company=self.company).values_list("receipt_number", flat=True))
         self.assertEqual(len(receipts), len(set(receipts)))
+
+    def test_concurrent_reconciliation_sync_issues_is_idempotent(self):
+        from apps.receivables.models import ReceivableSyncIssue
+        from apps.receivables.services import record_receivable_sync_issue, retry_pending_sync_issues
+
+        record_receivable_sync_issue(
+            company=self.company,
+            event_type=ReceivableSyncIssue.EVENT_INVOICE_CREATED,
+            source_key=f"invoice:{self.inv.id}",
+            source_id=str(self.inv.id),
+            source_number=self.inv.fiscal_number,
+            error="Fallo simulado",
+        )
+        barrier = threading.Barrier(3)
+        errors: list = []
+
+        def run_retry():
+            try:
+                barrier.wait()
+                retry_pending_sync_issues(company=self.company, environment="sandbox", actor=self.owner)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                connections.close_all()
+
+        threads = [threading.Thread(target=run_retry) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(ReceivableAccount.objects.filter(invoice=self.inv).count(), 1)
+        self.assertEqual(
+            ReceivableSyncIssue.objects.filter(company=self.company, status=ReceivableSyncIssue.STATUS_PENDING).count(),
+            0,
+        )

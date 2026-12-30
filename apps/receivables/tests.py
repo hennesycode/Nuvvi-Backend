@@ -385,6 +385,32 @@ class ReceivablesModuleTests(TestCase):
         self.assertEqual(res.data["account"]["balance_due"], "50000.00")
         self.assertEqual(inv.payments.count(), 2)  # SalesInvoicePayment intacto
 
+        # Nota crédito posterior de $60.000 sobre saldo restante $50.000 -> saldo $0 y saldo a favor $10.000
+        nc_mix = ElectronicNote.objects.create(
+            company=self.company, environment="sandbox", note_type=ElectronicNote.TYPE_CREDIT,
+            source_invoice=inv, source_invoice_number="FEV-MIX-100", source_invoice_cufe=inv.cufe,
+            source_invoice_date=date.today(), correction_code="1", correction_name="Devolución mixta",
+            customer=self.customer, customer_name=self.customer.company_name, customer_dni=self.customer.dni,
+            total=Decimal("60000.00"), status=ElectronicNote.STATUS_VALIDATED, fiscal_number="NC-MIX-1",
+        )
+        apply_electronic_note_to_receivable(nc_mix)
+        acc.refresh_from_db()
+        self.assertEqual(acc.balance_due, Decimal("0.00"))
+        self.assertEqual(acc.credit_balance, Decimal("10000.00"))
+
+        # Nota débito posterior de $15.000 -> absorbe saldo a favor y deja saldo $5.000
+        nd_mix = ElectronicNote.objects.create(
+            company=self.company, environment="sandbox", note_type=ElectronicNote.TYPE_DEBIT,
+            source_invoice=inv, source_invoice_number="FEV-MIX-100", source_invoice_cufe=inv.cufe,
+            source_invoice_date=date.today(), correction_code="1", correction_name="Cargo adicional",
+            customer=self.customer, customer_name=self.customer.company_name, customer_dni=self.customer.dni,
+            total=Decimal("15000.00"), status=ElectronicNote.STATUS_VALIDATED, fiscal_number="ND-MIX-1",
+        )
+        apply_electronic_note_to_receivable(nd_mix)
+        acc.refresh_from_db()
+        self.assertEqual(acc.balance_due, Decimal("5000.00"))
+        self.assertEqual(acc.credit_balance, Decimal("0.00"))
+
         # Factura totalmente pagada en efectivo NO genera cartera aunque payment_terms dijera credit
         cash_only = SalesInvoice.objects.create(
             company=self.company, customer=self.customer, customer_name=self.customer.company_name,
