@@ -9,7 +9,7 @@ from apps.receivables.models import (
     ReceivableAdjustment,
     ReceivableReversal,
 )
-from apps.receivables.services import compute_aging_info
+from apps.receivables.services import compute_aging_info, to_bogota_date
 
 
 class ReceivableAdjustmentSerializer(serializers.ModelSerializer):
@@ -143,11 +143,18 @@ class ReceivableAccountDetailSerializer(ReceivableAccountSerializer):
         return CustomerPaymentSerializer([a.payment for a in apps], many=True).data
 
     def get_timeline(self, obj: ReceivableAccount) -> list[dict]:
+        issue_ts = obj.created_at
+        issue_dt = obj.issue_date
+        if obj.invoice_id and obj.invoice:
+            inv_ts = obj.invoice.issued_at or obj.invoice.validated_at
+            if inv_ts:
+                issue_ts = inv_ts
+                issue_dt = to_bogota_date(inv_ts)
         events: list[dict] = [
             {
                 "type": "invoice_issued",
-                "date": obj.issue_date.isoformat(),
-                "at": obj.created_at.isoformat(),
+                "date": issue_dt.isoformat(),
+                "at": issue_ts.isoformat(),
                 "title": f"Factura a crédito {obj.source_number}",
                 "detail": (
                     f"Total factura {obj.currency} {(obj.original_invoice_total or obj.original_amount):,.2f} · "
@@ -196,7 +203,7 @@ class ReceivableAccountDetailSerializer(ReceivableAccountSerializer):
                 {
                     "type": "reversal",
                     "payment_id": str(rev.payment_id),
-                    "date": rev.created_at.date().isoformat(),
+                    "date": to_bogota_date(rev.created_at).isoformat(),
                     "at": rev.created_at.isoformat(),
                     "title": f"Reverso de {rev.payment.receipt_number}",
                     "detail": rev.reason,

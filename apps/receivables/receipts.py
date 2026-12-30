@@ -3,7 +3,11 @@ from __future__ import annotations
 import html
 from decimal import Decimal
 
+from zoneinfo import ZoneInfo
+
 from apps.receivables.models import CustomerPayment
+
+BOGOTA_TZ = ZoneInfo("America/Bogota")
 
 
 def _fmt_cop(val: Decimal) -> str:
@@ -15,10 +19,15 @@ def render_collection_receipt_html(payment: CustomerPayment) -> str:
     app = payment.applications.select_related("account").first()
     account = app.account if app else None
     is_reversed = payment.status == CustomerPayment.STATUS_REVERSED
+    rev_when = (
+        f" · {payment.reversed_at.astimezone(BOGOTA_TZ).strftime('%d/%m/%Y %H:%M')}"
+        if payment.reversed_at
+        else ""
+    )
     rev_banner = (
         f"<div style='background:#FFF5F6;border:1.5px solid #E58C9A;color:#9B2C3F;padding:10px 14px;"
         f"border-radius:8px;margin:14px 0;font-weight:700;'>"
-        f"PAGO REVERSADO · Motivo: {html.escape(payment.reversal_reason or 'Sin motivo registrado')}</div>"
+        f"PAGO REVERSADO{rev_when} · Motivo: {html.escape(payment.reversal_reason or 'Sin motivo registrado')}</div>"
         if is_reversed
         else ""
     )

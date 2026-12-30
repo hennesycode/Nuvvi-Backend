@@ -4,9 +4,10 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
+from zoneinfo import ZoneInfo
 import uuid
 
 from django.db import IntegrityError, transaction
@@ -30,6 +31,29 @@ logger = logging.getLogger(__name__)
 
 Q2 = Decimal("0.01")
 ZERO = Decimal("0.00")
+BOGOTA_TZ = ZoneInfo("America/Bogota")
+
+
+def bogota_now() -> datetime:
+    """Fecha y hora actual en zona horaria de negocio America/Bogota."""
+    return timezone.localtime(timezone.now(), BOGOTA_TZ)
+
+
+def bogota_today() -> date:
+    """Fecha de negocio actual en Colombia (America/Bogota), independiente de TZ del proceso."""
+    return bogota_now().date()
+
+
+def to_bogota_date(value: date | datetime | None) -> date:
+    """Convierte un timestamp UTC/aware (o date puro) a la fecha de calendario en America/Bogota."""
+    if value is None:
+        return bogota_today()
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    dt = value
+    if timezone.is_naive(dt):
+        dt = timezone.make_aware(dt, timezone.get_current_timezone())
+    return timezone.localtime(dt, BOGOTA_TZ).date()
 
 SYNC_APPLIED = "applied"
 SYNC_ALREADY_APPLIED = "already_applied"
@@ -102,7 +126,7 @@ def get_payment_means_options() -> list[dict[str, Any]]:
 def compute_effective_status(account: ReceivableAccount, *, as_of: date | None = None) -> str:
     if account.status == ReceivableAccount.STATUS_CANCELLED:
         return ReceivableAccount.STATUS_CANCELLED
-    today = as_of or timezone.localdate()
+    today = as_of or bogota_today()
     if account.balance_due <= ZERO:
         return ReceivableAccount.STATUS_PAID
     if account.due_date and account.due_date < today:
@@ -113,7 +137,7 @@ def compute_effective_status(account: ReceivableAccount, *, as_of: date | None =
 
 
 def compute_aging_info(account: ReceivableAccount, *, as_of: date | None = None) -> dict[str, Any]:
-    today = as_of or timezone.localdate()
+    today = as_of or bogota_today()
     if account.balance_due <= ZERO or account.status == ReceivableAccount.STATUS_CANCELLED:
         return {"days_overdue": 0, "bucket": "paid", "bucket_label": "Pagado"}
     if not account.due_date or account.due_date >= today:
@@ -429,7 +453,7 @@ def sync_receivable_for_invoice(invoice: SalesInvoice, *, actor=None) -> Receiva
                 applied_pending=applied_pending,
             )
 
-        issue_dt = (invoice.issued_at or invoice.validated_at or timezone.now()).date()
+        issue_dt = to_bogota_date(invoice.issued_at or invoice.validated_at or timezone.now())
         if breakdown["credit_due_date"]:
             due_dt = breakdown["credit_due_date"]
         else:
@@ -455,7 +479,7 @@ def sync_receivable_for_invoice(invoice: SalesInvoice, *, actor=None) -> Receiva
                     initial_cash_paid=breakdown["initial_cash_paid"],
                     original_amount=credit_principal,
                     balance_due=credit_principal,
-                    status=ReceivableAccount.STATUS_OVERDUE if due_dt < timezone.localdate() else ReceivableAccount.STATUS_PENDING,
+                    status=ReceivableAccount.STATUS_OVERDUE if due_dt < bogota_today() else ReceivableAccount.STATUS_PENDING,
                     idempotency_key=idem_key,
                 )
         except IntegrityError:
@@ -574,7 +598,7 @@ def sync_electronic_note_to_receivable(
                     adjustment=existing,
                 )
             else:
-                eff_date = (note.validated_at or timezone.now()).date()
+                eff_date = to_bogota_date(note.validated_at or timezone.now())
                 amount = q2(note.total)
                 try:
                     with transaction.atomic():
@@ -754,7 +778,7 @@ def sync_pos_return_to_receivable(
                         adjustment=existing,
                     )
                 else:
-                    eff_date = (pos_return.fiscal_validated_at or timezone.now()).date()
+                    eff_date = to_bogota_date(pos_return.fiscal_validated_at or timezone.now())
                     amount = q2(pos_return.total)
                     try:
                         with transaction.atomic():
@@ -845,7 +869,7 @@ def register_payment(
         pay_date = payment_date_raw
     else:
         try:
-            pay_date = date.fromisoformat(str(payment_date_raw or timezone.localdate().isoformat())[:10])
+            pay_date = date.fromisoformat(str(payment_date_raw or bogota_today().isoformat())[:10])
         except ValueError as exc:
             raise ReceivableError("La fecha de pago no es válida.", code="invalid_date", status_code=400) from exc
 
@@ -1038,7 +1062,7 @@ def reverse_payment(
 
 def sync_account_statuses_for_company(company: Company) -> None:
     """Actualiza estado vencido dinámicamente de forma segura bajo transacción."""
-    today = timezone.localdate()
+    today = bogota_today()
     with transaction.atomic():
         overdue_ids = list(
             ReceivableAccount.objects.select_for_update()
