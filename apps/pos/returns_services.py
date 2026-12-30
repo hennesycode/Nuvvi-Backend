@@ -603,6 +603,7 @@ def confirm_pos_return(
     # Pre-validación de resolución fiscal NCPE/NDPE fuera de la transacción atómica
     # (sin bloquear caja/venta, sin reservar cupo, sin tocar reintegro ni inventario).
     resolved_pos_note_res: dict[str, Any] | None = None
+    resolved_fev_note_res: dict[str, Any] | None = None
     sale_meta = (
         PosSale.objects.only("id", "document_mode", "sales_invoice_id", "commercial_status", "fiscal_status")
         .filter(id=sale_id, company=company, environment=company.environment)
@@ -612,11 +613,30 @@ def confirm_pos_return(
         sale_meta
         and sale_meta.commercial_status == PosSale.COMMERCIAL_CONFIRMED
         and sale_meta.fiscal_status == PosSale.FISCAL_ACCEPTED
-        and not (sale_meta.document_mode == "fev" and sale_meta.sales_invoice_id)
     ):
-        resolved_pos_note_res = resolve_active_pos_note_resolution(company, company.environment, note_kind)
-        if not simulate and not resolved_pos_note_res.get("resolution_number"):
-            raise _pos_note_resolution_missing_error(note_kind, company.environment)
+        if sale_meta.document_mode == "fev" and sale_meta.sales_invoice_id:
+            target_note_type = (
+                ElectronicNote.TYPE_CREDIT if note_kind == PosReturn.NOTE_CREDIT else ElectronicNote.TYPE_DEBIT
+            )
+            if simulate:
+                resolved_fev_note_res = {
+                    "resolution_number": "18760000001",
+                    "prefix": "NC" if target_note_type == ElectronicNote.TYPE_CREDIT else "ND",
+                }
+            else:
+                resolved_fev_note_res = invoicing_notes.resolve_note_resolution(company, target_note_type)
+                if not resolved_fev_note_res.get("resolution_number"):
+                    label = "Nota Crédito electrónica (NCFE)" if target_note_type == ElectronicNote.TYPE_CREDIT else "Nota Débito electrónica (NDFE)"
+                    raise PosError(
+                        f"No existe una resolución fiscal activa para {label} en esta empresa y ambiente ({company.environment}). "
+                        "Configura o sincroniza la resolución de notas electrónicas antes de confirmar la devolución.",
+                        code="note_resolution_missing",
+                        status_code=409,
+                    )
+        else:
+            resolved_pos_note_res = resolve_active_pos_note_resolution(company, company.environment, note_kind)
+            if not simulate and not resolved_pos_note_res.get("resolution_number"):
+                raise _pos_note_resolution_missing_error(note_kind, company.environment)
 
     attempt_id = None
     fev_note_attempt_id = None
@@ -892,6 +912,15 @@ def confirm_pos_return(
 
         if sale.document_mode == "fev" and sale.sales_invoice_id:
             note_type = ElectronicNote.TYPE_CREDIT if note_kind == PosReturn.NOTE_CREDIT else ElectronicNote.TYPE_DEBIT
+            adj_kind = (
+                ElectronicNote.ADJUSTMENT_DEBIT_VALUE
+                if note_type == ElectronicNote.TYPE_DEBIT
+                else ElectronicNote.ADJUSTMENT_FULL_CANCELLATION
+                if operation_kind == PosReturn.OP_VOID
+                else ElectronicNote.ADJUSTMENT_DISCOUNT
+                if operation_kind == PosReturn.OP_DISCOUNT
+                else ElectronicNote.ADJUSTMENT_RETURN
+            )
             note_lines_payload = [
                 {
                     "product_id": bl["original_line"].product_id,
@@ -913,25 +942,38 @@ def confirm_pos_return(
                 actor=user,
                 data={
                     "note_type": note_type,
-                    "discrepancy_code": pos_return.reason_code,
-                    "adjustment_mode": "partial",
+                    "correction_code": pos_return.reason_code,
+                    "correction_name": pos_return.reason_label,
+                    "adjustment_kind": adj_kind,
                     "notes": pos_return.notes or pos_return.reason_label,
-                    "return_to_inventory": False,
+                    "physical_return": False,
                     "lines": note_lines_payload,
                 },
             )
+            if resolved_fev_note_res is None:
+                resolved_fev_note_res = (
+                    {"resolution_number": "18760000001", "prefix": "NC" if note_type == ElectronicNote.TYPE_CREDIT else "ND"}
+                    if simulate
+                    else invoicing_notes.resolve_note_resolution(company, note_type)
+                )
+            if not simulate and not resolved_fev_note_res.get("resolution_number"):
+                label = "Nota Crédito electrónica (NCFE)" if note_type == ElectronicNote.TYPE_CREDIT else "Nota Débito electrónica (NDFE)"
+                raise PosError(
+                    f"No existe una resolución fiscal activa para {label} en esta empresa y ambiente ({company.environment}).",
+                    code="note_resolution_missing",
+                    status_code=409,
+                )
             e_note.client_uuid = pos_return.document_uuid
+            e_note.prefix = str(resolved_fev_note_res.get("prefix") or "").strip()
             e_note.quota_state = ElectronicNote.QUOTA_RESERVED
-            e_note.save(update_fields=["client_uuid", "quota_state", "updated_at"])
+            e_note.save(update_fields=["client_uuid", "prefix", "quota_state", "updated_at"])
             pos_return.electronic_note = e_note
             pos_return.save(update_fields=["electronic_note"])
 
-            if simulate:
-                res_cfg = {"resolution_number": "18760000001", "prefix": "NC" if note_type == ElectronicNote.TYPE_CREDIT else "ND"}
-            else:
-                res_cfg = invoicing_notes.resolve_note_resolution(company, note_type)
             e_payload = invoicing_notes.build_note_matias_payload(
-                e_note, idempotency_key=str(pos_return.document_uuid), resolution_number=res_cfg.get("resolution_number") or ""
+                e_note,
+                idempotency_key=str(pos_return.document_uuid),
+                resolution_number=str(resolved_fev_note_res.get("resolution_number") or ""),
             )
             e_att = ElectronicNoteEmissionAttempt.objects.create(
                 note=e_note,
@@ -1008,19 +1050,34 @@ def _sync_return_from_electronic_note(return_id, actor=None) -> PosReturn:
     ret.cude = note.cude or ret.cude
     ret.last_fiscal_error = note.last_error or ""
     ret.quota_state = note.quota_state or ret.quota_state
+    update_fields = [
+        "fiscal_status",
+        "fiscal_number",
+        "cude",
+        "last_fiscal_error",
+        "quota_state",
+        "fiscal_validated_at",
+        "updated_at",
+    ]
     if note.status == ElectronicNote.STATUS_VALIDATED and not ret.fiscal_validated_at:
         ret.fiscal_validated_at = note.validated_at or timezone.now()
-    ret.save(
-        update_fields=[
-            "fiscal_status",
-            "fiscal_number",
-            "cude",
-            "last_fiscal_error",
-            "quota_state",
-            "fiscal_validated_at",
-            "updated_at",
-        ]
-    )
+    if (
+        ret.fiscal_status == PosSale.FISCAL_ACCEPTED
+        and ret.note_kind == PosReturn.NOTE_CREDIT
+        and ret.refund_status == PosReturn.REFUND_PENDING
+        and (ret.refunded_total or Decimal("0.00")) <= Decimal("0.00")
+    ):
+        from apps.receivables.models import ReceivableAdjustment
+
+        adj = ReceivableAdjustment.objects.select_related("account").filter(source_key=f"note:{note.id}").first()
+        if (
+            adj
+            and (adj.amount or Decimal("0.00")) >= (ret.total or Decimal("0.00"))
+            and (adj.account.credit_balance or Decimal("0.00")) <= Decimal("0.00")
+        ):
+            ret.refund_status = PosReturn.REFUND_NONE
+            update_fields.append("refund_status")
+    ret.save(update_fields=update_fields)
     if ret.fiscal_status == PosSale.FISCAL_ACCEPTED and ret.return_to_inventory:
         confirm_pos_return_inventory(ret, actor=actor)
     return PosReturn.objects.get(id=ret.id)
@@ -1134,7 +1191,7 @@ def process_pos_return_fiscal_attempt(attempt_id, actor=None) -> PosReturnFiscal
         except Exception:
             PosReturnFiscalAttempt.objects.filter(pk=attempt.pk).update(
                 status=PosFiscalEmissionAttempt.STATUS_UNCERTAIN,
-                message="No se pudo preparar la conexión MATIAS.",
+                message="No se pudo preparar la conexión con el proveedor fiscal.",
                 updated_at=timezone.now(),
             )
             PosReturn.objects.filter(id=ret.id).update(fiscal_status=PosSale.FISCAL_UNCERTAIN, updated_at=timezone.now())
@@ -1155,7 +1212,7 @@ def process_pos_return_fiscal_attempt(attempt_id, actor=None) -> PosReturnFiscal
         try:
             response = matias_request(connection, endpoint, method=method, token=token, payload=attempt.payload, timeout=25)
         except Exception:
-            response = {"ok": False, "status_code": 0, "error_type": "EXCEPTION", "data": {}, "error": "Fallo de comunicación MATIAS."}
+            response = {"ok": False, "status_code": 0, "error_type": "EXCEPTION", "data": {}, "error": "Fallo de comunicación con el proveedor fiscal."}
 
     classification, code, extracted = classify_matias_response(response)
     data = extracted["raw"]
@@ -1199,21 +1256,104 @@ def retry_or_reconcile_pos_return_fiscal(
         return ret
 
     if ret.electronic_note_id:
-        last_e = ret.electronic_note.emission_attempts.order_by("-attempt_number").first()
+        note = ret.electronic_note
+        last_e = note.emission_attempts.order_by("-attempt_number").first()
+        can_retry_fev = False
+        released_from_uncertain_fev = False
+        check: dict[str, Any] = {}
         if ret.fiscal_status == PosSale.FISCAL_UNCERTAIN and last_e:
-            invoicing_notes_emission.reconcile_note_attempt(last_e.pk, actor=user)
-            return _sync_return_from_electronic_note(ret.id, actor=user)
-        if last_e and last_e.status == ElectronicNoteEmissionAttempt.STATUS_REJECTED:
+            check = invoicing_notes_emission.check_note_absent_upstream(note, last_e)
+            state = check["state"]
+            if state in ("accepted", "rejected", "uncertain"):
+                return _sync_return_from_electronic_note(ret.id, actor=user)
+            # Ausencia confirmada en el proveedor fiscal: permitir reintento seguro con resolución vigente
+            can_retry_fev = True
+            released_from_uncertain_fev = True
+        elif last_e and last_e.status in (
+            ElectronicNoteEmissionAttempt.STATUS_REJECTED,
+            ElectronicNoteEmissionAttempt.STATUS_FAILED,
+        ):
+            can_retry_fev = True
+
+        if can_retry_fev and last_e:
+            if simulate:
+                res_cfg = {
+                    "resolution_number": "18760000001",
+                    "prefix": "NC" if note.note_type == ElectronicNote.TYPE_CREDIT else "ND",
+                }
+            else:
+                res_cfg = invoicing_notes.resolve_note_resolution(company, note.note_type)
+                if not res_cfg.get("resolution_number"):
+                    label = (
+                        "Nota Crédito electrónica (NCFE)"
+                        if note.note_type == ElectronicNote.TYPE_CREDIT
+                        else "Nota Débito electrónica (NDFE)"
+                    )
+                    raise PosError(
+                        f"No existe una resolución fiscal activa para {label} en esta empresa y ambiente ({ret.environment}). "
+                        "Configura o sincroniza la resolución de notas electrónicas antes de reintentar.",
+                        code="note_resolution_missing",
+                        status_code=409,
+                    )
+
+            if released_from_uncertain_fev:
+                new_uuid = uuid.uuid4()
+                invoicing_notes_emission.release_note_quota(note)
+                ElectronicNoteEmissionAttempt.objects.filter(pk=last_e.pk).update(
+                    status=ElectronicNoteEmissionAttempt.STATUS_FAILED,
+                    message=(
+                        f"{check.get('message', 'No existe en proveedor fiscal.')} Liberada para reintento seguro con UUID {new_uuid}."
+                    )[:500],
+                    updated_at=timezone.now(),
+                )
+                note.client_uuid = new_uuid
+                note.matias_uuid = ""
+                note.status = ElectronicNote.STATUS_REJECTED
+                note.last_error = ""
+                note.rejection_reason = ""
+                note.prefix = str(res_cfg.get("prefix") or note.prefix or "").strip()
+                note.save(
+                    update_fields=[
+                        "client_uuid",
+                        "matias_uuid",
+                        "status",
+                        "last_error",
+                        "rejection_reason",
+                        "prefix",
+                        "updated_at",
+                    ]
+                )
+                PosReturn.objects.filter(id=ret.id).update(
+                    document_uuid=new_uuid,
+                    fiscal_status=PosSale.FISCAL_PENDING,
+                    last_fiscal_error="",
+                )
+                ret.refresh_from_db()
+            elif not note.prefix and res_cfg.get("prefix"):
+                note.prefix = str(res_cfg.get("prefix") or "").strip()
+                note.save(update_fields=["prefix", "updated_at"])
+
+            # Reservar cupo únicamente si no está reservado, manteniendo el mismo ElectronicNote
+            locked_note = invoicing_notes_emission.reserve_note_quota(note)
+            if not locked_note.prefix and res_cfg.get("prefix"):
+                locked_note.prefix = str(res_cfg.get("prefix") or "").strip()
+                locked_note.save(update_fields=["prefix", "updated_at"])
+            preserved_uuid = str(locked_note.client_uuid or ret.document_uuid)
+            rebuilt_payload = invoicing_notes.build_note_matias_payload(
+                locked_note,
+                idempotency_key=preserved_uuid,
+                resolution_number=str(res_cfg.get("resolution_number") or ""),
+            )
             new_e = ElectronicNoteEmissionAttempt.objects.create(
-                note=ret.electronic_note,
+                note=locked_note,
                 company=company,
+                environment=company.environment,
                 created_by=user,
                 attempt_number=last_e.attempt_number + 1,
-                document_uuid=ret.document_uuid,
+                idempotency_key=uuid.uuid4(),
                 status=ElectronicNoteEmissionAttempt.STATUS_QUEUED,
-                payload=last_e.payload,
+                request_payload=rebuilt_payload,
                 simulated=simulate,
-                simulation_scenario=simulation_scenario,
             )
             invoicing_notes_emission.process_note_attempt(new_e.pk, actor=user)
             return _sync_return_from_electronic_note(ret.id, actor=user)

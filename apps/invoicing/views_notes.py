@@ -376,6 +376,14 @@ class NoteIssueView(InvoicePortalMixin, APIView):
                 )
             return Response({"detail": str(exc), "code": code}, status=getattr(exc, "status_code", 400))
         note.refresh_from_db()
+        try:
+            from apps.pos.models import PosReturn
+            from apps.pos.returns_services import _sync_return_from_electronic_note
+
+            for linked_ret in PosReturn.objects.filter(electronic_note=note):
+                _sync_return_from_electronic_note(linked_ret.id, actor=actor)
+        except Exception:
+            pass
         return Response(
             {
                 "note_id": str(note.pk),
@@ -436,6 +444,14 @@ class NoteReconcileView(InvoicePortalMixin, APIView):
             return Response({"detail": "No hay intento de emisión para conciliar."}, status=status.HTTP_404_NOT_FOUND)
         reconcile_note_attempt(attempt.pk, actor=actor)
         note.refresh_from_db()
+        try:
+            from apps.pos.models import PosReturn
+            from apps.pos.returns_services import _sync_return_from_electronic_note
+
+            for linked_ret in PosReturn.objects.filter(electronic_note=note):
+                _sync_return_from_electronic_note(linked_ret.id, actor=actor)
+        except Exception:
+            pass
         return Response({"note_id": str(note.pk), "note_status": note.status, "cude": note.cude})
 
 
