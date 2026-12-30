@@ -215,6 +215,12 @@ def _apply_note_accepted(note: ElectronicNote, attempt: ElectronicNoteEmissionAt
                 last_error=f"Validada DIAN; error al registrar devolución: {exc}"[:400],
                 updated_at=timezone.now(),
             )
+    try:
+        from apps.receivables.services import apply_electronic_note_to_receivable
+
+        apply_electronic_note_to_receivable(locked, actor=actor)
+    except Exception:
+        pass
 
     if not attempt.simulated:
         try:

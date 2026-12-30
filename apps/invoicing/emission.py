@@ -358,6 +358,13 @@ def _apply_accepted(invoice, attempt, data, actor=None):
     except Exception:
         # La recuperación documental nunca altera el estado fiscal.
         pass
+    try:
+        from apps.receivables.services import ensure_receivable_for_invoice
+
+        ensure_receivable_for_invoice(final_invoice, actor=actor)
+    except Exception:
+        # El registro financiero en cartera nunca bloquea ni altera la aceptación fiscal.
+        pass
     return final_invoice
 
 

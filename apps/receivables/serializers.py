@@ -1,0 +1,200 @@
+from __future__ import annotations
+
+from rest_framework import serializers
+
+from apps.receivables.models import (
+    CustomerPayment,
+    PaymentApplication,
+    ReceivableAccount,
+    ReceivableAdjustment,
+    ReceivableReversal,
+)
+from apps.receivables.services import compute_aging_info
+
+
+class ReceivableAdjustmentSerializer(serializers.ModelSerializer):
+    adjustment_type_label = serializers.CharField(source="get_adjustment_type_display", read_only=True)
+
+    class Meta:
+        model = ReceivableAdjustment
+        fields = [
+            "id",
+            "adjustment_type",
+            "adjustment_type_label",
+            "source_number",
+            "amount",
+            "effective_date",
+            "description",
+            "created_at",
+        ]
+
+
+class CustomerPaymentSerializer(serializers.ModelSerializer):
+    status_label = serializers.CharField(source="get_status_display", read_only=True)
+    created_by_name = serializers.SerializerMethodField()
+    reversed_by_name = serializers.SerializerMethodField()
+    account_id = serializers.SerializerMethodField()
+    invoice_number = serializers.SerializerMethodField()
+
+    class Meta:
+        model = CustomerPayment
+        fields = [
+            "id",
+            "receipt_number",
+            "customer_id",
+            "customer_name",
+            "customer_dni",
+            "payment_date",
+            "amount",
+            "means_payment_id",
+            "means_payment_name",
+            "reference",
+            "notes",
+            "status",
+            "status_label",
+            "account_id",
+            "invoice_number",
+            "created_by_name",
+            "reversed_at",
+            "reversed_by_name",
+            "reversal_reason",
+            "created_at",
+        ]
+
+    def get_created_by_name(self, obj: CustomerPayment) -> str:
+        u = obj.created_by
+        return (getattr(u, "full_name", "") or getattr(u, "email", "")) if u else ""
+
+    def get_reversed_by_name(self, obj: CustomerPayment) -> str:
+        u = obj.reversed_by
+        return (getattr(u, "full_name", "") or getattr(u, "email", "")) if u else ""
+
+    def get_account_id(self, obj: CustomerPayment) -> str | None:
+        app = obj.applications.first()
+        return str(app.account_id) if app else None
+
+    def get_invoice_number(self, obj: CustomerPayment) -> str:
+        app = obj.applications.select_related("account").first()
+        return app.account.source_number if app and app.account else ""
+
+
+class ReceivableAccountSerializer(serializers.ModelSerializer):
+    status_label = serializers.CharField(source="get_status_display", read_only=True)
+    location_name = serializers.SerializerMethodField()
+    aging = serializers.SerializerMethodField()
+    net_total = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ReceivableAccount
+        fields = [
+            "id",
+            "environment",
+            "invoice_id",
+            "pos_sale_id",
+            "source_number",
+            "customer_id",
+            "customer_name",
+            "customer_dni",
+            "location_id",
+            "location_name",
+            "currency",
+            "issue_date",
+            "due_date",
+            "original_amount",
+            "debit_adjustments_total",
+            "credit_adjustments_total",
+            "net_total",
+            "paid_total",
+            "balance_due",
+            "credit_balance",
+            "status",
+            "status_label",
+            "aging",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_location_name(self, obj: ReceivableAccount) -> str:
+        return obj.location.name if obj.location_id and obj.location else "Facturación directa"
+
+    def get_aging(self, obj: ReceivableAccount) -> dict:
+        return compute_aging_info(obj)
+
+    def get_net_total(self, obj: ReceivableAccount) -> str:
+        return f"{(obj.original_amount + obj.debit_adjustments_total - obj.credit_adjustments_total):.2f}"
+
+
+class ReceivableAccountDetailSerializer(ReceivableAccountSerializer):
+    payments = serializers.SerializerMethodField()
+    adjustments = ReceivableAdjustmentSerializer(many=True, read_only=True)
+    timeline = serializers.SerializerMethodField()
+
+    class Meta(ReceivableAccountSerializer.Meta):
+        fields = ReceivableAccountSerializer.Meta.fields + ["payments", "adjustments", "timeline"]
+
+    def get_payments(self, obj: ReceivableAccount) -> list[dict]:
+        apps = (
+            PaymentApplication.objects.select_related("payment", "payment__created_by", "payment__reversed_by")
+            .filter(account=obj)
+            .order_by("-payment__payment_date", "-created_at")
+        )
+        return CustomerPaymentSerializer([a.payment for a in apps], many=True).data
+
+    def get_timeline(self, obj: ReceivableAccount) -> list[dict]:
+        events: list[dict] = [
+            {
+                "type": "invoice_issued",
+                "date": obj.issue_date.isoformat(),
+                "at": obj.created_at.isoformat(),
+                "title": f"Factura a crédito {obj.source_number}",
+                "detail": f"Saldo inicial por {obj.currency} {obj.original_amount:,.2f}",
+                "amount": str(obj.original_amount),
+                "direction": "debit",
+            }
+        ]
+        for adj in obj.adjustments.all():
+            is_credit = adj.adjustment_type in {
+                ReceivableAdjustment.TYPE_CREDIT_NOTE,
+                ReceivableAdjustment.TYPE_POS_RETURN,
+            }
+            events.append(
+                {
+                    "type": adj.adjustment_type,
+                    "date": adj.effective_date.isoformat(),
+                    "at": adj.created_at.isoformat(),
+                    "title": f"{adj.get_adjustment_type_display()} {adj.source_number}".strip(),
+                    "detail": adj.description,
+                    "amount": str(adj.amount),
+                    "direction": "credit" if is_credit else "debit",
+                }
+            )
+        for app in PaymentApplication.objects.select_related("payment", "payment__created_by").filter(account=obj):
+            p = app.payment
+            events.append(
+                {
+                    "type": "payment",
+                    "payment_id": str(p.id),
+                    "date": p.payment_date.isoformat(),
+                    "at": p.created_at.isoformat(),
+                    "title": f"Abono {p.receipt_number} · {p.means_payment_name}",
+                    "detail": p.reference or p.notes or "Pago aplicado a cartera",
+                    "amount": str(p.amount),
+                    "direction": "credit",
+                    "status": p.status,
+                }
+            )
+        for rev in ReceivableReversal.objects.select_related("payment", "created_by").filter(account=obj):
+            events.append(
+                {
+                    "type": "reversal",
+                    "payment_id": str(rev.payment_id),
+                    "date": rev.created_at.date().isoformat(),
+                    "at": rev.created_at.isoformat(),
+                    "title": f"Reverso de {rev.payment.receipt_number}",
+                    "detail": rev.reason,
+                    "amount": str(rev.reversed_amount),
+                    "direction": "debit",
+                }
+            )
+        events.sort(key=lambda e: e["at"], reverse=True)
+        return events

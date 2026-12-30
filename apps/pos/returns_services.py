@@ -1035,6 +1035,12 @@ def _apply_return_accepted(ret: PosReturn, attempt: PosReturnFiscalAttempt, extr
     _consume_return_quota(ret)
     if ret.return_to_inventory:
         confirm_pos_return_inventory(ret, actor=actor)
+    try:
+        from apps.receivables.services import apply_pos_return_to_receivable
+
+        apply_pos_return_to_receivable(PosReturn.objects.get(pk=ret.pk), actor=actor)
+    except Exception:
+        pass
 
 
 def process_pos_return_fiscal_attempt(attempt_id, actor=None) -> PosReturnFiscalAttempt:
