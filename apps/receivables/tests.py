@@ -460,7 +460,8 @@ class ReceivablesModuleTests(TestCase):
             "date_to=2026-99-99",
             "date_from=2026-12-31&date_to=2026-01-01",
             "customer_id=not-a-uuid",
-            "location_id=123",
+            "location_id=not-a-number",
+            "location_id=0",
             "status=inventado",
             "sort=drop_table",
             "page=abc",
@@ -914,4 +915,214 @@ class ReceivablesModuleTests(TestCase):
             ReceivableSyncIssue.objects.get(source_key=f"note:{cross_nc.id}").status,
             ReceivableSyncIssue.STATUS_PENDING,
         )
+
+    def test_cors_preflight_allows_idempotency_key_and_company_header(self):
+        inv = self._make_credit_invoice(total="10000.00", fiscal_number="FEV4")
+        acc = ensure_receivable_for_invoice(inv)
+        from django.test import override_settings
+
+        with override_settings(CORS_ALLOWED_ORIGINS=["https://nuvvi.cloud"]):
+            resp = self.client.options(
+                f"/api/receivables/accounts/{acc.id}/payments/",
+                HTTP_ORIGIN="https://nuvvi.cloud",
+                HTTP_ACCESS_CONTROL_REQUEST_METHOD="POST",
+                HTTP_ACCESS_CONTROL_REQUEST_HEADERS="authorization,content-type,idempotency-key,x-company-id",
+            )
+        self.assertEqual(resp.status_code, 200)
+        allow_headers = str(resp.get("Access-Control-Allow-Headers", "")).lower()
+        self.assertIn("idempotency-key", allow_headers)
+        self.assertIn("x-company-id", allow_headers)
+        self.assertEqual(resp.get("Access-Control-Allow-Origin"), "https://nuvvi.cloud")
+
+    def test_location_integer_filter_and_combined_filters(self):
+        loc2 = StorageLocation.objects.create(
+            company=self.company, warehouse=self.wh, name="Sede Norte", code="LOCN"
+        )
+        inv1 = self._make_credit_invoice(total="10000.00", fiscal_number="FEV-LOC1")
+        inv1.location = self.loc
+        inv1.save(update_fields=["location"])
+        ensure_receivable_for_invoice(inv1)
+
+        inv2 = self._make_credit_invoice(total="20000.00", fiscal_number="FEV-LOC2")
+        inv2.location = loc2
+        inv2.save(update_fields=["location"])
+        ensure_receivable_for_invoice(inv2)
+
+        # Filtro entero real de StorageLocation (no UUID)
+        res = self.client.get(f"/api/receivables/accounts/?company_id={self.company.id}&location_id={self.loc.id}")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["count"], 1)
+        self.assertEqual(res.data["results"][0]["source_number"], "FEV-LOC1")
+
+        # Filtros combinados: sede + cliente + estado + búsqueda + fechas + ordenamiento
+        today_iso = timezone.localdate().isoformat()
+        far_iso = (timezone.localdate() + timedelta(days=60)).isoformat()
+        res_combo = self.client.get(
+            f"/api/receivables/accounts/?company_id={self.company.id}"
+            f"&location_id={loc2.id}&customer_id={self.customer.id}&status=pending"
+            f"&query=FEV-LOC2&date_from={today_iso}&date_to={far_iso}&sort=-balance_due"
+        )
+        self.assertEqual(res_combo.status_code, 200, res_combo.data)
+        self.assertEqual(res_combo.data["count"], 1)
+        self.assertEqual(res_combo.data["results"][0]["source_number"], "FEV-LOC2")
+
+        # Valores inválidos para location_id devuelven 400
+        for bad_loc in ("not-a-number", "0", "-7", str(uuid.uuid4())):
+            r_bad = self.client.get(f"/api/receivables/accounts/?company_id={self.company.id}&location_id={bad_loc}")
+            self.assertEqual(r_bad.status_code, 400, f"Debió rechazar location_id={bad_loc}")
+
+    def test_historical_fev2_reconciliation_idempotent_and_sync_endpoint(self):
+        from apps.receivables.services import reconcile_historical_credit_invoices
+
+        # FEV2: subtotal bruto $30.000, descuento $3.000, neto $27.000, IVA $0, total $27.000
+        fev2 = SalesInvoice.objects.create(
+            company=self.company,
+            customer=self.customer,
+            customer_name=self.customer.company_name,
+            customer_dni=self.customer.dni,
+            location=self.loc,
+            environment="sandbox",
+            status=SalesInvoice.STATUS_VALIDATED,
+            payment_terms=SalesInvoice.PAYMENT_CREDIT,
+            credit_days=30,
+            credit_due_date=timezone.localdate() + timedelta(days=30),
+            fiscal_number="FEV2",
+            cufe=f"cufe-{uuid.uuid4().hex}",
+            subtotal_gross=Decimal("30000.00"),
+            line_discount_total=Decimal("3000.00"),
+            global_discount_total=Decimal("0.00"),
+            subtotal_net=Decimal("27000.00"),
+            tax_total=Decimal("0.00"),
+            total=Decimal("27000.00"),
+            issued_at=timezone.now(),
+            validated_at=timezone.now(),
+            created_by=self.owner,
+        )
+        SalesInvoicePayment.objects.create(
+            invoice=fev2,
+            payment_method_id=SalesInvoicePayment.METHOD_CREDIT,
+            means_payment_id=10,
+            means_payment_name="Efectivo",
+            value_paid=Decimal("27000.00"),
+            due_date=fev2.credit_due_date,
+        )
+        nc_fev2 = ElectronicNote.objects.create(
+            company=self.company,
+            environment="sandbox",
+            note_type=ElectronicNote.TYPE_CREDIT,
+            source_invoice=fev2,
+            source_invoice_number="FEV2",
+            source_invoice_cufe=fev2.cufe,
+            source_invoice_date=date.today(),
+            correction_code="1",
+            correction_name="Ajuste histórico",
+            customer=self.customer,
+            customer_name=self.customer.company_name,
+            customer_dni=self.customer.dni,
+            total=Decimal("2000.00"),
+            status=ElectronicNote.STATUS_VALIDATED,
+            fiscal_number="NC-FEV2-1",
+            validated_at=timezone.now(),
+        )
+
+        # Primera conciliación crea cuenta y aplica nota sin inventar abonos
+        stats1 = reconcile_historical_credit_invoices(company=self.company, environment="sandbox")
+        self.assertEqual(stats1["created"], 1)
+        self.assertEqual(stats1["notes_applied"], 1)
+        acc = ReceivableAccount.objects.get(invoice=fev2)
+        self.assertEqual(acc.original_amount, Decimal("27000.00"))
+        self.assertEqual(acc.credit_adjustments_total, Decimal("2000.00"))
+        self.assertEqual(acc.balance_due, Decimal("25000.00"))
+        self.assertEqual(CustomerPayment.objects.filter(company=self.company).count(), 0)
+        self.assertEqual(fev2.payments.first().value_paid, Decimal("27000.00"))
+
+        # Segunda ejecución es completamente idempotente
+        stats2 = reconcile_historical_credit_invoices(company=self.company, environment="sandbox")
+        self.assertEqual(stats2["created"], 0)
+        self.assertEqual(stats2["notes_applied"], 0)
+        self.assertEqual(ReceivableAdjustment.objects.filter(account=acc, source_key=f"note:{nc_fev2.id}").count(), 1)
+
+        # Endpoint sync desde pestaña Cartera de factura
+        fev_sync = self._make_credit_invoice(total="15000.00", fiscal_number="FEV-SYNC")
+        r_sync = self.client.post(f"/api/receivables/by-invoice/{fev_sync.id}/sync/?company_id={self.company.id}")
+        self.assertEqual(r_sync.status_code, 200)
+        self.assertTrue(r_sync.data["has_receivable"])
+        self.assertEqual(r_sync.data["account"]["balance_due"], "15000.00")
+
+        # Aislamiento en sync endpoint
+        other_client = APIClient()
+        other_client.force_authenticate(self.other_owner)
+        r_iso = other_client.post(f"/api/receivables/by-invoice/{fev_sync.id}/sync/?company_id={self.other_company.id}")
+        self.assertEqual(r_iso.status_code, 404)
+
+    def test_bogota_timezone_and_fev4_full_flow_with_es_co_receipt(self):
+        from datetime import datetime, timezone as dt_timezone
+        from unittest.mock import patch
+
+        # 2026-12-30 03:43 UTC equivale a 2026-12-29 22:43 America/Bogota
+        fake_utc = datetime(2026, 12, 30, 3, 43, 0, tzinfo=dt_timezone.utc)
+        with patch("django.utils.timezone.now", return_value=fake_utc):
+            self.assertEqual(timezone.localdate().isoformat(), "2026-12-29")
+
+        # Flujo FEV4 por $10.000: abono $5.000 -> parcial ($5.000); sobrepago bloqueado; abono $5.000 -> pagado ($0); reverso -> $5.000
+        fev4 = self._make_credit_invoice(total="10000.00", fiscal_number="FEV4")
+        acc = ensure_receivable_for_invoice(fev4, actor=self.owner)
+        pay_date = date(2026, 12, 29)
+
+        p1 = self.client.post(
+            f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}",
+            {"amount": "5000.00", "payment_date": pay_date.isoformat(), "means_payment_id": 10},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="fev4-pay-1",
+        )
+        self.assertEqual(p1.status_code, 201)
+        self.assertEqual(p1.data["account"]["balance_due"], "5000.00")
+        self.assertEqual(p1.data["account"]["status"], "partial")
+
+        # Reintento idéntico por header -> 200 sin duplicar
+        p1_dup = self.client.post(
+            f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}",
+            {"amount": "5000.00", "payment_date": pay_date.isoformat(), "means_payment_id": 10},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="fev4-pay-1",
+        )
+        self.assertEqual(p1_dup.status_code, 200)
+        self.assertFalse(p1_dup.data["created"])
+
+        # Sobrepago rechazado
+        p_over = self.client.post(
+            f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}",
+            {"amount": "6000.00", "payment_date": pay_date.isoformat(), "means_payment_id": 10},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="fev4-over",
+        )
+        self.assertEqual(p_over.status_code, 400)
+
+        # Segundo abono $5.000 -> Pagada
+        p2 = self.client.post(
+            f"/api/receivables/accounts/{acc.id}/payments/?company_id={self.company.id}",
+            {"amount": "5000.00", "payment_date": pay_date.isoformat(), "means_payment_id": 10},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="fev4-pay-2",
+        )
+        self.assertEqual(p2.status_code, 201)
+        self.assertEqual(p2.data["account"]["balance_due"], "0.00")
+        self.assertEqual(p2.data["account"]["status"], "paid")
+
+        # Comprobante con formato es-CO dd/mm/aaaa
+        pay_obj = CustomerPayment.objects.get(id=p2.data["payment"]["id"])
+        html_doc = render_collection_receipt_html(pay_obj)
+        self.assertIn("29/12/2026", html_doc)
+
+        # Reverso restaura $5.000 sin alterar documento fiscal ni cuota
+        rev = self.client.post(
+            f"/api/receivables/payments/{pay_obj.id}/reverse/?company_id={self.company.id}",
+            {"reason": "Prueba reverso FEV4"},
+            format="json",
+        )
+        self.assertEqual(rev.status_code, 200)
+        self.assertEqual(rev.data["account"]["balance_due"], "5000.00")
+        self.assertEqual(rev.data["account"]["status"], "partial")
+        self.balance.refresh_from_db()
+        self.assertEqual(self.balance.consumed_documents, 1)
 

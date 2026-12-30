@@ -28,6 +28,7 @@ from apps.receivables.services import (
     retry_pending_sync_issues,
     reverse_payment,
     sync_account_statuses_for_company,
+    sync_receivable_for_invoice,
 )
 from apps.tenants.models import TenantUser
 from apps.tenants.portal_access import resolve_portal_company
@@ -225,7 +226,23 @@ class ReceivableAccountListView(APIView):
                     status_code=400,
                 )
             customer_uuid = _parse_uuid_param(request.query_params.get("customer_id") or "", "customer_id")
-            location_uuid = _parse_uuid_param(request.query_params.get("location_id") or "", "location_id")
+            raw_location = str(request.query_params.get("location_id") or "").strip()
+            location_id: int | None = None
+            if raw_location:
+                try:
+                    location_id = int(raw_location)
+                except ValueError as exc:
+                    raise ReceivableError(
+                        "El parámetro 'location_id' debe ser un identificador numérico de sede válido.",
+                        code="invalid_location_filter",
+                        status_code=400,
+                    ) from exc
+                if location_id < 1:
+                    raise ReceivableError(
+                        "El parámetro 'location_id' debe ser un identificador positivo válido.",
+                        code="invalid_location_filter",
+                        status_code=400,
+                    )
             date_from = _parse_iso_date(request.query_params.get("date_from") or "", "date_from")
             date_to = _parse_iso_date(request.query_params.get("date_to") or "", "date_to")
             if date_from and date_to and date_from > date_to:
@@ -250,8 +267,8 @@ class ReceivableAccountListView(APIView):
             qs = qs.filter(status=status_filter)
         if customer_uuid:
             qs = qs.filter(customer_id=customer_uuid)
-        if location_uuid:
-            qs = qs.filter(location_id=location_uuid)
+        if location_id is not None:
+            qs = qs.filter(location_id=location_id)
         if date_from:
             qs = qs.filter(due_date__gte=date_from)
         if date_to:
@@ -313,6 +330,64 @@ class ReceivableByInvoiceView(APIView):
         if not account:
             return Response({"has_receivable": False, "account": None})
         return Response({"has_receivable": True, "account": ReceivableAccountDetailSerializer(account).data})
+
+
+class ReceivableByInvoiceSyncView(APIView):
+    """Sincroniza de forma segura e idempotente una factura validada a crédito con cartera."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, invoice_id):
+        from apps.invoicing.models import SalesInvoice
+
+        company, _, _ = resolve_portal_company(request, allowed_roles=WRITE_ROLES)
+        invoice = SalesInvoice.objects.filter(
+            id=invoice_id, company=company, environment=company.environment
+        ).first()
+        if not invoice:
+            return Response(
+                {"detail": "Factura no encontrada en esta empresa y ambiente.", "code": "invoice_not_found"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        outcome = sync_receivable_for_invoice(invoice, actor=request.user)
+        account = outcome.account
+        if account:
+            from apps.invoicing.models import ElectronicNote
+            from apps.pos.models import PosReturn
+            from apps.receivables.services import (
+                sync_electronic_note_to_receivable,
+                sync_pos_return_to_receivable,
+            )
+
+            for note in ElectronicNote.objects.filter(
+                company=company,
+                environment=company.environment,
+                source_invoice=invoice,
+                status=ElectronicNote.STATUS_VALIDATED,
+            ):
+                sync_electronic_note_to_receivable(note, actor=request.user, record_pending=False)
+            for ret in PosReturn.objects.filter(
+                company=company,
+                environment=company.environment,
+                original_sale__sales_invoice=invoice,
+                electronic_note__isnull=True,
+                fiscal_status="accepted",
+            ):
+                sync_pos_return_to_receivable(ret, actor=request.user, record_pending=False)
+            account = (
+                ReceivableAccount.objects.select_related("location", "customer")
+                .prefetch_related("adjustments", "applications__payment")
+                .get(pk=account.pk)
+            )
+        has_receivable = bool(account)
+        return Response(
+            {
+                "has_receivable": has_receivable,
+                "outcome": outcome.status,
+                "detail": outcome.reason,
+                "account": ReceivableAccountDetailSerializer(account).data if has_receivable else None,
+            }
+        )
 
 
 class ReceivablePaymentCreateView(APIView):
